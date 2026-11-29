@@ -278,12 +278,6 @@ public final class JSqlParserSupport {
       // Subclasses may inspect table references alongside expressions.
     }
 
-    /** {@inheritDoc} */
-    @Override
-    public <S> Void visit(Select select, S context) {
-      return select.accept(getSelectVisitor(), context);
-    }
-
     /**
      * Inspects an operand with its row-limiting clause context.
      *
@@ -294,6 +288,12 @@ public final class JSqlParserSupport {
      */
     protected void inspectRowCount(Expression expression, String clause) {
       // Subclasses may collect clause context independently of expression traversal.
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public <S> Void visit(Select select, S context) {
+      return select.accept(getSelectVisitor(), context);
     }
 
     /** {@inheritDoc} */

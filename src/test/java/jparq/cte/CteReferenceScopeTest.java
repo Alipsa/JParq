@@ -4,7 +4,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
 
 import java.nio.file.Path;
@@ -13,6 +16,7 @@ import java.sql.SQLException;
 import java.sql.SQLNonTransientException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -20,6 +24,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import se.alipsa.jparq.JParqConnection;
 import se.alipsa.jparq.JParqStatement;
+import se.alipsa.jparq.engine.JSqlParserSupport;
 
 /**
  * Verifies lexical scope and complete traversal when identifying CTE recursion.
@@ -76,6 +81,7 @@ class CteReferenceScopeTest {
    *           if execution fails
    */
   @Test
+  @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
   void shadowedUnionBranchDoesNotIterate() throws SQLException {
     String body = "c AS (SELECT 1 AS x UNION ALL (WITH c AS (SELECT 5 AS x) SELECT x FROM c)) SELECT x FROM c";
     assertEquals(List.of(1, 5), query("WITH " + body));
@@ -163,4 +169,41 @@ class CteReferenceScopeTest {
       }
     }
   }
+  /**
+   * Ensures correlated CTE evaluation reuses parsing after the first outer row.
+   * Counts parser calls so the regression check does not depend on timing.
+   *
+   * @throws Exception
+   *           if fixture lookup or execution fails
+   */
+  @Test
+  void correlatedCteDoesNotReparseForEveryOuterRow() throws Exception {
+    Path fixtures = Path.of(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    AtomicInteger parses = new AtomicInteger();
+    try (var parser = mockStatic(JSqlParserSupport.class, CALLS_REAL_METHODS)) {
+      parser.when(() -> JSqlParserSupport.parseStatement(anyString())).thenAnswer(invocation -> {
+        parses.incrementAndGet();
+        return invocation.callRealMethod();
+      });
+      try (var connection = DriverManager.getConnection("jdbc:jparq:" + fixtures);
+          var statement = connection.prepareStatement("""
+              SELECT (WITH c AS (SELECT 1 AS x), d AS (SELECT x FROM c)
+                SELECT x + m.cyl FROM d), m.cyl FROM mtcars m
+              """);
+          var result = statement.executeQuery()) {
+        assertTrue(result.next());
+        assertEquals(result.getInt(2) + 1, result.getInt(1));
+        int firstRowParses = parses.get();
+        assertTrue(firstRowParses > 0, "The parser counter must include initial preparation");
+        int rows = 1;
+        while (result.next()) {
+          assertEquals(result.getInt(2) + 1, result.getInt(1));
+          rows++;
+        }
+        assertEquals(32, rows);
+        assertEquals(firstRowParses, parses.get(), "Later outer rows must reuse the parsed CTE plans");
+      }
+    }
+  }
+
 }

@@ -68,7 +68,6 @@ import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.select.OrderByElement;
 import net.sf.jsqlparser.statement.select.ParenthesedSelect;
 import net.sf.jsqlparser.statement.select.Select;
-import net.sf.jsqlparser.statement.select.WithItem;
 import org.apache.avro.LogicalType;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
@@ -1460,7 +1459,7 @@ public class JParqPreparedStatement implements PreparedStatement {
    */
   private Schema buildCteOutputSchema(SqlParser.CommonTableExpression cte, List<SqlParser.CommonTableExpression> ctes,
       Function<Column, Schema> outer, CteMemo memo) throws SQLException {
-    if (findCteReferences(cte).found) {
+    if (cte.selfReferenced()) {
       return null;
     }
     List<String> names = cte.columnAliases().isEmpty() ? queryLabels(cte.query()) : cte.columnAliases();
@@ -5602,10 +5601,9 @@ public class JParqPreparedStatement implements PreparedStatement {
     }
     // Only a WITH RECURSIVE declaration may self-reference; without the keyword
     // a matching name inside the body resolves to an enclosing CTE or table.
-    CteReferenceFinder references = findCteReferences(cte);
-    if (references.found) {
+    if (cte.selfReferenced()) {
       if (cte.recursive()) {
-        if (references.expressionReference) {
+        if (cte.selfReferencedInExpression()) {
           throw SqlExceptions.syntaxFailure(
               "Recursive reference to CTE '" + cte.name().text() + "' must not appear within an expression subquery");
         }
@@ -5715,116 +5713,6 @@ public class JParqPreparedStatement implements PreparedStatement {
       }
     } while (changed);
     return new CteResult(schema, List.copyOf(accumulated));
-  }
-
-  /**
-   * Scans the complete original CTE body using lexical WITH scopes.
-   *
-   * @param cte
-   *          the declaration to inspect
-   * @return its reference scan, including invalid expression-subquery references
-   * @throws SQLException
-   *           if the body cannot be parsed
-   */
-  private static CteReferenceFinder findCteReferences(SqlParser.CommonTableExpression cte) throws SQLException {
-    CteReferenceFinder finder = new CteReferenceFinder(cte.name());
-    try {
-      Select body = (Select) JSqlParserSupport.parseStatement(cte.sql());
-      JSqlParserSupport.visitExpressions(body, finder);
-      return finder;
-    } catch (net.sf.jsqlparser.JSQLParserException e) {
-      throw new SQLException("Cannot inspect CTE '" + cte.name().text() + "'", e);
-    }
-  }
-
-  /** Finds references to one declaration while respecting nested WITH scopes. */
-  private static final class CteReferenceFinder extends JSqlParserSupport.StatementExpressionVisitor {
-    private final Map<Identifier, Boolean> names;
-    private boolean found;
-    private boolean insideExpression;
-    private boolean expressionReference;
-
-    /**
-     * Creates a scan for a single CTE declaration.
-     *
-     * @param cteName
-     *          the name whose references are sought
-     */
-    CteReferenceFinder(Identifier cteName) {
-      this.names = Map.of(cteName, Boolean.TRUE);
-    }
-
-    /** {@inheritDoc} */
-    @Override
-    public <S> Void visit(Select nested, S context) {
-      boolean previous = insideExpression;
-      insideExpression = true;
-      try {
-        return super.visit(nested, context);
-      } finally {
-        insideExpression = previous;
-      }
-    }
-
-    /** {@inheritDoc} */
-    @Override
-    protected void visitWithItem(WithItem<?> item, Runnable traversal) {
-      // visitQuery handles declaration order and recursive visibility explicitly.
-    }
-
-    /** {@inheritDoc} */
-    @Override
-    protected void visitQuery(Select select, Runnable traversal) {
-      boolean shadowed = false;
-      List<WithItem<?>> withItems = select.getWithItemsList();
-      if (withItems != null && !withItems.isEmpty()) {
-        boolean clauseRecursive = JSqlParserSupport.isRecursiveWith(withItems);
-        boolean anyClaimsName = withItems.stream().anyMatch(this::claimsName);
-        for (WithItem<?> item : withItems) {
-          if (item == null) {
-            continue;
-          }
-          if (!shadowed && !(clauseRecursive && anyClaimsName)) {
-            item.getSelect().accept(getSelectVisitor(), null);
-          }
-          if (claimsName(item)) {
-            shadowed = true;
-          }
-        }
-      }
-      if (!shadowed) {
-        traversal.run();
-      }
-    }
-
-    /**
-     * Checks whether a local declaration shadows the target name.
-     *
-     * @param item
-     *          the local declaration
-     * @return whether its name matches the target
-     */
-    private boolean claimsName(WithItem<?> item) {
-      if (item == null) {
-        return false;
-      }
-      String alias = item.getAliasName() != null ? item.getAliasName() : item.getUnquotedAliasName();
-      Identifier name = Identifier.of(alias);
-      return name != null && name.resolve(names) != null;
-    }
-
-    /** {@inheritDoc} */
-    @Override
-    protected void inspectTable(Table table) {
-      boolean qualified = table.getSchemaName() != null && !table.getSchemaName().isBlank()
-          || table.getDatabase() != null && table.getDatabase().getDatabaseName() != null
-              && !table.getDatabase().getDatabaseName().isBlank();
-      Identifier name = Identifier.of(table.getName());
-      if (!qualified && name != null && name.resolve(names) != null) {
-        found = true;
-        expressionReference |= insideExpression;
-      }
-    }
   }
 
   private CteResult executeCteQuery(String sql, Map<Identifier, CteResult> context, Identifier tableName,

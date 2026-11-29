@@ -371,9 +371,14 @@ public final class SqlParser {
    * @param recursive
    *          {@code true} when the WITH clause was declared with the
    *          {@code RECURSIVE} keyword
+   * @param selfReferenced
+   *          whether the body references this name outside nested shadowing
+   *          scopes
+   * @param selfReferencedInExpression
+   *          whether such a reference occurs inside an expression subquery
    */
   public record CommonTableExpression(Identifier name, List<String> columnAliases, Query query, String sql,
-      boolean recursive) {
+      boolean recursive, boolean selfReferenced, boolean selfReferencedInExpression) {
   }
 
   /**
@@ -1044,11 +1049,104 @@ public final class SqlParser {
       Query query = parseSelectStatement(select.getSelect(), available, availableLookup, allowQualifiedWildcards,
           lateralScope);
       String sql = select.toString();
-      CommonTableExpression cte = new CommonTableExpression(name, columnAliases, query, sql, recursive);
+      CteReferenceFinder references = new CteReferenceFinder(name);
+      JSqlParserSupport.visitExpressions(select, references);
+      CommonTableExpression cte = new CommonTableExpression(name, columnAliases, query, sql, recursive,
+          references.found, references.expressionReference);
       parsed.add(cte);
       prior.add(cte);
     }
     return List.copyOf(parsed);
+  }
+
+  /** Finds references to one declaration while respecting nested WITH scopes. */
+  private static final class CteReferenceFinder extends JSqlParserSupport.StatementExpressionVisitor {
+    private final Map<Identifier, Boolean> names;
+    private boolean found;
+    private boolean insideExpression;
+    private boolean expressionReference;
+
+    /**
+     * Creates a scan for a single CTE declaration.
+     *
+     * @param cteName
+     *          the name whose references are sought
+     */
+    CteReferenceFinder(Identifier cteName) {
+      this.names = Map.of(cteName, Boolean.TRUE);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public <S> Void visit(net.sf.jsqlparser.statement.select.Select nested, S context) {
+      boolean previous = insideExpression;
+      insideExpression = true;
+      try {
+        return super.visit(nested, context);
+      } finally {
+        insideExpression = previous;
+      }
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    protected void visitWithItem(WithItem<?> item, Runnable traversal) {
+      // visitQuery handles declaration order and recursive visibility explicitly.
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    protected void visitQuery(net.sf.jsqlparser.statement.select.Select select, Runnable traversal) {
+      boolean shadowed = false;
+      List<WithItem<?>> withItems = select.getWithItemsList();
+      if (withItems != null && !withItems.isEmpty()) {
+        boolean clauseRecursive = JSqlParserSupport.isRecursiveWith(withItems);
+        boolean anyClaimsName = withItems.stream().anyMatch(this::claimsName);
+        for (WithItem<?> item : withItems) {
+          if (item == null) {
+            continue;
+          }
+          if (!shadowed && !(clauseRecursive && anyClaimsName)) {
+            item.getSelect().accept(getSelectVisitor(), null);
+          }
+          if (claimsName(item)) {
+            shadowed = true;
+          }
+        }
+      }
+      if (!shadowed) {
+        traversal.run();
+      }
+    }
+
+    /**
+     * Checks whether a local declaration shadows the target name.
+     *
+     * @param item
+     *          the local declaration
+     * @return whether its name matches the target
+     */
+    private boolean claimsName(WithItem<?> item) {
+      if (item == null) {
+        return false;
+      }
+      String alias = item.getAliasName() != null ? item.getAliasName() : item.getUnquotedAliasName();
+      Identifier name = Identifier.of(alias);
+      return name != null && name.resolve(names) != null;
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    protected void inspectTable(Table table) {
+      boolean qualified = table.getSchemaName() != null && !table.getSchemaName().isBlank()
+          || table.getDatabase() != null && table.getDatabase().getDatabaseName() != null
+              && !table.getDatabase().getDatabaseName().isBlank();
+      Identifier name = Identifier.of(table.getName());
+      if (!qualified && name != null && name.resolve(names) != null) {
+        found = true;
+        expressionReference |= insideExpression;
+      }
+    }
   }
 
   private static Map<Identifier, CommonTableExpression> buildCteLookup(List<CommonTableExpression> ctes) {
