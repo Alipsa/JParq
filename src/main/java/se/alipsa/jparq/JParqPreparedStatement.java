@@ -65,14 +65,9 @@ import net.sf.jsqlparser.expression.NullValue;
 import net.sf.jsqlparser.expression.SignedExpression;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.schema.Table;
-import net.sf.jsqlparser.statement.select.FromItem;
-import net.sf.jsqlparser.statement.select.LateralSubSelect;
 import net.sf.jsqlparser.statement.select.OrderByElement;
-import net.sf.jsqlparser.statement.select.ParenthesedFromItem;
 import net.sf.jsqlparser.statement.select.ParenthesedSelect;
-import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.Select;
-import net.sf.jsqlparser.statement.select.SetOperationList;
 import net.sf.jsqlparser.statement.select.WithItem;
 import org.apache.avro.LogicalType;
 import org.apache.avro.LogicalTypes;
@@ -125,6 +120,7 @@ import se.alipsa.jparq.engine.SqlParser;
 import se.alipsa.jparq.engine.SqlParser.QualifiedExpansionColumn;
 import se.alipsa.jparq.engine.SqlParser.ValueTableDefinition;
 import se.alipsa.jparq.engine.SubqueryExecutor;
+import se.alipsa.jparq.engine.TableNotFoundException;
 import se.alipsa.jparq.engine.TemporalOperands;
 import se.alipsa.jparq.engine.UnnestTableBuilder;
 import se.alipsa.jparq.engine.ValueExpressionEvaluator;
@@ -1464,7 +1460,7 @@ public class JParqPreparedStatement implements PreparedStatement {
    */
   private Schema buildCteOutputSchema(SqlParser.CommonTableExpression cte, List<SqlParser.CommonTableExpression> ctes,
       Function<Column, Schema> outer, CteMemo memo) throws SQLException {
-    if (queryReferencesCte(cte.query(), cte.name())) {
+    if (findCteReferences(cte).found) {
       return null;
     }
     List<String> names = cte.columnAliases().isEmpty() ? queryLabels(cte.query()) : cte.columnAliases();
@@ -5606,8 +5602,13 @@ public class JParqPreparedStatement implements PreparedStatement {
     }
     // Only a WITH RECURSIVE declaration may self-reference; without the keyword
     // a matching name inside the body resolves to an enclosing CTE or table.
-    if (queryReferencesCte(cte.query(), cte.name())) {
+    CteReferenceFinder references = findCteReferences(cte);
+    if (references.found) {
       if (cte.recursive()) {
+        if (references.expressionReference) {
+          throw SqlExceptions.syntaxFailure(
+              "Recursive reference to CTE '" + cte.name().text() + "' must not appear within an expression subquery");
+        }
         return evaluateRecursiveCte(cte, available);
       }
       requireSelfReferenceTarget(cte, available);
@@ -5635,7 +5636,7 @@ public class JParqPreparedStatement implements PreparedStatement {
     }
     try {
       stmt.getConn().resolveTable(null, cte.name().text());
-    } catch (SQLException notATable) {
+    } catch (TableNotFoundException notATable) {
       throw new SQLException("CTE '" + cte.name().text() + "' references itself, but a CTE's own name is only visible"
           + " inside its body when the WITH clause is declared WITH RECURSIVE", notATable);
     }
@@ -5716,173 +5717,93 @@ public class JParqPreparedStatement implements PreparedStatement {
     return new CteResult(schema, List.copyOf(accumulated));
   }
 
-  private boolean queryReferencesCte(SqlParser.Query query, Identifier cteName) {
-    if (query == null || cteName == null) {
-      return false;
-    }
-    if (query instanceof SqlParser.Select select) {
-      Map<Identifier, Boolean> names = Map.of(cteName, Boolean.TRUE);
-      List<SqlParser.TableReference> refs = select.tableReferences();
-      if (refs != null) {
-        for (SqlParser.TableReference ref : refs) {
-          if (ref == null) {
-            continue;
-          }
-          if (ref.commonTableExpression() != null) {
-            if (cteName.matches(ref.commonTableExpression().name())) {
-              return true;
-            }
-            continue;
-          }
-          // CTE names are always unqualified, so a schema-qualified reference
-          // targets a physical table even when the table name matches.
-          if (ref.schemaName() != null && !ref.schemaName().isBlank()) {
-            continue;
-          }
-          Identifier refTable = Identifier.of(ref.tableName());
-          if (refTable != null && refTable.resolve(names) != null) {
-            return true;
-          }
-        }
-      }
-      return expressionsReferenceCte(select, cteName);
-    }
-    if (query instanceof SqlParser.SetQuery setQuery) {
-      for (SqlParser.SetComponent component : setQuery.components()) {
-        if (component != null && queryReferencesCte(component.query(), cteName)) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
   /**
-   * Determines whether a SELECT's expressions contain a subquery that reads the
-   * CTE's own name, covering scalar, EXISTS, and IN subqueries in the projection,
-   * predicates, grouping, ordering, and join conditions.
+   * Scans the complete original CTE body using lexical WITH scopes.
    *
-   * @param select
-   *          parsed SELECT whose expressions are inspected
-   * @param cteName
-   *          name of the CTE being evaluated
-   * @return {@code true} when an expression subquery references the CTE name
+   * @param cte
+   *          the declaration to inspect
+   * @return its reference scan, including invalid expression-subquery references
+   * @throws SQLException
+   *           if the body cannot be parsed
    */
-  private static boolean expressionsReferenceCte(SqlParser.Select select, Identifier cteName) {
-    List<Expression> expressions = new ArrayList<>(select.expressions());
-    expressions.add(select.where());
-    expressions.add(select.having());
-    expressions.addAll(select.groupByExpressions());
-    select.orderBy().forEach(key -> expressions.add(key.expression()));
-    if (select.tableReferences() != null) {
-      select.tableReferences().forEach(ref -> expressions.add(ref == null ? null : ref.joinCondition()));
+  private static CteReferenceFinder findCteReferences(SqlParser.CommonTableExpression cte) throws SQLException {
+    CteReferenceFinder finder = new CteReferenceFinder(cte.name());
+    try {
+      Select body = (Select) JSqlParserSupport.parseStatement(cte.sql());
+      JSqlParserSupport.visitExpressions(body, finder);
+      return finder;
+    } catch (net.sf.jsqlparser.JSQLParserException e) {
+      throw new SQLException("Cannot inspect CTE '" + cte.name().text() + "'", e);
     }
-    return new CteReferenceFinder(cteName).anyMatch(expressions);
   }
 
-  /**
-   * Finds unqualified references to a CTE name inside subqueries nested in
-   * expressions. SQL name resolution applies: a nested WITH declaration of the
-   * same name shadows the CTE for that query's body and for the bodies of later
-   * items in the same clause, a nested WITH RECURSIVE declaration shadows it for
-   * every item body of its clause, and schema-qualified references always target
-   * physical tables.
-   */
-  private static final class CteReferenceFinder extends JSqlParserSupport.NamedArgumentVisitor {
+  /** Finds references to one declaration while respecting nested WITH scopes. */
+  private static final class CteReferenceFinder extends JSqlParserSupport.StatementExpressionVisitor {
     private final Map<Identifier, Boolean> names;
     private boolean found;
-
-    CteReferenceFinder(Identifier cteName) {
-      this.names = Map.of(cteName, Boolean.TRUE);
-    }
+    private boolean insideExpression;
+    private boolean expressionReference;
 
     /**
-     * Scans expressions for a reference to the CTE name.
+     * Creates a scan for a single CTE declaration.
      *
-     * @param expressions
-     *          expressions to inspect, nulls allowed
-     * @return {@code true} when any expression references the CTE name
+     * @param cteName
+     *          the name whose references are sought
      */
-    boolean anyMatch(List<Expression> expressions) {
-      for (Expression expression : expressions) {
-        if (expression != null && !found) {
-          expression.accept(this, null);
-        }
-      }
-      return found;
+    CteReferenceFinder(Identifier cteName) {
+      this.names = Map.of(cteName, Boolean.TRUE);
     }
 
     /** {@inheritDoc} */
     @Override
     public <S> Void visit(Select nested, S context) {
-      checkSelect(nested);
-      return null;
+      boolean previous = insideExpression;
+      insideExpression = true;
+      try {
+        return super.visit(nested, context);
+      } finally {
+        insideExpression = previous;
+      }
     }
 
     /** {@inheritDoc} */
     @Override
-    public <S> Void visit(ParenthesedSelect nested, S context) {
-      checkSelect(nested);
-      return null;
+    protected void visitWithItem(WithItem<?> item, Runnable traversal) {
+      // visitQuery handles declaration order and recursive visibility explicitly.
     }
 
-    private void checkSelect(Select select) {
-      if (found || select == null) {
-        return;
-      }
+    /** {@inheritDoc} */
+    @Override
+    protected void visitQuery(Select select, Runnable traversal) {
       boolean shadowed = false;
       List<WithItem<?>> withItems = select.getWithItemsList();
       if (withItems != null && !withItems.isEmpty()) {
-        // JSqlParser reports the clause-level RECURSIVE keyword on the first
-        // item only; under RECURSIVE a same-named item is visible in every item
-        // body of the clause, including its own.
-        boolean clauseRecursive = withItems.get(0) != null && withItems.get(0).isRecursive();
+        boolean clauseRecursive = JSqlParserSupport.isRecursiveWith(withItems);
         boolean anyClaimsName = withItems.stream().anyMatch(this::claimsName);
         for (WithItem<?> item : withItems) {
           if (item == null) {
             continue;
           }
-          // An item body resolves in the enclosing scope unless the name is
-          // already shadowed for it by an earlier item or a recursive clause.
           if (!shadowed && !(clauseRecursive && anyClaimsName)) {
-            checkSelect(item.getSelect());
+            item.getSelect().accept(getSelectVisitor(), null);
           }
           if (claimsName(item)) {
             shadowed = true;
           }
         }
       }
-      if (shadowed) {
-        return;
-      }
-      if (select instanceof ParenthesedSelect parenthesed) {
-        checkSelect(parenthesed.getSelect());
-      } else if (select instanceof SetOperationList set) {
-        set.getSelects().forEach(this::checkSelect);
-      } else if (select instanceof PlainSelect plain) {
-        checkFromItem(plain.getFromItem());
-        List<Expression> expressions = new ArrayList<>();
-        if (plain.getJoins() != null) {
-          plain.getJoins().forEach(join -> {
-            checkFromItem(join.getRightItem());
-            if (join.getOnExpressions() != null) {
-              expressions.addAll(join.getOnExpressions());
-            }
-          });
-        }
-        plain.getSelectItems().forEach(item -> expressions.add(item.getExpression()));
-        expressions.add(plain.getWhere());
-        expressions.add(plain.getHaving());
-        if (plain.getGroupBy() != null && plain.getGroupBy().getGroupByExpressionList() != null) {
-          expressions.addAll(plain.getGroupBy().getGroupByExpressionList());
-        }
-        if (plain.getOrderByElements() != null) {
-          plain.getOrderByElements().forEach(key -> expressions.add(key.getExpression()));
-        }
-        anyMatch(expressions);
+      if (!shadowed) {
+        traversal.run();
       }
     }
 
+    /**
+     * Checks whether a local declaration shadows the target name.
+     *
+     * @param item
+     *          the local declaration
+     * @return whether its name matches the target
+     */
     private boolean claimsName(WithItem<?> item) {
       if (item == null) {
         return false;
@@ -5892,27 +5813,16 @@ public class JParqPreparedStatement implements PreparedStatement {
       return name != null && name.resolve(names) != null;
     }
 
-    private void checkFromItem(FromItem item) {
-      if (found || item == null) {
-        return;
-      }
-      if (item instanceof Table table) {
-        boolean qualified = table.getSchemaName() != null && !table.getSchemaName().isBlank()
-            || table.getDatabase() != null && table.getDatabase().getDatabaseName() != null
-                && !table.getDatabase().getDatabaseName().isBlank();
-        Identifier name = Identifier.of(table.getName());
-        if (!qualified && name != null && name.resolve(names) != null) {
-          found = true;
-        }
-      } else if (item instanceof ParenthesedSelect nested) {
-        checkSelect(nested);
-      } else if (item instanceof ParenthesedFromItem parenthesed) {
-        checkFromItem(parenthesed.getFromItem());
-        if (parenthesed.getJoins() != null) {
-          parenthesed.getJoins().forEach(join -> checkFromItem(join.getRightItem()));
-        }
-      } else if (item instanceof LateralSubSelect lateral) {
-        checkSelect(lateral.getSelect());
+    /** {@inheritDoc} */
+    @Override
+    protected void inspectTable(Table table) {
+      boolean qualified = table.getSchemaName() != null && !table.getSchemaName().isBlank()
+          || table.getDatabase() != null && table.getDatabase().getDatabaseName() != null
+              && !table.getDatabase().getDatabaseName().isBlank();
+      Identifier name = Identifier.of(table.getName());
+      if (!qualified && name != null && name.resolve(names) != null) {
+        found = true;
+        expressionReference |= insideExpression;
       }
     }
   }

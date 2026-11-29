@@ -1016,7 +1016,7 @@ public final class SqlParser {
     }
     // RECURSIVE is a clause-level keyword, but JSqlParser reports it on the
     // first WITH item only, so every item in the clause shares the flag.
-    boolean recursive = withItems.stream().anyMatch(item -> item != null && item.isRecursive());
+    boolean recursive = JSqlParserSupport.isRecursiveWith(withItems);
     List<CommonTableExpression> parsed = new ArrayList<>(withItems.size());
     List<CommonTableExpression> prior = new ArrayList<>();
     for (WithItem<?> item : withItems) {

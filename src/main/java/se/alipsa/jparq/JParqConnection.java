@@ -29,6 +29,7 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import se.alipsa.jparq.engine.HfTableDiscovery;
 import se.alipsa.jparq.engine.Identifier;
+import se.alipsa.jparq.engine.TableNotFoundException;
 import se.alipsa.jparq.helper.JParqUtil;
 
 /** An implementation of the java.sql.Connection interface for parquet files. */
@@ -101,7 +102,9 @@ public class JParqConnection implements Connection {
    *          logical table name
    * @return immutable {@link TableLocation} describing the table
    * @throws SQLException
-   *           if the table cannot be found or the provided table name is blank
+   *           if catalog discovery fails or the provided table name is blank
+   * @throws TableNotFoundException
+   *           if the table does not exist in the discovered catalog
    */
   public TableLocation resolveTable(String schemaName, String tableName) throws SQLException {
     String effectiveSchema = (schemaName == null || schemaName.isBlank()) ? DEFAULT_SCHEMA : schemaName;
@@ -113,7 +116,7 @@ public class JParqConnection implements Connection {
         return location;
       }
     }
-    throw new SQLException("Table not found: " + effectiveSchema + "." + tableName);
+    throw new TableNotFoundException(effectiveSchema, tableName);
   }
 
   /**

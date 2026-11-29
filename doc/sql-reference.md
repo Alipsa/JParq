@@ -618,6 +618,11 @@ A CTE body that references its own name without the keyword and without an enclo
 rejected with an error stating that self-reference requires `WITH RECURSIVE`. In particular, writing a recursive
 query with plain `WITH` is an error; earlier versions iterated it anyway.
 
+A nested WITH declaration shadows an enclosing CTE in its query body and in later items of the same clause;
+WITH RECURSIVE makes that shadowing apply to all item bodies. Shadowed references do not cause the enclosing
+CTE to iterate. Recursive references inside expression subqueries (scalar, EXISTS, IN, ANY, SOME, or ALL) are
+rejected with SQLState `42000`.
+
 Recursive CTEs keep the anchor's numeric types, decimal precision, and scale; recursive schemas are not widened
 across iterations. Recursive values that need fractional truncation or decimal rounding, or that exceed integer
 ranges or decimal precision, fail with `SQLException` (SQLState `22003`).

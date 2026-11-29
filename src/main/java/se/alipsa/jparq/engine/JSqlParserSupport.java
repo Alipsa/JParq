@@ -1,5 +1,6 @@
 package se.alipsa.jparq.engine;
 
+import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -16,6 +17,7 @@ import net.sf.jsqlparser.parser.ParseException;
 import net.sf.jsqlparser.parser.StringProvider;
 import net.sf.jsqlparser.parser.TokenMgrException;
 import net.sf.jsqlparser.parser.feature.Feature;
+import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.Statement;
 import net.sf.jsqlparser.statement.select.FromItemVisitorAdapter;
 import net.sf.jsqlparser.statement.select.LateralSubSelect;
@@ -30,11 +32,23 @@ import net.sf.jsqlparser.statement.select.SelectVisitorAdapter;
 import net.sf.jsqlparser.statement.select.SetOperationList;
 import net.sf.jsqlparser.statement.select.TableFunction;
 import net.sf.jsqlparser.statement.select.Values;
+import net.sf.jsqlparser.statement.select.WithItem;
 import se.alipsa.jparq.helper.TemporalEscapeValidation;
 
 /** Shares identifier-aware JSqlParser entry points across query planning. */
 public final class JSqlParserSupport {
   private JSqlParserSupport() {
+  }
+
+  /**
+   * Reads the clause-level RECURSIVE keyword regardless of which item carries it.
+   *
+   * @param items
+   *          the WITH declarations, possibly null
+   * @return whether the WITH clause is potentially recursive
+   */
+  public static boolean isRecursiveWith(List<WithItem<?>> items) {
+    return items != null && items.stream().anyMatch(item -> item != null && item.isRecursive());
   }
 
   /**
@@ -69,6 +83,13 @@ public final class JSqlParserSupport {
     FromItemVisitorAdapter<Void> sources = new FromItemVisitorAdapter<>() {
       /** {@inheritDoc} */
       @Override
+      public <S> Void visit(Table table, S context) {
+        expressions.inspectTable(table);
+        return super.visit(table, context);
+      }
+
+      /** {@inheritDoc} */
+      @Override
       public <S> Void visit(ParenthesedSelect select, S context) {
         return select.accept(getSelectVisitor(), context);
       }
@@ -96,33 +117,56 @@ public final class JSqlParserSupport {
         new SelectItemVisitorAdapter<>(expressions), sources) {
       /** {@inheritDoc} */
       @Override
+      public <S> Void visit(WithItem<?> item, S context) {
+        expressions.visitWithItem(item, () -> super.visit(item, context));
+        return null;
+      }
+
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(ParenthesedSelect select, S context) {
+        expressions.visitQuery(select, () -> super.visit(select, context));
+        return null;
+      }
+
+      /** {@inheritDoc} */
+      @Override
       public <S> Void visit(SetOperationList set, S context) {
-        inspectRowCounts(set, expressions);
-        visitWithItems(set.getWithItemsList(), context);
-        super.visit(set, context);
-        expressions.visitOrderBy(set.getOrderByElements(), context);
-        if (set.getOffset() != null) {
-          expressions.visitExpression(set.getOffset().getOffset(), context);
-        }
-        if (set.getFetch() != null) {
-          expressions.visitExpression(set.getFetch().getExpression(), context);
-        }
-        return expressions.visitLimit(set.getLimit(), context);
+        expressions.visitQuery(set, () -> {
+          inspectRowCounts(set, expressions);
+          visitWithItems(set.getWithItemsList(), context);
+          super.visit(set, context);
+          expressions.visitOrderBy(set.getOrderByElements(), context);
+          if (set.getOffset() != null) {
+            expressions.visitExpression(set.getOffset().getOffset(), context);
+          }
+          if (set.getFetch() != null) {
+            expressions.visitExpression(set.getFetch().getExpression(), context);
+          }
+          expressions.visitLimit(set.getLimit(), context);
+        });
+        return null;
       }
 
       /** {@inheritDoc} */
       @Override
       public <S> Void visit(PlainSelect select, S context) {
-        inspectRowCounts(select, expressions);
-        super.visit(select, context);
-        return expressions.visitLimit(select.getLimit(), context);
+        expressions.visitQuery(select, () -> {
+          inspectRowCounts(select, expressions);
+          super.visit(select, context);
+          expressions.visitLimit(select.getLimit(), context);
+        });
+        return null;
       }
 
       /** {@inheritDoc} */
       @Override
       public <S> Void visit(Values values, S context) {
-        visitWithItems(values.getWithItemsList(), context);
-        return expressions.visitExpressions(values.getExpressions(), context);
+        expressions.visitQuery(values, () -> {
+          visitWithItems(values.getWithItemsList(), context);
+          expressions.visitExpressions(values.getExpressions(), context);
+        });
+        return null;
       }
     };
     sources.setSelectVisitor(selects);
@@ -200,6 +244,47 @@ public final class JSqlParserSupport {
     }
 
     /**
+     * Traverses a query within its lexical scope. Subclasses may inspect WITH
+     * declarations before invoking the body traversal or skip a shadowed scope.
+     *
+     * @param select
+     *          the query being visited
+     * @param traversal
+     *          the query's default traversal
+     */
+    protected void visitQuery(Select select, Runnable traversal) {
+      traversal.run();
+    }
+
+    /**
+     * Traverses a WITH item; scope-aware visitors may handle it in visitQuery.
+     *
+     * @param item
+     *          the declaration being visited
+     * @param traversal
+     *          the declaration's default traversal
+     */
+    protected void visitWithItem(WithItem<?> item, Runnable traversal) {
+      traversal.run();
+    }
+
+    /**
+     * Inspects a table source, including sources in parenthesized join groups.
+     *
+     * @param table
+     *          the table reference
+     */
+    protected void inspectTable(Table table) {
+      // Subclasses may inspect table references alongside expressions.
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public <S> Void visit(Select select, S context) {
+      return select.accept(getSelectVisitor(), context);
+    }
+
+    /**
      * Inspects an operand with its row-limiting clause context.
      *
      * @param expression
@@ -214,7 +299,7 @@ public final class JSqlParserSupport {
     /** {@inheritDoc} */
     @Override
     public final <S> Void visit(AnyComparisonExpression comparison, S context) {
-      return comparison.getSelect().accept(getSelectVisitor(), context);
+      return visit(comparison.getSelect(), context);
     }
   }
 
