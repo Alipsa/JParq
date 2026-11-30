@@ -25,7 +25,6 @@ import java.time.format.ResolverStyle;
 import java.time.temporal.ChronoField;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.TemporalAccessor;
-import java.time.temporal.UnsupportedTemporalTypeException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -291,16 +290,18 @@ public final class DateTimeFunctions {
 
   /**
    * JDBC TIMESTAMPADD implementation supporting the SQL_TSI units and their bare
-   * keyword forms, with fractional seconds measured in nanoseconds.
+   * keyword forms, with fractional seconds measured in nanoseconds. A sub-day
+   * unit applied to a date-only value promotes it to midnight and returns a
+   * timestamp; a day-or-larger unit applied to a time-only value is rejected
+   * rather than leaking an unchecked temporal exception (issue #345).
    *
    * @param args
    *          arguments: interval unit, interval value, timestamp
    * @return adjusted temporal or {@code null} on invalid input
    * @throws IllegalArgumentException
    *           if the amount is invalid (22018), numeric arithmetic overflows
-   *           (22003), or the resulting datetime exceeds its range (22008)
-   * @throws UnsupportedTemporalTypeException
-   *           if the interval unit is unsupported by the target temporal type
+   *           (22003), the resulting datetime exceeds its range (22008), or a
+   *           day-or-larger unit is applied to a time-only value (0A000)
    */
   public static Object timestampAdd(List<Object> args) {
     if (args == null || args.size() < 3) {
@@ -327,9 +328,6 @@ public final class DateTimeFunctions {
       return applyAdd(target, amount.longValue(), unit);
     } catch (ArithmeticException exception) {
       throw timestampOverflow("TIMESTAMPADD", "22003", "numeric value out of range", exception);
-    } catch (UnsupportedTemporalTypeException exception) {
-      // Unsupported units are distinct from datetime range overflow (issue #345).
-      throw exception;
     } catch (DateTimeException exception) {
       throw timestampOverflow("TIMESTAMPADD", "22008", "datetime field overflow", exception);
     }
@@ -337,7 +335,10 @@ public final class DateTimeFunctions {
 
   /**
    * JDBC TIMESTAMPDIFF implementation supporting the SQL_TSI units and their bare
-   * keyword forms, with fractional seconds measured in nanoseconds.
+   * keyword forms, with fractional seconds measured in nanoseconds. Date-only
+   * operands are taken at midnight and time-only operands on their canonical
+   * 1970-01-01 date before the difference is measured, so every unit is supported
+   * instead of leaking an unchecked temporal exception (issue #345).
    *
    * @param args
    *          arguments: interval unit, start timestamp, end timestamp
@@ -355,8 +356,8 @@ public final class DateTimeFunctions {
     }
     ChronoUnit unit = toChronoUnit(unitToken);
     boolean quarter = isQuarter(unitToken);
-    java.time.temporal.Temporal start = toTemporal(args.get(1));
-    java.time.temporal.Temporal end = toTemporal(args.get(2));
+    LocalDateTime start = toDiffLocalDateTime(toTemporal(args.get(1)));
+    LocalDateTime end = toDiffLocalDateTime(toTemporal(args.get(2)));
     if (start == null || end == null) {
       return null;
     }
@@ -663,11 +664,39 @@ public final class DateTimeFunctions {
   }
 
   /**
+   * Reports whether an interval unit is shorter than one day and therefore needs
+   * time-of-day fields that a bare DATE does not carry.
+   *
+   * @param unit
+   *          the interval unit
+   * @return true for NANOS through HOURS, false for DAYS and larger units
+   */
+  private static boolean isSubDay(ChronoUnit unit) {
+    return unit.getDuration().compareTo(Duration.ofDays(1)) < 0;
+  }
+
+  /**
+   * Rejects applying a calendar (day-or-larger) interval unit to a TIME operand,
+   * which has no date fields to adjust, matching the behavior of other JDBC
+   * drivers instead of leaking an unchecked temporal exception.
+   *
+   * @param unit
+   *          the calendar unit that cannot be applied to a time
+   * @return the classified rejection carrying SQLState 0A000
+   */
+  private static IllegalArgumentException calendarUnitOnTime(ChronoUnit unit) {
+    return SqlExceptions.unsupportedFeature("TIMESTAMPADD: " + unit + " cannot be applied to a TIME operand");
+  }
+
+  /**
    * Adds a signed interval without narrowing its amount, rejecting JDBC storage
    * overflow while preserving calendar and time-zone normalization. Normalization
    * may cross New Year, so a one-year difference is allowed; millisecond wrapping
    * shifts the result by hundreds of millions of years. JDBC date and timestamp
-   * results before year 1 are rejected because their era cannot round-trip.
+   * results before year 1 are rejected because their era cannot round-trip. A
+   * sub-day unit applied to a date-only value promotes it to midnight and returns
+   * a timestamp, and a day-or-larger unit applied to a time-only value is
+   * rejected rather than leaking an unchecked temporal exception (issue #345).
    *
    * @param target
    *          temporal input
@@ -679,7 +708,7 @@ public final class DateTimeFunctions {
    * @throws ArithmeticException
    *           if interval arithmetic overflows
    * @throws DateTimeException
-   *           if the result exceeds the temporal range or the unit is unsupported
+   *           if the result exceeds the temporal range
    */
   private static Object applyAdd(Object target, long amount, ChronoUnit unit) {
     if (target instanceof OffsetDateTime odt) {
@@ -697,6 +726,15 @@ public final class DateTimeFunctions {
       return result;
     }
     if (target instanceof Date d) {
+      if (isSubDay(unit)) {
+        // A sub-day unit needs time-of-day fields a DATE lacks, so promote the
+        // date to midnight, add, and return a TIMESTAMP (issue #345).
+        LocalDateTime adjusted = d.toLocalDate().atStartOfDay().plus(amount, unit);
+        if (adjusted.getYear() < 1) {
+          throw new DateTimeException("TIMESTAMP out of range: " + adjusted);
+        }
+        return Timestamp.valueOf(adjusted);
+      }
       LocalDate adjusted = d.toLocalDate().plus(amount, unit);
       Date result = Date.valueOf(adjusted);
       if (adjusted.getYear() < 1 || Math.abs((long) result.toLocalDate().getYear() - adjusted.getYear()) > 1) {
@@ -705,16 +743,30 @@ public final class DateTimeFunctions {
       return result;
     }
     if (target instanceof LocalDate ld) {
+      if (isSubDay(unit)) {
+        // Promote a date to midnight so a sub-day unit has fields to adjust
+        // (issue #345).
+        return ld.atStartOfDay().plus(amount, unit);
+      }
       return ld.plus(amount, unit);
     }
     if (target instanceof LocalTime lt) {
+      if (!isSubDay(unit)) {
+        throw calendarUnitOnTime(unit);
+      }
       return lt.plus(amount, unit);
     }
     if (target instanceof Time t) {
+      if (!isSubDay(unit)) {
+        throw calendarUnitOnTime(unit);
+      }
       LocalTime adjusted = toLocalTime(t).plus(amount, unit);
       return toTime(adjusted);
     }
     if (target instanceof OffsetTime ot) {
+      if (!isSubDay(unit)) {
+        throw calendarUnitOnTime(unit);
+      }
       return ot.plus(amount, unit);
     }
     return null;
@@ -757,6 +809,29 @@ public final class DateTimeFunctions {
     TemporalAccessor ta = toTemporalAccessor(value);
     if (ta instanceof java.time.temporal.Temporal temporal) {
       return temporal;
+    }
+    return null;
+  }
+
+  /**
+   * Normalizes a TIMESTAMPDIFF operand to a local timestamp so that every
+   * interval unit is supported. A date-only operand is taken at midnight and a
+   * time-only operand on its canonical 1970-01-01 date, matching how other JDBC
+   * drivers align DATE and TIME values for sub-day and calendar units.
+   *
+   * @param temporal
+   *          the operand as resolved by {@link #toTemporal}, possibly null
+   * @return the operand as a local timestamp, or null when not a supported type
+   */
+  private static LocalDateTime toDiffLocalDateTime(java.time.temporal.Temporal temporal) {
+    if (temporal instanceof LocalDateTime ldt) {
+      return ldt;
+    }
+    if (temporal instanceof LocalDate ld) {
+      return ld.atStartOfDay();
+    }
+    if (temporal instanceof LocalTime lt) {
+      return LocalDateTime.of(1970, 1, 1, lt.getHour(), lt.getMinute(), lt.getSecond(), lt.getNano());
     }
     return null;
   }

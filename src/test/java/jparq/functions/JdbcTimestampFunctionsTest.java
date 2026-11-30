@@ -6,12 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Paths;
+import java.sql.Date;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.sql.Time;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.temporal.UnsupportedTemporalTypeException;
+import java.time.LocalTime;
 import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
@@ -212,12 +214,85 @@ class JdbcTimestampFunctionsTest {
   }
 
   /**
-   * Keeps unsupported units distinct from datetime field overflow (issue #345).
+   * Promotes a date to midnight for sub-day units instead of leaking an
+   * unsupported-temporal-type exception (issue #345).
    */
   @Test
-  void unsupportedTimestampUnitIsNotRangeOverflow() {
-    assertThrows(UnsupportedTemporalTypeException.class,
-        () -> DateTimeFunctions.timestampAdd(List.of("SQL_TSI_HOUR", 1L, LocalDate.of(2024, 1, 1))));
+  void subDayUnitOnDatePromotesToMidnightTimestamp() {
+    assertEquals(Timestamp.valueOf(LocalDateTime.of(2024, 1, 1, 1, 0)),
+        DateTimeFunctions.timestampAdd(List.of("SQL_TSI_HOUR", 1L, Date.valueOf(LocalDate.of(2024, 1, 1)))));
+    assertEquals(LocalDateTime.of(2024, 1, 1, 1, 0),
+        DateTimeFunctions.timestampAdd(List.of("SQL_TSI_HOUR", 1L, LocalDate.of(2024, 1, 1))));
+    assertEquals(24L, DateTimeFunctions.timestampDiff(
+        List.of("SQL_TSI_HOUR", Date.valueOf(LocalDate.of(2024, 1, 1)), Date.valueOf(LocalDate.of(2024, 1, 2)))));
+  }
+
+  /**
+   * Rejects a day-or-larger unit applied to a time operand with a classified
+   * error instead of leaking an unsupported-temporal-type exception (issue #345).
+   */
+  @Test
+  void dayUnitOnTimeIsClassifiedNotLeaked() {
+    IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+        () -> DateTimeFunctions.timestampAdd(List.of("SQL_TSI_DAY", 1L, Time.valueOf(LocalTime.of(10, 0)))));
+    SQLException cause = (SQLException) failure.getCause();
+    assertEquals("0A000", cause.getSQLState());
+  }
+
+  /**
+   * Executes the issue #345 addition reproductions: a sub-day unit on a DATE
+   * literal promotes the date to midnight and returns a timestamp.
+   *
+   * @param unit
+   *          sub-day JDBC interval constant
+   * @param amount
+   *          interval count
+   * @param expectedAdd
+   *          promoted timestamp after the addition
+   * @throws Exception
+   *           if JDBC execution fails
+   */
+  @ParameterizedTest
+  @CsvSource(value = {
+      "SQL_TSI_FRAC_SECOND | 500000000 | 2024-01-01 00:00:00.500", "SQL_TSI_SECOND | 1 | 2024-01-01 00:00:01",
+      "SQL_TSI_MINUTE | 30 | 2024-01-01 00:30:00", "SQL_TSI_HOUR | 1 | 2024-01-01 01:00:00"
+  }, delimiter = '|')
+  void subDayUnitOnDateLiteralExecutes(String unit, long amount, String expectedAdd) throws Exception {
+    var directory = Paths.get(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT TIMESTAMPADD(" + unit + ", " + amount + ", DATE '2024-01-01')")) {
+      assertTrue(result.next());
+      assertEquals(Timestamp.valueOf(expectedAdd), result.getTimestamp(1));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Executes the issue #345 difference reproductions: a sub-day unit between two
+   * DATE literals measures the promoted midnight-to-midnight span.
+   *
+   * @param unit
+   *          sub-day JDBC interval constant
+   * @param expected
+   *          difference for one day expressed in the unit
+   * @throws Exception
+   *           if JDBC execution fails
+   */
+  @ParameterizedTest
+  @CsvSource(value = {
+      "SQL_TSI_FRAC_SECOND | 86400000000000", "SQL_TSI_SECOND | 86400", "SQL_TSI_MINUTE | 1440", "SQL_TSI_HOUR | 24"
+  }, delimiter = '|')
+  void subDayUnitOnDateDiffExecutes(String unit, long expected) throws Exception {
+    var directory = Paths.get(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement();
+        var result = statement
+            .executeQuery("SELECT TIMESTAMPDIFF(" + unit + ", DATE '2024-01-01', DATE '2024-01-02')")) {
+      assertTrue(result.next());
+      assertEquals(expected, result.getLong(1));
+      assertFalse(result.next());
+    }
   }
 
   /**
