@@ -150,7 +150,9 @@ class FunctionEscapeResolverTest {
 
   /**
    * Resolves many independent escapes in a single statement, as emitted by
-   * generated multi-row VALUES lists.
+   * generated multi-row VALUES lists. This is a correctness guard only; the pass
+   * count is benchmarked rather than asserted because wall-clock timing
+   * assertions are flaky.
    */
   @Test
   void resolvesManyIndependentEscapes() {

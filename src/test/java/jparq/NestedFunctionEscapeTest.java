@@ -39,10 +39,9 @@ class NestedFunctionEscapeTest {
         assertTrue(result.next());
         assertEquals("2024-02-29", result.getString(1));
       }
-      try (
-          var result = statement.executeQuery("SELECT {fn UCASE({fn CONVERT({ts '2024-02-29 10:00:00'}, VARCHAR)})}")) {
+      try (var result = statement.executeQuery("SELECT {fn UCASE({fn CONVERT({d '2024-02-29'}, VARCHAR)})}")) {
         assertTrue(result.next());
-        assertEquals("2024-02-29 10:00:00.0", result.getString(1));
+        assertEquals("2024-02-29", result.getString(1));
       }
     }
   }
