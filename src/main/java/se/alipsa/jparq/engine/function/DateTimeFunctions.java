@@ -264,8 +264,8 @@ public final class DateTimeFunctions {
   }
 
   /**
-   * JDBC TIMESTAMPADD implementation supporting SQL_TSI units, with
-   * SQL_TSI_FRAC_SECOND measured in nanoseconds.
+   * JDBC TIMESTAMPADD implementation supporting the SQL_TSI units and their bare
+   * keyword forms, with fractional seconds measured in nanoseconds.
    *
    * @param args
    *          arguments: interval unit, interval value, timestamp
@@ -310,8 +310,8 @@ public final class DateTimeFunctions {
   }
 
   /**
-   * JDBC TIMESTAMPDIFF implementation supporting SQL_TSI units, with
-   * SQL_TSI_FRAC_SECOND measured in nanoseconds.
+   * JDBC TIMESTAMPDIFF implementation supporting the SQL_TSI units and their bare
+   * keyword forms, with fractional seconds measured in nanoseconds.
    *
    * @param args
    *          arguments: interval unit, start timestamp, end timestamp
@@ -697,7 +697,7 @@ public final class DateTimeFunctions {
   private static ChronoUnit toChronoUnit(String token) {
     String normalized = token.replace("'", "").trim().toUpperCase(Locale.ROOT);
     return switch (normalized) {
-      case "SQL_TSI_FRAC_SECOND" -> ChronoUnit.NANOS;
+      case "SQL_TSI_FRAC_SECOND", "FRAC_SECOND" -> ChronoUnit.NANOS;
       case "SQL_TSI_SECOND", "SECOND" -> ChronoUnit.SECONDS;
       case "SQL_TSI_MINUTE", "MINUTE" -> ChronoUnit.MINUTES;
       case "SQL_TSI_HOUR", "HOUR" -> ChronoUnit.HOURS;
@@ -712,6 +712,19 @@ public final class DateTimeFunctions {
   private static boolean isQuarter(String token) {
     String normalized = token.replace("'", "").trim().toUpperCase(Locale.ROOT);
     return "SQL_TSI_QUARTER".equals(normalized) || "QUARTER".equals(normalized);
+  }
+
+  /**
+   * Reports whether a token names an interval unit accepted by TIMESTAMPADD and
+   * TIMESTAMPDIFF, in either the {@code SQL_TSI_*} JDBC constant form or the bare
+   * unprefixed keyword form.
+   *
+   * @param token
+   *          interval unit token, possibly null
+   * @return true when the token resolves to a supported interval unit
+   */
+  public static boolean isTimestampUnit(String token) {
+    return token != null && (toChronoUnit(token) != null || isQuarter(token));
   }
 
   private static java.time.temporal.Temporal toTemporal(Object value) {

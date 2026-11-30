@@ -222,7 +222,9 @@ list during preparation, so the error can occur during execution, materializatio
 ### TIMESTAMPADD and TIMESTAMPDIFF
 
 Both accept all nine JDBC `SQL_TSI_*` interval constants, as native calls or `{fn ...}` escapes, with or without
-`FROM`. `SQL_TSI_FRAC_SECOND` counts nanoseconds; the other units range from seconds through years.
+`FROM`. Each constant also accepts its unprefixed keyword form (`DAY` for `SQL_TSI_DAY`, and so on); `FRAC_SECOND`
+counts nanoseconds and the other units range from seconds through years. A quoted or qualified identifier in the
+unit position remains a column reference.
 
 ### String functions
 
