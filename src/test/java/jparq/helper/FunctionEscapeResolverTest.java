@@ -124,11 +124,47 @@ class FunctionEscapeResolverTest {
         .resolveJdbcFunctionEscapes("select {fn ucase({fn lcase('a')})}, {fn UCASE({fn lcase('b')})}"));
   }
 
-  /** Leaves non-function escapes inside function arguments for the parser. */
+  /**
+   * Rewrites the enclosing escape while keeping balanced non-function escapes for
+   * the parser.
+   */
   @Test
-  void leavesNonFunctionEscapesInsideArguments() {
-    assertEquals("SELECT {fn YEAR({d '2024-02-29'})}, UPPER(LOWER('a'))", FunctionEscapeResolver
+  void nonFunctionEscapesInsideArgumentsPassThrough() {
+    assertEquals("SELECT YEAR({d '2024-02-29'}), UPPER(LOWER('a'))", FunctionEscapeResolver
         .resolveJdbcFunctionEscapes("SELECT {fn YEAR({d '2024-02-29'})}, {fn UCASE({fn LCASE('a')})}"));
+  }
+
+  /**
+   * Rewrites CONVERT escapes whose arguments contain non-function escapes or
+   * nested function escapes, so the CAST rewrite still runs.
+   */
+  @Test
+  void convertEscapeResolvesEscapedArguments() {
+    assertEquals("SELECT CAST({d '2024-02-29'} AS VARCHAR)",
+        FunctionEscapeResolver.resolveJdbcFunctionEscapes("SELECT {fn CONVERT({d '2024-02-29'}, VARCHAR)}"));
+    assertEquals("SELECT CAST(CURRENT_DATE AS VARCHAR)",
+        FunctionEscapeResolver.resolveJdbcFunctionEscapes("SELECT {fn CONVERT({fn CURDATE()}, VARCHAR)}"));
+    assertEquals("SELECT UPPER(CAST({ts '2024-02-29 10:00:00'} AS VARCHAR))", FunctionEscapeResolver
+        .resolveJdbcFunctionEscapes("SELECT {fn UCASE({fn CONVERT({ts '2024-02-29 10:00:00'}, VARCHAR)})}"));
+  }
+
+  /**
+   * Resolves many independent escapes in a single statement, as emitted by
+   * generated multi-row VALUES lists.
+   */
+  @Test
+  void resolvesManyIndependentEscapes() {
+    StringBuilder input = new StringBuilder("SELECT ");
+    StringBuilder expected = new StringBuilder("SELECT ");
+    for (int i = 0; i < 50; i++) {
+      if (i > 0) {
+        input.append(", ");
+        expected.append(", ");
+      }
+      input.append("{fn UCASE('v").append(i).append("')}");
+      expected.append("UPPER('v").append(i).append("')");
+    }
+    assertEquals(expected.toString(), FunctionEscapeResolver.resolveJdbcFunctionEscapes(input.toString()));
   }
 
   /**

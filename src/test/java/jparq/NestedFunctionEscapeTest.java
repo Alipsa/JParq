@@ -5,7 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.sql.DriverManager;
-import java.time.LocalDate;
+import java.sql.Timestamp;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -33,23 +33,32 @@ class NestedFunctionEscapeTest {
       try (
           var result = statement.executeQuery("SELECT {fn TIMESTAMPADD(SQL_TSI_DAY, 1, {ts '2024-01-01 00:00:00'})}")) {
         assertTrue(result.next());
-        assertEquals("2024-01-02 00:00:00.0", String.valueOf(result.getObject(1)));
+        assertEquals(Timestamp.valueOf("2024-01-02 00:00:00"), result.getTimestamp(1));
+      }
+      try (var result = statement.executeQuery("SELECT {fn CONVERT({d '2024-02-29'}, VARCHAR)}")) {
+        assertTrue(result.next());
+        assertEquals("2024-02-29", result.getString(1));
+      }
+      try (
+          var result = statement.executeQuery("SELECT {fn UCASE({fn CONVERT({ts '2024-02-29 10:00:00'}, VARCHAR)})}")) {
+        assertTrue(result.next());
+        assertEquals("2024-02-29 10:00:00.0", result.getString(1));
       }
     }
   }
 
   /**
-   * The time-dependent issue reproduction executes and lands one day past the
-   * current timestamp.
+   * The time-dependent issue reproduction still executes, comparing its own
+   * timestamps inside the statement so the result holds across midnight.
    */
   @Test
   void nestedNowEscapeExecutesOneDayAhead() throws Exception {
+    String sql = "SELECT {fn TIMESTAMPDIFF(SQL_TSI_DAY, {fn NOW()}, {fn TIMESTAMPADD(SQL_TSI_DAY, 1, {fn NOW()})})}";
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory.toAbsolutePath());
         var statement = connection.createStatement();
-        var result = statement.executeQuery("SELECT {fn TIMESTAMPADD(SQL_TSI_DAY, 1, {fn NOW()})}")) {
+        var result = statement.executeQuery(sql)) {
       assertTrue(result.next());
-      String actual = String.valueOf(result.getObject(1));
-      assertEquals(LocalDate.now().plusDays(1).toString(), actual.substring(0, 10));
+      assertEquals(1L, result.getLong(1));
     }
   }
 
