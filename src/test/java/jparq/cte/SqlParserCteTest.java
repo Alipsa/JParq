@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import se.alipsa.jparq.engine.SqlParser;
 
@@ -160,5 +161,55 @@ class SqlParserCteTest {
       }
       return false;
     }), "Each set component should be able to reference the CTE");
+  }
+
+  /**
+   * Verifies that the RECURSIVE keyword is recorded on every CTE of the clause.
+   */
+  @Test
+  void parseSelectRecordsRecursiveKeywordOnAllClauseItems() {
+    var recursive = SqlParser.parseSelect("""
+        WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3),
+        c AS (SELECT 1 AS x)
+        SELECT n FROM r
+        """);
+    assertTrue(recursive.commonTableExpressions().stream().allMatch(SqlParser.CommonTableExpression::recursive),
+        "RECURSIVE is clause-level and should apply to every CTE of the clause");
+
+    var plain = SqlParser.parseSelect("WITH c AS (SELECT 1 AS x) SELECT x FROM c");
+    assertFalse(plain.commonTableExpressions().getFirst().recursive(),
+        "A WITH clause without the RECURSIVE keyword must not mark its CTEs recursive");
+  }
+
+  /**
+   * Records reference classification from the original AST during CTE parsing.
+   *
+   * @param body
+   *          the CTE body
+   * @param selfReferenced
+   *          whether the declaration is referenced
+   * @param inExpression
+   *          whether an expression subquery contains a reference
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "SELECT 1 AS x | false | false", "SELECT x FROM c | true | false",
+      "SELECT c.x FROM ((SELECT 1 AS k) a JOIN c ON true) | true | false",
+      "SELECT x FROM (SELECT x FROM c) t | true | false", "SELECT (SELECT x FROM c) AS x | true | true",
+      "SELECT 1 AS x WHERE EXISTS (SELECT 1 FROM c) | true | true",
+      "SELECT 1 AS x WHERE 1 = ANY (SELECT x FROM c) | true | true",
+      "SELECT 1 AS x WHERE EXISTS (SELECT 1 UNION SELECT 2 ORDER BY (SELECT x FROM c)) | true | true",
+      "WITH c AS (SELECT 5 AS x) SELECT x FROM c | false | false",
+      "SELECT (WITH c AS (SELECT 5 AS x) SELECT x FROM c) AS x | false | false",
+      "SELECT 1 AS x UNION ALL (WITH c AS (SELECT 5 AS x) SELECT x FROM c) | false | false",
+      "SELECT x FROM other.c | false | false"
+  })
+  void parseRecordsCteReferenceClassification(String body, boolean selfReferenced, boolean inExpression) {
+    for (String clause : List.of("WITH", "WITH RECURSIVE")) {
+      var cte = SqlParser.parseQuery(clause + " c AS (" + body + ") SELECT x FROM c").commonTableExpressions()
+          .getFirst();
+      assertEquals(selfReferenced, cte.selfReferenced());
+      assertEquals(inExpression, cte.selfReferencedInExpression());
+    }
   }
 }

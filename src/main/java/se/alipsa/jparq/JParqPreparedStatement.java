@@ -66,6 +66,7 @@ import net.sf.jsqlparser.expression.SignedExpression;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.select.OrderByElement;
+import net.sf.jsqlparser.statement.select.ParenthesedSelect;
 import net.sf.jsqlparser.statement.select.Select;
 import org.apache.avro.LogicalType;
 import org.apache.avro.LogicalTypes;
@@ -118,6 +119,7 @@ import se.alipsa.jparq.engine.SqlParser;
 import se.alipsa.jparq.engine.SqlParser.QualifiedExpansionColumn;
 import se.alipsa.jparq.engine.SqlParser.ValueTableDefinition;
 import se.alipsa.jparq.engine.SubqueryExecutor;
+import se.alipsa.jparq.engine.TableNotFoundException;
 import se.alipsa.jparq.engine.TemporalOperands;
 import se.alipsa.jparq.engine.UnnestTableBuilder;
 import se.alipsa.jparq.engine.ValueExpressionEvaluator;
@@ -1457,7 +1459,7 @@ public class JParqPreparedStatement implements PreparedStatement {
    */
   private Schema buildCteOutputSchema(SqlParser.CommonTableExpression cte, List<SqlParser.CommonTableExpression> ctes,
       Function<Column, Schema> outer, CteMemo memo) throws SQLException {
-    if (queryReferencesCte(cte.query(), cte.name())) {
+    if (cte.selfReferenced()) {
       return null;
     }
     List<String> names = cte.columnAliases().isEmpty() ? queryLabels(cte.query()) : cte.columnAliases();
@@ -5597,10 +5599,47 @@ public class JParqPreparedStatement implements PreparedStatement {
     if (cte == null) {
       throw new SQLException("CTE definition cannot be null");
     }
-    if (queryReferencesCte(cte.query(), cte.name())) {
-      return evaluateRecursiveCte(cte, available);
+    // Only a WITH RECURSIVE declaration may self-reference; without the keyword
+    // a matching name inside the body resolves to an enclosing CTE or table.
+    if (cte.selfReferenced()) {
+      if (cte.recursive()) {
+        if (cte.selfReferencedInExpression()) {
+          throw SqlExceptions.syntaxFailure(
+              "Recursive reference to CTE '" + cte.name().text() + "' must not appear within an expression subquery");
+        }
+        return evaluateRecursiveCte(cte, available);
+      }
+      requireSelfReferenceTarget(cte, available);
     }
     return executeCteQuery(cte.sql(), available, cte.name(), cte.columnAliases());
+  }
+
+  /**
+   * Rejects a non-recursive CTE whose body references its own name when neither
+   * an enclosing CTE nor a physical table resolves that name, so the failure
+   * explains that self-reference requires the RECURSIVE keyword instead of
+   * surfacing as an unknown table inside the CTE body.
+   *
+   * @param cte
+   *          non-recursive CTE whose body references its own name
+   * @param available
+   *          CTE results visible to the body, including enclosing declarations
+   * @throws SQLException
+   *           if the self-reference resolves to nothing outside the CTE
+   */
+  private void requireSelfReferenceTarget(SqlParser.CommonTableExpression cte, Map<Identifier, CteResult> available)
+      throws SQLException {
+    if (cte.name().resolve(available) != null) {
+      return;
+    }
+    try {
+      stmt.getConn().resolveTable(null, cte.name().text());
+    } catch (TableNotFoundException notATable) {
+      throw new SQLSyntaxErrorException(
+          "CTE '" + cte.name().text() + "' references itself, but a CTE's own name is only visible"
+              + " inside its body when the WITH clause is declared WITH RECURSIVE",
+          "42000", notATable);
+    }
   }
 
   private CteResult evaluateRecursiveCte(SqlParser.CommonTableExpression cte, Map<Identifier, CteResult> available)
@@ -5676,42 +5715,6 @@ public class JParqPreparedStatement implements PreparedStatement {
       }
     } while (changed);
     return new CteResult(schema, List.copyOf(accumulated));
-  }
-
-  private boolean queryReferencesCte(SqlParser.Query query, Identifier cteName) {
-    if (query == null || cteName == null) {
-      return false;
-    }
-    if (query instanceof SqlParser.Select select) {
-      Map<Identifier, Boolean> names = Map.of(cteName, Boolean.TRUE);
-      List<SqlParser.TableReference> refs = select.tableReferences();
-      if (refs != null) {
-        for (SqlParser.TableReference ref : refs) {
-          if (ref == null) {
-            continue;
-          }
-          if (ref.commonTableExpression() != null) {
-            if (cteName.matches(ref.commonTableExpression().name())) {
-              return true;
-            }
-            continue;
-          }
-          Identifier refTable = Identifier.of(ref.tableName());
-          if (refTable != null && refTable.resolve(names) != null) {
-            return true;
-          }
-        }
-      }
-      return false;
-    }
-    if (query instanceof SqlParser.SetQuery setQuery) {
-      for (SqlParser.SetComponent component : setQuery.components()) {
-        if (component != null && queryReferencesCte(component.query(), cteName)) {
-          return true;
-        }
-      }
-    }
-    return false;
   }
 
   private CteResult executeCteQuery(String sql, Map<Identifier, CteResult> context, Identifier tableName,
@@ -6176,7 +6179,7 @@ public class JParqPreparedStatement implements PreparedStatement {
       }
 
       @Override
-      public <S> Void visit(net.sf.jsqlparser.statement.select.ParenthesedSelect nested, S context) {
+      public <S> Void visit(ParenthesedSelect nested, S context) {
         return visit((Select) nested, context);
       }
     };
