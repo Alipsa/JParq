@@ -97,6 +97,49 @@ class FunctionEscapeResolverTest {
     assertEquals("SELECT CHAR(65)", FunctionEscapeResolver.resolveJdbcFunctionEscapes(charFn));
   }
 
+  /** Resolves nested function escapes from the innermost escape outward. */
+  @Test
+  void resolvesNestedFunctionEscapesFromInnermostOutward() {
+    assertEquals("SELECT UPPER(LOWER('Ab'))",
+        FunctionEscapeResolver.resolveJdbcFunctionEscapes("SELECT {fn UCASE({fn LCASE('Ab')})}"));
+    assertEquals("SELECT TIMESTAMPADD(SQL_TSI_DAY, 1, CURRENT_TIMESTAMP)",
+        FunctionEscapeResolver.resolveJdbcFunctionEscapes("SELECT {fn TIMESTAMPADD(SQL_TSI_DAY, 1, {fn NOW()})}"));
+  }
+
+  /**
+   * Resolves more than two nesting levels and unwraps unknown nested wrappers.
+   */
+  @Test
+  void resolvesDeeplyNestedAndUnknownFunctionEscapes() {
+    assertEquals("SELECT UPPER(CONCAT(LOWER('a'), 'b'))",
+        FunctionEscapeResolver.resolveJdbcFunctionEscapes("SELECT {fn UCASE({fn CONCAT({fn LCASE('a')}, 'b')})}"));
+    assertEquals("SELECT MYFN(LOWER('a'))",
+        FunctionEscapeResolver.resolveJdbcFunctionEscapes("SELECT {fn MYFN({fn LCASE('a')})}"));
+  }
+
+  /** Resolves each sibling nested escape independently, ignoring case. */
+  @Test
+  void resolvesSiblingNestedFunctionEscapesCaseInsensitively() {
+    assertEquals("select UPPER(LOWER('a')), UPPER(LOWER('b'))", FunctionEscapeResolver
+        .resolveJdbcFunctionEscapes("select {fn ucase({fn lcase('a')})}, {fn UCASE({fn lcase('b')})}"));
+  }
+
+  /** Leaves non-function escapes inside function arguments for the parser. */
+  @Test
+  void leavesNonFunctionEscapesInsideArguments() {
+    assertEquals("SELECT {fn YEAR({d '2024-02-29'})}, UPPER(LOWER('a'))", FunctionEscapeResolver
+        .resolveJdbcFunctionEscapes("SELECT {fn YEAR({d '2024-02-29'})}, {fn UCASE({fn LCASE('a')})}"));
+  }
+
+  /**
+   * Does not treat escape-shaped text inside quoted arguments as a nested escape.
+   */
+  @Test
+  void ignoresQuotedNestedEscapeTextInsideArguments() {
+    assertEquals("SELECT UPPER('{fn NOW()}')",
+        FunctionEscapeResolver.resolveJdbcFunctionEscapes("SELECT {fn UCASE('{fn NOW()}')}"));
+  }
+
   @Test
   void resolvesNumericFunctionsAndAliases() {
     String canonical = "SELECT {fn ABS(-10.5)}, {fn CEILING(4.2)}, {fn RAND(5)}, {fn TRUNCATE(4.567, 2)}, {fn PI()}";

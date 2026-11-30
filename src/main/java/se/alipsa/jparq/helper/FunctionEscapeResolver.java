@@ -19,7 +19,7 @@ import se.alipsa.jparq.JParqDatabaseMetaData.JdbcSystemFunction;
 public final class FunctionEscapeResolver {
 
   private static final Pattern FUNCTION_ESCAPE = Pattern
-      .compile("\\{\\s*fn\\s+([^\\s\\(\\}]+)\\s*(\\([^}]*\\))?\\s*\\}", Pattern.CASE_INSENSITIVE);
+      .compile("\\{\\s*fn\\s+([^\\s\\(\\}]+)\\s*(\\((?:(?!\\{\\s*fn\\s)[^}])*\\))?\\s*\\}", Pattern.CASE_INSENSITIVE);
   private static final Map<String, FnMapping> FUNCTION_LOOKUP = Stream
       .of(Stream.of(JdbcDateTimeFunction.values())
           .map(f -> new AbstractMap.SimpleEntry<>(f.jdbcName().toUpperCase(Locale.ROOT),
@@ -35,10 +35,15 @@ public final class FunctionEscapeResolver {
   }
 
   /**
-   * Resolve JDBC function escapes to native SQL equivalents. Unknown functions
-   * are unwrapped (braces removed) but otherwise left unchanged. Quoted literals
-   * and identifiers are preserved verbatim. SQL comments must be removed and
-   * quotes validated first; text without an opening brace is returned directly.
+   * Resolve JDBC function escapes to native SQL equivalents. Nested
+   * {@code {fn ...}} escapes are resolved from the innermost outward: a match
+   * requires its argument region to contain no other nested {@code {fn ...}}
+   * escape, so each pass resolves one innermost escape and rescans until none
+   * remain. Non-function escapes such as {@code {d '...'}} that sit inside
+   * function arguments are left for the parser. Unknown functions are unwrapped
+   * (braces removed) but otherwise left unchanged. Quoted literals and
+   * identifiers are preserved verbatim. SQL comments must be removed and quotes
+   * validated first; text without an opening brace is returned directly.
    *
    * @param sql
    *          the SQL text that may contain JDBC escape functions
@@ -51,31 +56,34 @@ public final class FunctionEscapeResolver {
     if (sql == null || sql.indexOf('{') < 0) {
       return sql;
     }
-    Matcher matcher = FUNCTION_ESCAPE.matcher(SqlTextScanner.maskQuotedRegions(sql));
-    StringBuilder sb = new StringBuilder(sql.length());
-    int offset = 0;
+    String current = sql;
+    Matcher matcher = escapeMatcher(current);
     while (matcher.find()) {
-      String fnName = sql.substring(matcher.start(1), matcher.end(1));
-      String args = matcher.start(2) < 0 ? null : sql.substring(matcher.start(2), matcher.end(2));
-      FnMapping mapping = FUNCTION_LOOKUP.get(fnName.toUpperCase(Locale.ROOT));
-      String replacement;
-      if ("CONVERT".equalsIgnoreCase(fnName)) {
-        replacement = rewriteConvertEscape(args);
-      } else if (mapping != null) {
-        if (mapping.noArg()) {
-          replacement = mapping.sqlName();
-        } else if (args == null) {
-          replacement = mapping.sqlName() + (mapping.appendEmptyArgs() ? "()" : "");
-        } else {
-          replacement = mapping.sqlName() + args;
-        }
-      } else {
-        replacement = fnName + (args == null ? "" : args);
-      }
-      sb.append(sql, offset, matcher.start()).append(replacement);
-      offset = matcher.end();
+      String fnName = current.substring(matcher.start(1), matcher.end(1));
+      String args = matcher.start(2) < 0 ? null : current.substring(matcher.start(2), matcher.end(2));
+      current = current.substring(0, matcher.start()) + buildReplacement(fnName, args)
+          + current.substring(matcher.end());
+      matcher = escapeMatcher(current);
     }
-    return sb.append(sql, offset, sql.length()).toString();
+    return current;
+  }
+
+  private static Matcher escapeMatcher(String sql) {
+    return FUNCTION_ESCAPE.matcher(SqlTextScanner.maskQuotedRegions(sql));
+  }
+
+  private static String buildReplacement(String fnName, String args) {
+    if ("CONVERT".equalsIgnoreCase(fnName)) {
+      return rewriteConvertEscape(args);
+    }
+    FnMapping mapping = FUNCTION_LOOKUP.get(fnName.toUpperCase(Locale.ROOT));
+    if (mapping == null) {
+      return fnName + (args == null ? "" : args);
+    }
+    if (mapping.noArg()) {
+      return mapping.sqlName();
+    }
+    return mapping.sqlName() + (args == null ? (mapping.appendEmptyArgs() ? "()" : "") : args);
   }
 
   private static Stream<Map.Entry<String, FnMapping>> mapNumericFunction(JdbcNumericFunction function) {
