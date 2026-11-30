@@ -97,6 +97,87 @@ class FunctionEscapeResolverTest {
     assertEquals("SELECT CHAR(65)", FunctionEscapeResolver.resolveJdbcFunctionEscapes(charFn));
   }
 
+  /** Resolves nested function escapes from the innermost escape outward. */
+  @Test
+  void resolvesNestedFunctionEscapesFromInnermostOutward() {
+    assertEquals("SELECT UPPER(LOWER('Ab'))",
+        FunctionEscapeResolver.resolveJdbcFunctionEscapes("SELECT {fn UCASE({fn LCASE('Ab')})}"));
+    assertEquals("SELECT TIMESTAMPADD(SQL_TSI_DAY, 1, CURRENT_TIMESTAMP)",
+        FunctionEscapeResolver.resolveJdbcFunctionEscapes("SELECT {fn TIMESTAMPADD(SQL_TSI_DAY, 1, {fn NOW()})}"));
+  }
+
+  /**
+   * Resolves more than two nesting levels and unwraps unknown nested wrappers.
+   */
+  @Test
+  void resolvesDeeplyNestedAndUnknownFunctionEscapes() {
+    assertEquals("SELECT UPPER(CONCAT(LOWER('a'), 'b'))",
+        FunctionEscapeResolver.resolveJdbcFunctionEscapes("SELECT {fn UCASE({fn CONCAT({fn LCASE('a')}, 'b')})}"));
+    assertEquals("SELECT MYFN(LOWER('a'))",
+        FunctionEscapeResolver.resolveJdbcFunctionEscapes("SELECT {fn MYFN({fn LCASE('a')})}"));
+  }
+
+  /** Resolves each sibling nested escape independently, ignoring case. */
+  @Test
+  void resolvesSiblingNestedFunctionEscapesCaseInsensitively() {
+    assertEquals("select UPPER(LOWER('a')), UPPER(LOWER('b'))", FunctionEscapeResolver
+        .resolveJdbcFunctionEscapes("select {fn ucase({fn lcase('a')})}, {fn UCASE({fn lcase('b')})}"));
+  }
+
+  /**
+   * Rewrites the enclosing escape while keeping balanced non-function escapes for
+   * the parser.
+   */
+  @Test
+  void nonFunctionEscapesInsideArgumentsPassThrough() {
+    assertEquals("SELECT YEAR({d '2024-02-29'}), UPPER(LOWER('a'))", FunctionEscapeResolver
+        .resolveJdbcFunctionEscapes("SELECT {fn YEAR({d '2024-02-29'})}, {fn UCASE({fn LCASE('a')})}"));
+  }
+
+  /**
+   * Rewrites CONVERT escapes whose arguments contain non-function escapes or
+   * nested function escapes, so the CAST rewrite still runs.
+   */
+  @Test
+  void convertEscapeResolvesEscapedArguments() {
+    assertEquals("SELECT CAST({d '2024-02-29'} AS VARCHAR)",
+        FunctionEscapeResolver.resolveJdbcFunctionEscapes("SELECT {fn CONVERT({d '2024-02-29'}, VARCHAR)}"));
+    assertEquals("SELECT CAST(CURRENT_DATE AS VARCHAR)",
+        FunctionEscapeResolver.resolveJdbcFunctionEscapes("SELECT {fn CONVERT({fn CURDATE()}, VARCHAR)}"));
+    assertEquals("SELECT UPPER(CAST({ts '2024-02-29 10:00:00'} AS VARCHAR))", FunctionEscapeResolver
+        .resolveJdbcFunctionEscapes("SELECT {fn UCASE({fn CONVERT({ts '2024-02-29 10:00:00'}, VARCHAR)})}"));
+  }
+
+  /**
+   * Resolves many independent escapes in a single statement, as emitted by
+   * generated multi-row VALUES lists. This is a correctness guard only; the pass
+   * count is benchmarked rather than asserted because wall-clock timing
+   * assertions are flaky.
+   */
+  @Test
+  void resolvesManyIndependentEscapes() {
+    StringBuilder input = new StringBuilder("SELECT ");
+    StringBuilder expected = new StringBuilder("SELECT ");
+    for (int i = 0; i < 50; i++) {
+      if (i > 0) {
+        input.append(", ");
+        expected.append(", ");
+      }
+      input.append("{fn UCASE('v").append(i).append("')}");
+      expected.append("UPPER('v").append(i).append("')");
+    }
+    assertEquals(expected.toString(), FunctionEscapeResolver.resolveJdbcFunctionEscapes(input.toString()));
+  }
+
+  /**
+   * Does not treat escape-shaped text inside quoted arguments as a nested escape.
+   */
+  @Test
+  void ignoresQuotedNestedEscapeTextInsideArguments() {
+    assertEquals("SELECT UPPER('{fn NOW()}')",
+        FunctionEscapeResolver.resolveJdbcFunctionEscapes("SELECT {fn UCASE('{fn NOW()}')}"));
+  }
+
   @Test
   void resolvesNumericFunctionsAndAliases() {
     String canonical = "SELECT {fn ABS(-10.5)}, {fn CEILING(4.2)}, {fn RAND(5)}, {fn TRUNCATE(4.567, 2)}, {fn PI()}";
