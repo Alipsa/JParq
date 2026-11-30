@@ -32,6 +32,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TimeZone;
 import net.sf.jsqlparser.expression.CastExpression;
 import net.sf.jsqlparser.expression.IntervalExpression;
@@ -60,6 +61,9 @@ public final class DateTimeFunctions {
       .withResolverStyle(ResolverStyle.STRICT);
   private static final DateTimeFormatter SQL_TIMESTAMP = new DateTimeFormatterBuilder().append(SQL_DATE)
       .appendLiteral(' ').append(SQL_TIME).toFormatter(Locale.ROOT).withResolverStyle(ResolverStyle.STRICT);
+  private static final Set<String> TIMESTAMP_UNITS = Set.of("SQL_TSI_FRAC_SECOND", "SQL_TSI_SECOND", "SQL_TSI_MINUTE",
+      "SQL_TSI_HOUR", "SQL_TSI_DAY", "SQL_TSI_WEEK", "SQL_TSI_MONTH", "SQL_TSI_QUARTER", "SQL_TSI_YEAR", "FRAC_SECOND",
+      "SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH", "QUARTER", "YEAR");
 
   private DateTimeFunctions() {
   }
@@ -715,16 +719,18 @@ public final class DateTimeFunctions {
   }
 
   /**
-   * Reports whether a token names an interval unit accepted by TIMESTAMPADD and
-   * TIMESTAMPDIFF, in either the {@code SQL_TSI_*} JDBC constant form or the bare
-   * unprefixed keyword form.
+   * Reports whether an unquoted identifier names an interval unit accepted by
+   * TIMESTAMPADD and TIMESTAMPDIFF, in either the {@code SQL_TSI_*} JDBC constant
+   * form or the bare unprefixed keyword form. Unlike {@link #toChronoUnit} this
+   * matches the exact keyword set only, so lookalike column names such as
+   * {@code DAYOFYEAR} are not treated as units.
    *
    * @param token
    *          interval unit token, possibly null
-   * @return true when the token resolves to a supported interval unit
+   * @return true when the token is a recognized interval unit keyword
    */
   public static boolean isTimestampUnit(String token) {
-    return token != null && (toChronoUnit(token) != null || isQuarter(token));
+    return token != null && TIMESTAMP_UNITS.contains(token.toUpperCase(Locale.ROOT));
   }
 
   private static java.time.temporal.Temporal toTemporal(Object value) {

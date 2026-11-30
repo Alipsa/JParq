@@ -310,12 +310,16 @@ class JdbcTimestampFunctionsTest {
       "TIMESTAMPADD(SQL_TSI_DAY, SQL_TSI_DAY, TIMESTAMP '2024-01-01 00:00:00') | 2024-01-03 00:00:00.0",
       "TIMESTAMPADD(t.SQL_TSI_HOUR, 2, TIMESTAMP '2024-01-01 00:00:00') | 2024-01-01 00:02:00.0",
       "TIMESTAMPADD(\"SQL_TSI_HOUR\", 2, TIMESTAMP '2024-01-01 00:00:00') | 2024-01-03 00:00:00.0",
-      "TIMESTAMPADD('SQL_TSI_DAY', 2, TIMESTAMP '2024-01-01 00:00:00') | 2024-01-03 00:00:00.0"
+      "TIMESTAMPADD('SQL_TSI_DAY', 2, TIMESTAMP '2024-01-01 00:00:00') | 2024-01-03 00:00:00.0",
+      "TIMESTAMPADD(week, 1, TIMESTAMP '2024-01-01 00:00:00') | 2024-01-08 00:00:00.0",
+      "TIMESTAMPADD(\"week\", 1, TIMESTAMP '2024-01-01 00:00:00') | 2025-01-01 00:00:00.0",
+      "TIMESTAMPADD(t.week, 1, TIMESTAMP '2024-01-01 00:00:00') | 2025-01-01 00:00:00.0",
+      "TIMESTAMPADD(dayofyear, 1, TIMESTAMP '2024-01-01 00:00:00') | 2025-01-01 00:00:00.0"
   }, delimiter = '|', quoteCharacter = '`')
   void timestampUnitsPreserveColumnBindings(String expression, String expected) throws Exception {
     var directory = Paths.get(getClass().getResource("/mtcars.parquet").toURI()).getParent();
     String query = "SELECT " + expression + " FROM (SELECT 2 AS sql_tsi_day, 'SQL_TSI_MINUTE' AS sql_tsi_hour, "
-        + "'SQL_TSI_DAY' AS \"SQL_TSI_HOUR\") t";
+        + "'SQL_TSI_DAY' AS \"SQL_TSI_HOUR\", 'SQL_TSI_YEAR' AS week, 'SQL_TSI_YEAR' AS dayofyear) t";
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
         var statement = connection.prepareStatement(query);
         var result = statement.executeQuery()) {

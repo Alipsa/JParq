@@ -568,7 +568,8 @@ public class DateTimeFunctionsTest {
       assertTrue(DateTimeFunctions.isTimestampUnit(unit.toLowerCase(Locale.ROOT)), unit);
     }
     assertFalse(DateTimeFunctions.isTimestampUnit(null));
-    for (String token : List.of("", "DAY OF MONTH", "MONTHS", "TS", "SQL_TSI_DECADE")) {
+    for (String token : List.of("", "DAY OF MONTH", "DAYOFMONTH", "DAYOFYEAR", "MONTHS", "TS", "SQL_TSI_DECADE",
+        "'DAY'", " day ")) {
       assertFalse(DateTimeFunctions.isTimestampUnit(token), token);
     }
   }
