@@ -112,6 +112,26 @@ class CteReferenceScopeTest {
   }
 
   /**
+   * Preserves the self-reference diagnostic through expression subquery wrapping.
+   *
+   * @param sql
+   *          a query containing a non-recursive self-referencing CTE
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT (WITH c AS (SELECT 1 AS x FROM c) SELECT x FROM c)",
+      "SELECT 1 WHERE EXISTS (WITH c AS (SELECT 1 AS x FROM c) SELECT x FROM c)",
+      "SELECT 1 WHERE 1 IN (WITH c AS (SELECT 1 AS x FROM c) SELECT x FROM c)",
+      "SELECT (WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3) SELECT MAX(x) FROM c)"
+  })
+  void plainWithSubqueryRetainsSelfReferenceDiagnostic(String sql) {
+    SQLException failure = assertThrows(SQLException.class, () -> query(sql));
+    assertEquals("42000", failure.getSQLState());
+    assertTrue(failure.getMessage().contains("CTE 'c' references itself"), failure::getMessage);
+    assertTrue(failure.getMessage().contains("WITH RECURSIVE"), failure::getMessage);
+  }
+
+  /**
    * Verifies valid recursion with a source in a parenthesized join group.
    *
    * @throws SQLException
@@ -169,6 +189,7 @@ class CteReferenceScopeTest {
       }
     }
   }
+
   /**
    * Ensures correlated CTE evaluation reuses parsing after the first outer row.
    * Counts parser calls so the regression check does not depend on timing.
@@ -205,5 +226,4 @@ class CteReferenceScopeTest {
       }
     }
   }
-
 }

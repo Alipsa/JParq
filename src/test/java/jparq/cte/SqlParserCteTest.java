@@ -180,6 +180,7 @@ class SqlParserCteTest {
     assertFalse(plain.commonTableExpressions().getFirst().recursive(),
         "A WITH clause without the RECURSIVE keyword must not mark its CTEs recursive");
   }
+
   /**
    * Records reference classification from the original AST during CTE parsing.
    *
@@ -211,5 +212,4 @@ class SqlParserCteTest {
       assertEquals(inExpression, cte.selfReferencedInExpression());
     }
   }
-
 }

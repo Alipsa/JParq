@@ -5635,8 +5635,10 @@ public class JParqPreparedStatement implements PreparedStatement {
     try {
       stmt.getConn().resolveTable(null, cte.name().text());
     } catch (TableNotFoundException notATable) {
-      throw new SQLException("CTE '" + cte.name().text() + "' references itself, but a CTE's own name is only visible"
-          + " inside its body when the WITH clause is declared WITH RECURSIVE", notATable);
+      throw new SQLSyntaxErrorException(
+          "CTE '" + cte.name().text() + "' references itself, but a CTE's own name is only visible"
+              + " inside its body when the WITH clause is declared WITH RECURSIVE",
+          "42000", notATable);
     }
   }
 
