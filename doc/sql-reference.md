@@ -615,8 +615,8 @@ SELECT x FROM (WITH c AS (SELECT x + 1 AS x FROM c) SELECT x FROM c) t  -- retur
 ```
 
 A CTE body that references its own name without the keyword and without an enclosing CTE or table of that name is
-rejected with an error stating that self-reference requires `WITH RECURSIVE`. In particular, writing a recursive
-query with plain `WITH` is an error; earlier versions iterated it anyway.
+rejected with an error stating that self-reference requires `WITH RECURSIVE` (SQLState `42000`). In particular,
+writing a recursive query with plain `WITH` is an error; earlier versions iterated it anyway.
 
 A nested WITH declaration shadows an enclosing CTE in its query body and in later items of the same clause;
 WITH RECURSIVE makes that shadowing apply to all item bodies. Shadowed references do not cause the enclosing

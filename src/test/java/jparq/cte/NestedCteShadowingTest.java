@@ -120,8 +120,7 @@ class NestedCteShadowingTest {
   /**
    * Verifies that a non-recursive CTE referencing its own name without an
    * enclosing declaration of that name is rejected with an error explaining that
-   * self-reference requires WITH RECURSIVE. SQLState assertions are pending
-   * (#594).
+   * self-reference requires WITH RECURSIVE, with SQLState 42000.
    *
    * @throws SQLException
    *           if the test connection cannot be opened
@@ -132,6 +131,7 @@ class NestedCteShadowingTest {
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
       SQLException failure = assertThrows(SQLException.class, () -> connection.prepareStatement(sql).executeQuery());
       assertTrue(failure.getMessage().contains("WITH RECURSIVE"), failure::getMessage);
+      assertEquals("42000", failure.getSQLState());
     }
   }
 
@@ -166,6 +166,7 @@ class NestedCteShadowingTest {
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
       SQLException failure = assertThrows(SQLException.class, () -> connection.prepareStatement(sql).executeQuery());
       assertTrue(failure.getMessage().contains("WITH RECURSIVE"), failure::getMessage);
+      assertEquals("42000", failure.getSQLState());
     }
   }
 
