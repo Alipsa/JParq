@@ -31,7 +31,9 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TimeZone;
 import net.sf.jsqlparser.expression.CastExpression;
 import net.sf.jsqlparser.expression.IntervalExpression;
@@ -60,6 +62,30 @@ public final class DateTimeFunctions {
       .withResolverStyle(ResolverStyle.STRICT);
   private static final DateTimeFormatter SQL_TIMESTAMP = new DateTimeFormatterBuilder().append(SQL_DATE)
       .appendLiteral(' ').append(SQL_TIME).toFormatter(Locale.ROOT).withResolverStyle(ResolverStyle.STRICT);
+  /**
+   * Single source of truth for the interval unit tokens and the
+   * {@link ChronoUnit} each adds or diffs by, in both the {@code SQL_TSI_*} JDBC
+   * constant form and the bare keyword form. Every token here is both a
+   * recognized unit keyword and a resolvable unit, so the two cannot drift apart.
+   * QUARTER has no {@link ChronoUnit} and is kept in {@link #QUARTER_UNITS}
+   * instead.
+   */
+  private static final Map<String, ChronoUnit> UNIT_TO_CHRONO = Map.ofEntries(
+      Map.entry("SQL_TSI_FRAC_SECOND", ChronoUnit.NANOS), Map.entry("FRAC_SECOND", ChronoUnit.NANOS),
+      Map.entry("SQL_TSI_SECOND", ChronoUnit.SECONDS), Map.entry("SECOND", ChronoUnit.SECONDS),
+      Map.entry("SQL_TSI_MINUTE", ChronoUnit.MINUTES), Map.entry("MINUTE", ChronoUnit.MINUTES),
+      Map.entry("SQL_TSI_HOUR", ChronoUnit.HOURS), Map.entry("HOUR", ChronoUnit.HOURS),
+      Map.entry("SQL_TSI_DAY", ChronoUnit.DAYS), Map.entry("DAY", ChronoUnit.DAYS),
+      Map.entry("SQL_TSI_WEEK", ChronoUnit.WEEKS), Map.entry("WEEK", ChronoUnit.WEEKS),
+      Map.entry("SQL_TSI_MONTH", ChronoUnit.MONTHS), Map.entry("MONTH", ChronoUnit.MONTHS),
+      Map.entry("SQL_TSI_YEAR", ChronoUnit.YEARS), Map.entry("YEAR", ChronoUnit.YEARS));
+  /** Quarter units, applied as three months because QUARTER has no ChronoUnit. */
+  private static final Set<String> QUARTER_UNITS = Set.of("SQL_TSI_QUARTER", "QUARTER");
+  /**
+   * Legacy day tokens that {@link #toChronoUnit} accepts but are not interval
+   * unit keywords.
+   */
+  private static final Set<String> LEGACY_DAY_TOKENS = Set.of("DAYOFMONTH", "DAYOFYEAR");
 
   private DateTimeFunctions() {
   }
@@ -264,8 +290,8 @@ public final class DateTimeFunctions {
   }
 
   /**
-   * JDBC TIMESTAMPADD implementation supporting SQL_TSI units, with
-   * SQL_TSI_FRAC_SECOND measured in nanoseconds.
+   * JDBC TIMESTAMPADD implementation supporting the SQL_TSI units and their bare
+   * keyword forms, with fractional seconds measured in nanoseconds.
    *
    * @param args
    *          arguments: interval unit, interval value, timestamp
@@ -310,8 +336,8 @@ public final class DateTimeFunctions {
   }
 
   /**
-   * JDBC TIMESTAMPDIFF implementation supporting SQL_TSI units, with
-   * SQL_TSI_FRAC_SECOND measured in nanoseconds.
+   * JDBC TIMESTAMPDIFF implementation supporting the SQL_TSI units and their bare
+   * keyword forms, with fractional seconds measured in nanoseconds.
    *
    * @param args
    *          arguments: interval unit, start timestamp, end timestamp
@@ -696,22 +722,35 @@ public final class DateTimeFunctions {
 
   private static ChronoUnit toChronoUnit(String token) {
     String normalized = token.replace("'", "").trim().toUpperCase(Locale.ROOT);
-    return switch (normalized) {
-      case "SQL_TSI_FRAC_SECOND" -> ChronoUnit.NANOS;
-      case "SQL_TSI_SECOND", "SECOND" -> ChronoUnit.SECONDS;
-      case "SQL_TSI_MINUTE", "MINUTE" -> ChronoUnit.MINUTES;
-      case "SQL_TSI_HOUR", "HOUR" -> ChronoUnit.HOURS;
-      case "SQL_TSI_DAY", "DAYOFMONTH", "DAYOFYEAR", "DAY" -> ChronoUnit.DAYS;
-      case "SQL_TSI_WEEK", "WEEK" -> ChronoUnit.WEEKS;
-      case "SQL_TSI_MONTH", "MONTH" -> ChronoUnit.MONTHS;
-      case "SQL_TSI_YEAR", "YEAR" -> ChronoUnit.YEARS;
-      default -> null;
-    };
+    ChronoUnit unit = UNIT_TO_CHRONO.get(normalized);
+    if (unit != null) {
+      return unit;
+    }
+    return LEGACY_DAY_TOKENS.contains(normalized) ? ChronoUnit.DAYS : null;
   }
 
   private static boolean isQuarter(String token) {
     String normalized = token.replace("'", "").trim().toUpperCase(Locale.ROOT);
-    return "SQL_TSI_QUARTER".equals(normalized) || "QUARTER".equals(normalized);
+    return QUARTER_UNITS.contains(normalized);
+  }
+
+  /**
+   * Reports whether an unquoted identifier names an interval unit accepted by
+   * TIMESTAMPADD and TIMESTAMPDIFF, in either the {@code SQL_TSI_*} JDBC constant
+   * form or the bare unprefixed keyword form. Unlike {@link #toChronoUnit} this
+   * matches the exact keyword set only, so lookalike column names such as
+   * {@code DAYOFYEAR} are not treated as units.
+   *
+   * @param token
+   *          interval unit token, possibly null
+   * @return true when the token is a recognized interval unit keyword
+   */
+  public static boolean isTimestampUnit(String token) {
+    if (token == null) {
+      return false;
+    }
+    String normalized = token.toUpperCase(Locale.ROOT);
+    return UNIT_TO_CHRONO.containsKey(normalized) || QUARTER_UNITS.contains(normalized);
   }
 
   private static java.time.temporal.Temporal toTemporal(Object value) {

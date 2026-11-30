@@ -9,6 +9,7 @@ import java.sql.Time;
 import java.sql.Timestamp;
 import java.time.*;
 import java.util.List;
+import java.util.Locale;
 import java.util.TimeZone;
 import net.sf.jsqlparser.expression.CastExpression;
 import net.sf.jsqlparser.expression.IntervalExpression;
@@ -28,6 +29,14 @@ import se.alipsa.jparq.helper.TemporalInterval;
 /** Verifies datetime helpers against a controlled JVM default time zone. */
 @Isolated("Changes the JVM default time zone")
 public class DateTimeFunctionsTest {
+
+  /**
+   * Every interval unit in both the SQL_TSI_* JDBC constant and bare keyword
+   * forms.
+   */
+  private static final List<String> INTERVAL_UNITS = List.of("SQL_TSI_FRAC_SECOND", "SQL_TSI_SECOND", "SQL_TSI_MINUTE",
+      "SQL_TSI_HOUR", "SQL_TSI_DAY", "SQL_TSI_WEEK", "SQL_TSI_MONTH", "SQL_TSI_QUARTER", "SQL_TSI_YEAR", "FRAC_SECOND",
+      "SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH", "QUARTER", "YEAR");
 
   private String previousTimeZone;
   private TimeZone previousDefault;
@@ -552,6 +561,46 @@ public class DateTimeFunctionsTest {
     assertEquals(hourLater, DateTimeFunctions.timestampAdd(List.of("SQL_TSI_HOUR", 1L, source)));
     assertEquals(hourLater, DateTimeFunctions.plus(source, TemporalInterval.parse("1", "HOUR")));
     assertEquals(source, DateTimeFunctions.minus(hourLater, TemporalInterval.parse("1", "HOUR")));
+  }
+
+  /**
+   * Recognizes the JDBC constant and bare keyword forms of every interval unit.
+   */
+  @Test
+  void timestampUnitRecognitionCoversBareKeywords() {
+    for (String unit : INTERVAL_UNITS) {
+      assertTrue(DateTimeFunctions.isTimestampUnit(unit), unit);
+      assertTrue(DateTimeFunctions.isTimestampUnit(unit.toLowerCase(Locale.ROOT)), unit);
+    }
+    assertFalse(DateTimeFunctions.isTimestampUnit(null));
+    for (String token : List.of("", "DAY OF MONTH", "DAYOFMONTH", "DAYOFYEAR", "MONTHS", "TS", "SQL_TSI_DECADE",
+        "'DAY'", " day ")) {
+      assertFalse(DateTimeFunctions.isTimestampUnit(token), token);
+    }
+  }
+
+  /**
+   * Pins that every recognized unit also resolves at runtime, so recognition and
+   * resolution cannot drift apart.
+   */
+  @Test
+  void everyRecognizedIntervalUnitResolvesAtRuntime() {
+    LocalDateTime start = LocalDateTime.of(2024, 1, 1, 0, 0);
+    for (String unit : INTERVAL_UNITS) {
+      assertNotNull(DateTimeFunctions.timestampAdd(List.of(unit, 1L, start)), unit + " must resolve");
+      assertNotNull(DateTimeFunctions.timestampDiff(List.of(unit, start, LocalDateTime.of(2024, 1, 8, 0, 0))),
+          unit + " must resolve");
+    }
+  }
+
+  /** Applies bare keyword interval units identically to their SQL_TSI forms. */
+  @Test
+  void timestampFunctionsAcceptBareIntervalKeywords() {
+    LocalDateTime start = LocalDateTime.of(2024, 1, 1, 0, 0);
+    assertEquals(LocalDateTime.of(2024, 1, 2, 0, 0), DateTimeFunctions.timestampAdd(List.of("DAY", 1L, start)));
+    assertEquals(LocalDateTime.of(2024, 1, 1, 0, 0, 0, 1_000_000),
+        DateTimeFunctions.timestampAdd(List.of("FRAC_SECOND", 1_000_000L, start)));
+    assertEquals(2L, DateTimeFunctions.timestampDiff(List.of("YEAR", start, LocalDateTime.of(2026, 1, 1, 0, 0))));
   }
 
   // Additional tests for applyInterval

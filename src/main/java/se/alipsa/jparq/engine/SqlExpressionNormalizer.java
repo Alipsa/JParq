@@ -45,15 +45,13 @@ import net.sf.jsqlparser.statement.select.SelectItem;
 import net.sf.jsqlparser.statement.select.SetOperationList;
 import net.sf.jsqlparser.statement.select.TableFunction;
 import net.sf.jsqlparser.statement.select.Values;
+import se.alipsa.jparq.engine.function.DateTimeFunctions;
 
 /**
  * Normalizes parser expression shapes, datetime keywords, and JDBC interval
  * constants before any SQL scopes are extracted or serialized.
  */
 public final class SqlExpressionNormalizer {
-  private static final Set<String> JDBC_TIMESTAMP_UNITS = Set.of("SQL_TSI_FRAC_SECOND", "SQL_TSI_SECOND",
-      "SQL_TSI_MINUTE", "SQL_TSI_HOUR", "SQL_TSI_DAY", "SQL_TSI_WEEK", "SQL_TSI_MONTH", "SQL_TSI_QUARTER",
-      "SQL_TSI_YEAR");
   private final Set<Select> visited = Collections.newSetFromMap(new IdentityHashMap<>());
   private final Map<Expression, Expression> absorbedHeads = new IdentityHashMap<>();
   private final Children children = new Children();
@@ -123,8 +121,9 @@ public final class SqlExpressionNormalizer {
   }
 
   /**
-   * Converts a bare JDBC interval constant to a literal in a timestamp function's
-   * first argument. Quoted and qualified identifiers remain column references.
+   * Converts a bare interval constant, including the unprefixed keyword forms, to
+   * a literal in a timestamp function's first argument. Quoted and qualified
+   * identifiers remain column references.
    *
    * @param function
    *          parsed function call
@@ -145,7 +144,7 @@ public final class SqlExpressionNormalizer {
     } else if (first instanceof DateUnitExpression dateUnit) {
       unit = dateUnit.toString();
     }
-    if (unit != null && JDBC_TIMESTAMP_UNITS.contains(unit.toUpperCase(Locale.ROOT))) {
+    if (DateTimeFunctions.isTimestampUnit(unit)) {
       ExpressionList<Expression> normalized = new ExpressionList<>();
       normalized.addAll(parameters);
       normalized.set(0, new StringValue(unit));

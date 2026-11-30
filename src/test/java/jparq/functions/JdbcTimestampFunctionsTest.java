@@ -48,6 +48,67 @@ class JdbcTimestampFunctionsTest {
       "SQL_TSI_FRAC_SECOND, -3000000000, 2023-12-31 23:59:57"
   })
   void timestampIntervalsExecute(String unit, long amount, String expected) throws Exception {
+    executeIntervalModes(unit, amount, expected);
+  }
+
+  /**
+   * Executes every unprefixed interval keyword with native and escape syntax in
+   * both query shapes.
+   *
+   * @param unit
+   *          unprefixed interval keyword
+   * @param amount
+   *          interval count
+   * @param expected
+   *          timestamp after adding the interval count
+   * @throws Exception
+   *           if JDBC execution fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "FRAC_SECOND, 123456789, 2024-01-01 00:00:00.123456789", "SECOND, 2, 2024-01-01 00:00:02",
+      "FRAC_SECOND, 1, 2024-01-01 00:00:00.000000001", "FRAC_SECOND, -1, 2023-12-31 23:59:59.999999999",
+      "MINUTE, 2, 2024-01-01 00:02:00", "HOUR, 2, 2024-01-01 02:00:00", "DAY, 2, 2024-01-03 00:00:00",
+      "WEEK, 2, 2024-01-15 00:00:00", "MONTH, 2, 2024-03-01 00:00:00", "QUARTER, 2, 2024-07-01 00:00:00",
+      "YEAR, 2, 2026-01-01 00:00:00", "FRAC_SECOND, 3000000000, 2024-01-01 00:00:03",
+      "FRAC_SECOND, -3000000000, 2023-12-31 23:59:57"
+  })
+  void timestampIntervalsExecuteUnprefixed(String unit, long amount, String expected) throws Exception {
+    executeIntervalModes(unit, amount, expected);
+  }
+
+  /**
+   * Pins the bare {@code DAY} keyword failure reported in issue 341.
+   *
+   * @throws Exception
+   *           if JDBC execution fails
+   */
+  @Test
+  void bareDayIntervalMatchesIssueReproduction() throws Exception {
+    var directory = Paths.get(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection
+            .prepareStatement("SELECT TIMESTAMPADD(DAY, 1, TIMESTAMP '2024-01-01 00:00:00') FROM mtcars LIMIT 1");
+        var result = statement.executeQuery()) {
+      assertTrue(result.next());
+      assertEquals("2024-01-02 00:00:00.0", result.getObject(1).toString());
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Runs a timestamp interval through every pushdown, escape, and case mode.
+   *
+   * @param unit
+   *          interval unit token, prefixed or bare
+   * @param amount
+   *          interval count
+   * @param expected
+   *          timestamp after adding the interval count
+   * @throws Exception
+   *           if JDBC execution fails
+   */
+  private void executeIntervalModes(String unit, long amount, String expected) throws Exception {
     var directory = Paths.get(getClass().getResource("/mtcars.parquet").toURI()).getParent();
     for (int mode = 0; mode < 64; mode++) {
       boolean predicate = (mode & 1) != 0;
@@ -249,12 +310,16 @@ class JdbcTimestampFunctionsTest {
       "TIMESTAMPADD(SQL_TSI_DAY, SQL_TSI_DAY, TIMESTAMP '2024-01-01 00:00:00') | 2024-01-03 00:00:00.0",
       "TIMESTAMPADD(t.SQL_TSI_HOUR, 2, TIMESTAMP '2024-01-01 00:00:00') | 2024-01-01 00:02:00.0",
       "TIMESTAMPADD(\"SQL_TSI_HOUR\", 2, TIMESTAMP '2024-01-01 00:00:00') | 2024-01-03 00:00:00.0",
-      "TIMESTAMPADD('SQL_TSI_DAY', 2, TIMESTAMP '2024-01-01 00:00:00') | 2024-01-03 00:00:00.0"
+      "TIMESTAMPADD('SQL_TSI_DAY', 2, TIMESTAMP '2024-01-01 00:00:00') | 2024-01-03 00:00:00.0",
+      "TIMESTAMPADD(week, 1, TIMESTAMP '2024-01-01 00:00:00') | 2024-01-08 00:00:00.0",
+      "TIMESTAMPADD(\"week\", 1, TIMESTAMP '2024-01-01 00:00:00') | 2025-01-01 00:00:00.0",
+      "TIMESTAMPADD(t.week, 1, TIMESTAMP '2024-01-01 00:00:00') | 2025-01-01 00:00:00.0",
+      "TIMESTAMPADD(dayofyear, 1, TIMESTAMP '2024-01-01 00:00:00') | 2025-01-01 00:00:00.0"
   }, delimiter = '|', quoteCharacter = '`')
   void timestampUnitsPreserveColumnBindings(String expression, String expected) throws Exception {
     var directory = Paths.get(getClass().getResource("/mtcars.parquet").toURI()).getParent();
     String query = "SELECT " + expression + " FROM (SELECT 2 AS sql_tsi_day, 'SQL_TSI_MINUTE' AS sql_tsi_hour, "
-        + "'SQL_TSI_DAY' AS \"SQL_TSI_HOUR\") t";
+        + "'SQL_TSI_DAY' AS \"SQL_TSI_HOUR\", 'SQL_TSI_YEAR' AS week, 'SQL_TSI_YEAR' AS dayofyear) t";
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
         var statement = connection.prepareStatement(query);
         var result = statement.executeQuery()) {
