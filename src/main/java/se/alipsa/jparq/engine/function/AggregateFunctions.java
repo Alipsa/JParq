@@ -609,7 +609,8 @@ public final class AggregateFunctions {
    * @return aggregate plan, or null for a nonaggregate query
    * @throws IllegalArgumentException
    *           if a selected column is not grouped; the cause carries SQLState
-   *           42803
+   *           42803 for a column outside the grouped scope and SQLState 42000 for
+   *           a column unknown in the input
    */
   public static AggregatePlan plan(SqlParser.Select select, Schema inputSchema, CorrelationMappings mappings) {
     List<Expression> expressions = select.expressions();
@@ -685,12 +686,13 @@ public final class AggregateFunctions {
         GroupedExpression.validate(expr, operand -> {
           if (operand instanceof Column column
               && findGroupIndex(operand, groupIndexByText, groupExpressions, inputBinding) == null) {
-            String message = "SELECT expression '" + SqlExceptions.describe(expr)
-                + "' must appear in the GROUP BY clause or be built from grouping expressions";
             if (inputBinding != null && inputBinding.resolve(column) == null) {
-              throw syntaxFailure(message);
+              throw syntaxFailure(
+                  "Unknown column '" + column + "' in SELECT expression '" + SqlExceptions.describe(expr) + "'");
             }
-            throw groupingFailure(message);
+            throw groupingFailure("SELECT expression '" + SqlExceptions.describe(expr)
+                + "' must appear in the GROUP BY clause, be built from grouping expressions, "
+                + "or be used in an aggregate function");
           }
           return isGroupOperand(operand, groupIndexByText, groupExpressions, inputBinding);
         });
