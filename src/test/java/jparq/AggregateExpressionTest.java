@@ -12,6 +12,7 @@ import java.sql.SQLSyntaxErrorException;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -130,6 +131,35 @@ class AggregateExpressionTest {
           var failure = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
           assertEquals("42803", failure.getSQLState(), sql);
         }
+      }
+    }
+  }
+
+  /**
+   * Rejects ungrouped SELECT expressions in a GROUP BY query without aggregates,
+   * using wording that does not depend on aggregates (#348).
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void ungroupedSelectExpressionWithoutAggregates(boolean pushdown) throws Exception {
+    try (var connection = connect(pushdown)) {
+      for (Map.Entry<String, String> entry : Map.of("SELECT ABS(1 + cyl) FROM mtcars GROUP BY cyl + 1", "ABS(1 + cyl)",
+          "SELECT mpg FROM mtcars GROUP BY cyl + 1", "mpg").entrySet()) {
+        String sql = entry.getKey();
+        SQLSyntaxErrorException failure = assertThrows(SQLSyntaxErrorException.class,
+            () -> connection.prepareStatement(sql), sql);
+        assertEquals("42803", failure.getSQLState(), sql);
+        assertEquals(
+            "Failed to prepare query: " + sql + ": SELECT expression '" + entry.getValue()
+                + "' must appear in the GROUP BY clause or be built from grouping expressions",
+            failure.getMessage(), sql);
       }
     }
   }

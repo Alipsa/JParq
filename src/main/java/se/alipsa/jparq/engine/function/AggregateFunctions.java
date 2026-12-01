@@ -686,7 +686,7 @@ public final class AggregateFunctions {
           if (operand instanceof Column column
               && findGroupIndex(operand, groupIndexByText, groupExpressions, inputBinding) == null) {
             String message = "SELECT expression '" + SqlExceptions.describe(expr)
-                + "' must appear in the GROUP BY clause when aggregates are present";
+                + "' must appear in the GROUP BY clause or be built from grouping expressions";
             if (inputBinding != null && inputBinding.resolve(column) == null) {
               throw syntaxFailure(message);
             }
