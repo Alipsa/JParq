@@ -136,7 +136,9 @@ class AggregateExpressionTest {
 
   /**
    * Rejects ungrouped or unknown columns in SELECT expressions with wording that
-   * covers every grouped scope, with or without aggregates (#348).
+   * covers every grouped scope, with or without aggregates (#348). Unknown
+   * columns are reported before grouping violations, regardless of their position
+   * in the expression.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -159,7 +161,11 @@ class AggregateExpressionTest {
           List.of("SELECT nosuch FROM mtcars GROUP BY cyl", "42000",
               "Unknown column 'nosuch' in SELECT expression 'nosuch'"),
           List.of("SELECT ABS(nosuch) FROM mtcars GROUP BY cyl", "42000",
-              "Unknown column 'nosuch' in SELECT expression 'ABS(nosuch)'"))) {
+              "Unknown column 'nosuch' in SELECT expression 'ABS(nosuch)'"),
+          List.of("SELECT mpg + nosuch FROM mtcars GROUP BY cyl", "42000",
+              "Unknown column 'nosuch' in SELECT expression 'mpg + nosuch'"),
+          List.of("SELECT nosuch + mpg FROM mtcars GROUP BY cyl", "42000",
+              "Unknown column 'nosuch' in SELECT expression 'nosuch + mpg'"))) {
         String sql = testCase.getFirst();
         SQLSyntaxErrorException failure = assertThrows(SQLSyntaxErrorException.class,
             () -> connection.prepareStatement(sql), sql);

@@ -608,9 +608,9 @@ public final class AggregateFunctions {
    *          input qualifier and column mappings shared with execution
    * @return aggregate plan, or null for a nonaggregate query
    * @throws IllegalArgumentException
-   *           if a selected column is not grouped; the cause carries SQLState
-   *           42803 for a column outside the grouped scope and SQLState 42000 for
-   *           a column unknown in the input
+   *           if a selected column is not grouped or cannot be resolved; the
+   *           cause carries SQLState 42803 for a column outside the grouped scope
+   *           and SQLState 42000 for a column unknown in the input
    */
   public static AggregatePlan plan(SqlParser.Select select, Schema inputSchema, CorrelationMappings mappings) {
     List<Expression> expressions = select.expressions();
@@ -683,13 +683,20 @@ public final class AggregateFunctions {
 
       Integer groupIndex = findGroupIndex(expr, groupIndexByText, groupExpressions, inputBinding);
       if (groupIndex == null) {
-        GroupedExpression.validate(expr, operand -> {
-          if (operand instanceof Column column
-              && findGroupIndex(operand, groupIndexByText, groupExpressions, inputBinding) == null) {
-            if (inputBinding != null && inputBinding.resolve(column) == null) {
+        // Existence is checked for every column before grouping so an unknown
+        // name is reported even when an ungrouped column is reached first.
+        if (inputBinding != null) {
+          GroupedExpression.validate(expr, operand -> {
+            if (operand instanceof Column column && inputBinding.resolve(column) == null) {
               throw syntaxFailure(
                   "Unknown column '" + column + "' in SELECT expression '" + SqlExceptions.describe(expr) + "'");
             }
+            return isGroupOperand(operand, groupIndexByText, groupExpressions, inputBinding);
+          });
+        }
+        GroupedExpression.validate(expr, operand -> {
+          if (operand instanceof Column column
+              && findGroupIndex(operand, groupIndexByText, groupExpressions, inputBinding) == null) {
             throw groupingFailure("SELECT expression '" + SqlExceptions.describe(expr)
                 + "' must appear in the GROUP BY clause, be built from grouping expressions, "
                 + "or be used in an aggregate function");
