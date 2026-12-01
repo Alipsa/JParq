@@ -30,6 +30,7 @@ import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.select.*;
 import net.sf.jsqlparser.util.deparser.ExpressionDeParser;
 import org.apache.avro.Schema;
+import se.alipsa.jparq.engine.function.DateTimeFunctions;
 import se.alipsa.jparq.engine.function.FunctionSupport;
 import se.alipsa.jparq.helper.FunctionEscapeResolver;
 import se.alipsa.jparq.helper.JParqUtil;
@@ -831,7 +832,7 @@ public final class SqlParser {
       /** {@inheritDoc} */
       @Override
       public <S> Void visit(Function function, S context) {
-        if (preparation != null && isTimeKeyword(function.getName())) {
+        if (preparation != null && (isTimeKeyword(function.getName()) || isTimeAnchoredTimestampCall(function))) {
           preparation.timeDependent = true;
         }
         return super.visit(function, context);
@@ -877,6 +878,49 @@ public final class SqlParser {
         return super.visit(cast, context);
       }
     });
+  }
+
+  /**
+   * Reports whether a TIMESTAMPADD or TIMESTAMPDIFF call reads the execution date
+   * through a time operand: a day-or-larger unit applied to a TIME literal or
+   * CURRENT_TIME anchors the time to the current date per the ODBC rule, so a
+   * prepared plan must not reuse a stale datetime snapshot across executions.
+   *
+   * @param function
+   *          parsed function expression
+   * @return true when the call depends on the execution date through a time
+   *         operand
+   */
+  private static boolean isTimeAnchoredTimestampCall(Function function) {
+    ExpressionList<?> parameters = function.getParameters();
+    if (parameters == null || parameters.size() < 3) {
+      return false;
+    }
+    String name = function.getName().toUpperCase(Locale.ROOT);
+    boolean add = "TIMESTAMPADD".equals(name);
+    if (!add && !"TIMESTAMPDIFF".equals(name)) {
+      return false;
+    }
+    if (!DateTimeFunctions.isCalendarUnit(parameters.get(0).toString())) {
+      return false;
+    }
+    if (add) {
+      return isTimeOperand(parameters.get(2));
+    }
+    return isTimeOperand(parameters.get(1)) || isTimeOperand(parameters.get(2));
+  }
+
+  /**
+   * Reports whether an expression is a time value with no date of its own: a TIME
+   * literal or the CURRENT_TIME keyword.
+   *
+   * @param expression
+   *          the parsed expression
+   * @return true for time-only operands
+   */
+  private static boolean isTimeOperand(Object expression) {
+    return expression instanceof TimeKeyExpression || (expression instanceof DateTimeLiteralExpression literal
+        && literal.getType() == DateTimeLiteralExpression.DateTime.TIME);
   }
 
   /**
