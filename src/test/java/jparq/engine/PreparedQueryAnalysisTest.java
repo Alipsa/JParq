@@ -29,7 +29,7 @@ class PreparedQueryAnalysisTest {
       "SELECT TIMESTAMPADD(DAY, 1, CAST('10:00:00' AS TIME))",
       "SELECT TIMESTAMPDIFF(DAY, CAST('10:00:00' AS TIME), DATE '2024-01-01')",
       "SELECT TIMESTAMPADD(SQL_TSI_DAY, 1, TIMESTAMPADD(SQL_TSI_HOUR, 1, TIME '10:00:00'))",
-      "SELECT TIMESTAMPADD(DAY, 1, disp) FROM mtcars"
+      "SELECT TIMESTAMPADD(DAY, 1, CAST('10:00:00' AS TIME(2)))", "SELECT TIMESTAMPADD(DAY, 1, disp) FROM mtcars"
   })
   void detectsDatetimeDependency(String sql) {
     assertTrue(SqlParser.prepareQuery(sql).timeDependent(), sql);
@@ -53,7 +53,10 @@ class PreparedQueryAnalysisTest {
       "SELECT TIMESTAMPDIFF(DAY, DATE '2024-01-01', TIMESTAMP '2024-01-03 06:00:00')",
       "SELECT TIMESTAMPADD(DAY, 1, {d '2024-01-01'})", "SELECT TIMESTAMPADD(DAY, 1, {ts '2024-01-01 00:00:00'})",
       "SELECT TIMESTAMPADD(DAY, 1, CAST('2024-01-01' AS DATE))",
-      "SELECT TIMESTAMPDIFF(DAY, CAST('2024-01-01 00:00:00' AS TIMESTAMP), DATE '2024-01-01')"
+      "SELECT TIMESTAMPDIFF(DAY, CAST('2024-01-01 00:00:00' AS TIMESTAMP), DATE '2024-01-01')",
+      "SELECT TIMESTAMPADD(DAY, 1, CAST('2024-01-01 00:00:00' AS TIMESTAMP(3)))",
+      "SELECT TIMESTAMPADD(DAY, 1, CAST('2024-01-01 00:00:00' AS DATETIME(6)))",
+      "SELECT TIMESTAMPADD(DAY, 1, CAST('2024-01-01 10:00:00+01:00' AS TIMESTAMP WITH TIME ZONE))"
   })
   void ignoresDatetimeTextAndIdentifiers(String sql) {
     assertFalse(SqlParser.prepareQuery(sql).timeDependent(), sql);

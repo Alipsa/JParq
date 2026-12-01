@@ -917,9 +917,9 @@ public final class SqlParser {
    * Reports whether a timestamp-function operand can resolve to a time value
    * whose day-or-larger arithmetic anchors it to the current date. Only the DATE,
    * TIMESTAMP, DATETIME, and TIMESTAMPTZ literals, the {d} and {ts} escapes, and
-   * DATE/TIMESTAMP casts provably carry their own date; everything else - a TIME
-   * literal, a {t} escape, any other CAST, a column, a parameter, or a nested
-   * call - may.
+   * DATE, DATETIME, or TIMESTAMP casts in any precision provably carry their own
+   * date; everything else - a TIME literal, a {t} escape, any other CAST, a
+   * column, a parameter, or a nested call - may.
    *
    * @param expression
    *          the parsed operand expression
@@ -927,7 +927,7 @@ public final class SqlParser {
    */
   private static boolean mayReadCurrentDate(Object expression) {
     if (expression instanceof CastExpression cast) {
-      return !cast.isDate() && !cast.isTimeStamp();
+      return !isDateOrTimestampCast(cast);
     }
     return !(expression instanceof DateValue || expression instanceof TimestampValue
         || (expression instanceof DateTimeLiteralExpression literal
@@ -935,6 +935,35 @@ public final class SqlParser {
                 || literal.getType() == DateTimeLiteralExpression.DateTime.TIMESTAMP
                 || literal.getType() == DateTimeLiteralExpression.DateTime.DATETIME
                 || literal.getType() == DateTimeLiteralExpression.DateTime.TIMESTAMPTZ)));
+  }
+
+  /**
+   * Reports whether a CAST provably produces a date or timestamp value from its
+   * target type. JSqlParser's {@code isDate} and {@code isTimeStamp} helpers miss
+   * precision-qualified types such as {@code TIMESTAMP(3)}, so the comparison
+   * uses the base type name, stopping at a precision argument or a qualifier such
+   * as {@code WITH TIME ZONE}.
+   *
+   * @param cast
+   *          the parsed cast expression
+   * @return true when the cast target is a DATE, DATETIME, TIMESTAMP, or
+   *         TIMESTAMPTZ type in any precision form
+   */
+  private static boolean isDateOrTimestampCast(CastExpression cast) {
+    String type = cast.getColDataType() == null ? null : cast.getColDataType().getDataType();
+    if (type == null) {
+      return false;
+    }
+    int end = type.length();
+    for (int i = 0; i < end; i++) {
+      char c = type.charAt(i);
+      if (c == ' ' || c == '(') {
+        end = i;
+        break;
+      }
+    }
+    String base = type.substring(0, end).toUpperCase(Locale.ROOT);
+    return "DATE".equals(base) || "DATETIME".equals(base) || "TIMESTAMP".equals(base) || "TIMESTAMPTZ".equals(base);
   }
 
   /**
