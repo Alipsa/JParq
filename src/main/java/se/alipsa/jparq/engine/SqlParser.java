@@ -30,6 +30,7 @@ import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.select.*;
 import net.sf.jsqlparser.util.deparser.ExpressionDeParser;
 import org.apache.avro.Schema;
+import se.alipsa.jparq.engine.function.DateTimeFunctions;
 import se.alipsa.jparq.engine.function.FunctionSupport;
 import se.alipsa.jparq.helper.FunctionEscapeResolver;
 import se.alipsa.jparq.helper.JParqUtil;
@@ -831,7 +832,7 @@ public final class SqlParser {
       /** {@inheritDoc} */
       @Override
       public <S> Void visit(Function function, S context) {
-        if (preparation != null && isTimeKeyword(function.getName())) {
+        if (preparation != null && (isTimeKeyword(function.getName()) || isTimeAnchoredTimestampCall(function))) {
           preparation.timeDependent = true;
         }
         return super.visit(function, context);
@@ -877,6 +878,92 @@ public final class SqlParser {
         return super.visit(cast, context);
       }
     });
+  }
+
+  /**
+   * Reports whether a TIMESTAMPADD or TIMESTAMPDIFF call with a day-or-larger
+   * unit can read the execution date: a unit of that size applied to a time-only
+   * value anchors the time to the current date per the ODBC rule, so a prepared
+   * plan must not reuse a stale datetime snapshot across executions. The check is
+   * deliberately conservative: only operands that provably carry their own date
+   * are treated as static, because a false positive only defers plan reuse while
+   * a false negative returns a wrong date.
+   *
+   * @param function
+   *          parsed function expression
+   * @return true when the call can depend on the execution date through an
+   *         operand
+   */
+  private static boolean isTimeAnchoredTimestampCall(Function function) {
+    ExpressionList<?> parameters = function.getParameters();
+    if (parameters == null || parameters.size() < 3) {
+      return false;
+    }
+    String name = function.getName().toUpperCase(Locale.ROOT);
+    boolean add = "TIMESTAMPADD".equals(name);
+    if (!add && !"TIMESTAMPDIFF".equals(name)) {
+      return false;
+    }
+    if (!DateTimeFunctions.isCalendarUnit(parameters.get(0).toString())) {
+      return false;
+    }
+    if (add) {
+      return mayReadCurrentDate(parameters.get(2));
+    }
+    return mayReadCurrentDate(parameters.get(1)) || mayReadCurrentDate(parameters.get(2));
+  }
+
+  /**
+   * Reports whether a timestamp-function operand can resolve to a time value
+   * whose day-or-larger arithmetic anchors it to the current date. Only the DATE,
+   * TIMESTAMP, DATETIME, and TIMESTAMPTZ literals, the {d} and {ts} escapes, and
+   * DATE, DATETIME, or TIMESTAMP casts in any precision provably carry their own
+   * date; everything else - a TIME literal, a {t} escape, any other CAST, a
+   * column, a parameter, or a nested call - may.
+   *
+   * @param expression
+   *          the parsed operand expression
+   * @return true when the operand cannot be proven to carry its own date
+   */
+  private static boolean mayReadCurrentDate(Object expression) {
+    if (expression instanceof CastExpression cast) {
+      return !isDateOrTimestampCast(cast);
+    }
+    return !(expression instanceof DateValue || expression instanceof TimestampValue
+        || (expression instanceof DateTimeLiteralExpression literal
+            && (literal.getType() == DateTimeLiteralExpression.DateTime.DATE
+                || literal.getType() == DateTimeLiteralExpression.DateTime.TIMESTAMP
+                || literal.getType() == DateTimeLiteralExpression.DateTime.DATETIME
+                || literal.getType() == DateTimeLiteralExpression.DateTime.TIMESTAMPTZ)));
+  }
+
+  /**
+   * Reports whether a CAST provably produces a date or timestamp value from its
+   * target type. JSqlParser's {@code isDate} and {@code isTimeStamp} helpers miss
+   * precision-qualified types such as {@code TIMESTAMP(3)}, so the comparison
+   * uses the base type name, stopping at a precision argument or a qualifier such
+   * as {@code WITH TIME ZONE}.
+   *
+   * @param cast
+   *          the parsed cast expression
+   * @return true when the cast target is a DATE, DATETIME, TIMESTAMP, or
+   *         TIMESTAMPTZ type in any precision form
+   */
+  private static boolean isDateOrTimestampCast(CastExpression cast) {
+    String type = cast.getColDataType() == null ? null : cast.getColDataType().getDataType();
+    if (type == null) {
+      return false;
+    }
+    int end = type.length();
+    for (int i = 0; i < end; i++) {
+      char c = type.charAt(i);
+      if (c == ' ' || c == '(') {
+        end = i;
+        break;
+      }
+    }
+    String base = type.substring(0, end).toUpperCase(Locale.ROOT);
+    return "DATE".equals(base) || "DATETIME".equals(base) || "TIMESTAMP".equals(base) || "TIMESTAMPTZ".equals(base);
   }
 
   /**

@@ -2,16 +2,22 @@ package jparq.functions;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Paths;
+import java.sql.Date;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.sql.Time;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.temporal.UnsupportedTemporalTypeException;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
@@ -20,6 +26,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import se.alipsa.jparq.engine.function.DateTimeFunctions;
+import se.alipsa.jparq.engine.function.StatementTime;
 
 /** JDBC regression tests for timestamp interval constants. */
 class JdbcTimestampFunctionsTest {
@@ -212,12 +219,278 @@ class JdbcTimestampFunctionsTest {
   }
 
   /**
-   * Keeps unsupported units distinct from datetime field overflow (issue #345).
+   * Promotes a date to midnight for sub-day units instead of leaking an
+   * unsupported-temporal-type exception (issue #345).
    */
   @Test
-  void unsupportedTimestampUnitIsNotRangeOverflow() {
-    assertThrows(UnsupportedTemporalTypeException.class,
-        () -> DateTimeFunctions.timestampAdd(List.of("SQL_TSI_HOUR", 1L, LocalDate.of(2024, 1, 1))));
+  void subDayUnitOnDatePromotesToMidnightTimestamp() {
+    assertEquals(Timestamp.valueOf(LocalDateTime.of(2024, 1, 1, 1, 0)),
+        DateTimeFunctions.timestampAdd(List.of("SQL_TSI_HOUR", 1L, Date.valueOf(LocalDate.of(2024, 1, 1)))));
+    assertEquals(LocalDateTime.of(2024, 1, 1, 1, 0),
+        DateTimeFunctions.timestampAdd(List.of("SQL_TSI_HOUR", 1L, LocalDate.of(2024, 1, 1))));
+    assertEquals(24L, DateTimeFunctions.timestampDiff(
+        List.of("SQL_TSI_HOUR", Date.valueOf(LocalDate.of(2024, 1, 1)), Date.valueOf(LocalDate.of(2024, 1, 2)))));
+  }
+
+  /**
+   * Anchors a time operand to the statement's current date when a day-or-larger
+   * unit is applied, returning a timestamp per the ODBC rule (issue #345).
+   */
+  @Test
+  void dayUnitOnTimeAnchorsToCurrentDate() {
+    try (var scope = new StatementTime().open()) {
+      LocalDate today = StatementTime.current().toLocalDate();
+      assertEquals(Timestamp.valueOf(today.plusDays(1).atTime(10, 0)),
+          DateTimeFunctions.timestampAdd(List.of("SQL_TSI_DAY", 1L, Time.valueOf(LocalTime.of(10, 0)))));
+      assertEquals(0L, DateTimeFunctions.timestampDiff(List.of("SQL_TSI_DAY", Time.valueOf(LocalTime.of(0, 0)),
+          Timestamp.valueOf(StatementTime.current().toLocalDateTime()))));
+    }
+  }
+
+  /**
+   * Anchors a time with a time zone to the statement's current date for a
+   * day-or-larger unit while preserving its offset, returning a timestamp with
+   * zone.
+   */
+  @Test
+  void dayUnitOnOffsetTimeAnchorsAndPreservesZone() {
+    try (var scope = new StatementTime().open()) {
+      OffsetTime time = OffsetTime.of(LocalTime.of(10, 0), ZoneOffset.ofHours(5));
+      OffsetDateTime expected = OffsetDateTime
+          .of(StatementTime.current().toLocalDate(), LocalTime.of(10, 0), ZoneOffset.ofHours(5)).plusDays(1);
+      assertEquals(expected, DateTimeFunctions.timestampAdd(List.of("SQL_TSI_DAY", 1L, time)));
+    }
+  }
+
+  /**
+   * Classifies a sub-day difference mixing a time operand with a timestamp
+   * operand instead of silently anchoring the time to an arbitrary date (issue
+   * #346).
+   */
+  @Test
+  void subDayDiffMixingTimeAndTimestampIsClassified() {
+    IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+        () -> DateTimeFunctions.timestampDiff(List.of("SQL_TSI_HOUR", Time.valueOf(LocalTime.of(10, 0)),
+            Timestamp.valueOf(LocalDateTime.of(2024, 1, 1, 12, 0)))));
+    SQLException cause = (SQLException) failure.getCause();
+    assertEquals("42000", cause.getSQLState());
+  }
+
+  /**
+   * Classifies the datetime field overflow of a sub-day unit that promotes a date
+   * to midnight beyond the timestamp range (issue #345).
+   */
+  @Test
+  void subDayUnitOnDateOverflowIsClassified() {
+    IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> DateTimeFunctions
+        .timestampAdd(List.of("SQL_TSI_HOUR", 5_000_000_000_000L, Date.valueOf(LocalDate.of(2024, 1, 1)))));
+    SQLException cause = (SQLException) failure.getCause();
+    assertEquals("22008", cause.getSQLState());
+  }
+
+  /**
+   * Executes the issue #345 addition reproductions: a sub-day unit on a DATE
+   * literal promotes the date to midnight and returns a timestamp.
+   *
+   * @param unit
+   *          sub-day JDBC interval constant
+   * @param amount
+   *          interval count
+   * @param expectedAdd
+   *          promoted timestamp after the addition
+   * @throws Exception
+   *           if JDBC execution fails
+   */
+  @ParameterizedTest
+  @CsvSource(value = {
+      "SQL_TSI_FRAC_SECOND | 500000000 | 2024-01-01 00:00:00.500", "SQL_TSI_SECOND | 1 | 2024-01-01 00:00:01",
+      "SQL_TSI_MINUTE | 30 | 2024-01-01 00:30:00", "SQL_TSI_HOUR | 1 | 2024-01-01 01:00:00"
+  }, delimiter = '|')
+  void subDayUnitOnDateLiteralExecutes(String unit, long amount, String expectedAdd) throws Exception {
+    var directory = Paths.get(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT TIMESTAMPADD(" + unit + ", " + amount + ", DATE '2024-01-01')")) {
+      assertTrue(result.next());
+      assertEquals(Timestamp.valueOf(expectedAdd), result.getTimestamp(1));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Executes the issue #345 difference reproductions: a sub-day unit between two
+   * DATE literals measures the promoted midnight-to-midnight span.
+   *
+   * @param unit
+   *          sub-day JDBC interval constant
+   * @param expected
+   *          difference for one day expressed in the unit
+   * @throws Exception
+   *           if JDBC execution fails
+   */
+  @ParameterizedTest
+  @CsvSource(value = {
+      "SQL_TSI_FRAC_SECOND | 86400000000000", "SQL_TSI_SECOND | 86400", "SQL_TSI_MINUTE | 1440", "SQL_TSI_HOUR | 24"
+  }, delimiter = '|')
+  void subDayUnitOnDateDiffExecutes(String unit, long expected) throws Exception {
+    var directory = Paths.get(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement();
+        var result = statement
+            .executeQuery("SELECT TIMESTAMPDIFF(" + unit + ", DATE '2024-01-01', DATE '2024-01-02')")) {
+      assertTrue(result.next());
+      assertEquals(expected, result.getLong(1));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Anchors a TIME literal to the execution date for day-or-larger units (ODBC):
+   * TIMESTAMPADD returns a timestamp on the next day, TIMESTAMPDIFF measures from
+   * midnight of the current day, and a DATE operand keeps its own date.
+   *
+   * @throws Exception
+   *           if JDBC execution fails
+   */
+  @Test
+  void dayUnitOnTimeAnchorsToCurrentDateExecutes() throws Exception {
+    var directory = Paths.get(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery("SELECT TIMESTAMPADD(DAY, 1, TIME '10:00:00'), CURRENT_DATE")) {
+        assertTrue(result.next());
+        // Compare against CURRENT_DATE of the same statement: within one
+        // statement it shares the anchor's clock, so the assertion cannot
+        // straddle midnight.
+        LocalDate today = result.getDate(2).toLocalDate();
+        assertEquals(Timestamp.valueOf(today.plusDays(1).atTime(10, 0)), result.getTimestamp(1));
+        assertFalse(result.next());
+      }
+      try (var result = statement.executeQuery("SELECT TIMESTAMPDIFF(DAY, TIME '00:00:00', CURRENT_TIMESTAMP)")) {
+        assertTrue(result.next());
+        assertEquals(0L, result.getLong(1));
+        assertFalse(result.next());
+      }
+      try (var result = statement
+          .executeQuery("SELECT TIMESTAMPDIFF(DAY, DATE '2024-01-01', TIME '10:00:00'), CURRENT_DATE")) {
+        assertTrue(result.next());
+        LocalDate today = result.getDate(2).toLocalDate();
+        assertEquals(today.toEpochDay() - LocalDate.of(2024, 1, 1).toEpochDay(), result.getLong(1));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * Anchors a day-or-larger addition on a time with a time zone to the
+   * statement's current date while preserving the offset, returning a timestamp
+   * with zone. The date and time come from the same statement so the assertion
+   * cannot straddle midnight.
+   *
+   * @throws Exception
+   *           if JDBC execution fails
+   */
+  @Test
+  void dayUnitOnTimeWithZonePreservesOffsetExecutes() throws Exception {
+    var directory = Paths.get(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT TIMESTAMPADD(DAY, 1, CURRENT_TIME), CURRENT_DATE, CURRENT_TIME")) {
+      assertTrue(result.next());
+      Object value = result.getObject(1);
+      LocalDate today = result.getDate(2).toLocalDate();
+      OffsetTime time = (OffsetTime) result.getObject(3);
+      assertInstanceOf(OffsetDateTime.class, value);
+      assertEquals(today.plusDays(1).atTime(time.toLocalTime()).atOffset(time.getOffset()), value);
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Classifies a sub-day difference between a TIME operand and a DATE or
+   * TIMESTAMP operand in every argument order (issue #346) instead of failing
+   * only for some orders.
+   *
+   * @param expression
+   *          mixed-operand difference expression
+   * @throws Exception
+   *           if JDBC setup fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "TIMESTAMPDIFF(HOUR, TIME '10:00:00', TIMESTAMP '2024-01-01 12:00:00')",
+      "TIMESTAMPDIFF(HOUR, TIMESTAMP '2024-01-01 12:00:00', TIME '10:00:00')",
+      "TIMESTAMPDIFF(MINUTE, TIME '10:00:00', TIMESTAMP '2024-01-01 12:00:00')",
+      "TIMESTAMPDIFF(HOUR, DATE '2024-01-01', TIME '10:00:00')",
+      "TIMESTAMPDIFF(HOUR, TIME '10:00:00', DATE '2024-01-01')"
+  })
+  void subDayMixedTimeOperandIsClassified(String expression) throws Exception {
+    var directory = Paths.get(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      SQLException failure = assertThrows(SQLException.class, () -> {
+        try (var statement = connection.prepareStatement("SELECT " + expression);
+            var result = statement.executeQuery()) {
+          assertTrue(result.next());
+          result.getObject(1);
+        }
+      });
+      assertEquals("42000", failure.getSQLState());
+    }
+  }
+
+  /**
+   * Measures a difference between DATE and TIMESTAMP operands in either order by
+   * promoting the date to midnight (issue #346).
+   *
+   * @param expression
+   *          date/timestamp difference expression
+   * @param expected
+   *          expected difference in days
+   * @throws Exception
+   *           if JDBC execution fails
+   */
+  @ParameterizedTest
+  @CsvSource(value = {
+      "TIMESTAMPDIFF(DAY, DATE '2024-01-01', TIMESTAMP '2024-01-03 06:00:00') | 2",
+      "TIMESTAMPDIFF(DAY, TIMESTAMP '2024-01-01 00:00:00', DATE '2024-01-03') | 2"
+  }, delimiter = '|')
+  void dateTimestampDiffIsOrderInsensitive(String expression, long expected) throws Exception {
+    var directory = Paths.get(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT " + expression)) {
+      assertTrue(result.next());
+      assertEquals(expected, result.getLong(1));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Measures a sub-day difference between two TIME literals as the time-of-day
+   * span, independent of the anchor date.
+   *
+   * @param expression
+   *          time/timestamp difference expression
+   * @param expected
+   *          expected difference
+   * @throws Exception
+   *           if JDBC execution fails
+   */
+  @ParameterizedTest
+  @CsvSource(value = {
+      "TIMESTAMPDIFF(HOUR, TIME '10:00:00', TIME '14:00:00') | 4",
+      "TIMESTAMPDIFF(MINUTE, TIME '10:00:00', TIME '10:01:00') | 1",
+      "TIMESTAMPDIFF(SECOND, TIME '09:59:59', TIME '10:00:01') | 2"
+  }, delimiter = '|')
+  void subDayTimeTimeDiffMeasuresTimeOfDay(String expression, long expected) throws Exception {
+    var directory = Paths.get(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT " + expression)) {
+      assertTrue(result.next());
+      assertEquals(expected, result.getLong(1));
+      assertFalse(result.next());
+    }
   }
 
   /**
@@ -243,6 +516,7 @@ class JdbcTimestampFunctionsTest {
       "TIMESTAMPADD(SQL_TSI_YEAR, 2000000000, TIMESTAMP '2024-01-01 00:00:00') | 22008",
       "TIMESTAMPADD(SQL_TSI_YEAR, -2024, TIMESTAMP '2024-01-01 00:00:00') | 22008",
       "TIMESTAMPADD(SQL_TSI_YEAR, -2024, DATE '2024-01-01') | 22008",
+      "TIMESTAMPADD(SQL_TSI_HOUR, 5000000000000, DATE '2024-01-01') | 22008",
       "TIMESTAMPADD(SQL_TSI_DAY, -9000000000000000, TIMESTAMP '2024-01-01 00:00:00') | 22008",
       "TIMESTAMPADD(SQL_TSI_MONTH, -9223372036854775807, TIMESTAMP '2024-01-01 00:00:00') | 22008",
       "TIMESTAMPADD(SQL_TSI_SECOND, -9223372036854775807, TIMESTAMP '2024-01-01 00:00:00') | 22008",
