@@ -881,14 +881,17 @@ public final class SqlParser {
   }
 
   /**
-   * Reports whether a TIMESTAMPADD or TIMESTAMPDIFF call reads the execution date
-   * through a time operand: a day-or-larger unit applied to a TIME literal or
-   * CURRENT_TIME anchors the time to the current date per the ODBC rule, so a
-   * prepared plan must not reuse a stale datetime snapshot across executions.
+   * Reports whether a TIMESTAMPADD or TIMESTAMPDIFF call with a day-or-larger
+   * unit can read the execution date: a unit of that size applied to a time-only
+   * value anchors the time to the current date per the ODBC rule, so a prepared
+   * plan must not reuse a stale datetime snapshot across executions. The check is
+   * deliberately conservative: only operands that provably carry their own date
+   * are treated as static, because a false positive only defers plan reuse while
+   * a false negative returns a wrong date.
    *
    * @param function
    *          parsed function expression
-   * @return true when the call depends on the execution date through a time
+   * @return true when the call can depend on the execution date through an
    *         operand
    */
   private static boolean isTimeAnchoredTimestampCall(Function function) {
@@ -905,22 +908,28 @@ public final class SqlParser {
       return false;
     }
     if (add) {
-      return isTimeOperand(parameters.get(2));
+      return mayReadCurrentDate(parameters.get(2));
     }
-    return isTimeOperand(parameters.get(1)) || isTimeOperand(parameters.get(2));
+    return mayReadCurrentDate(parameters.get(1)) || mayReadCurrentDate(parameters.get(2));
   }
 
   /**
-   * Reports whether an expression is a time value with no date of its own: a TIME
-   * literal or the CURRENT_TIME keyword.
+   * Reports whether a timestamp-function operand can resolve to a time value
+   * whose day-or-larger arithmetic anchors it to the current date. Only the DATE,
+   * TIMESTAMP, DATETIME, and TIMESTAMPTZ literals provably carry their own date;
+   * everything else - a TIME literal, a {t} escape, a CAST, a column, a
+   * parameter, or a nested call - may.
    *
    * @param expression
-   *          the parsed expression
-   * @return true for time-only operands
+   *          the parsed operand expression
+   * @return true when the operand cannot be proven to carry its own date
    */
-  private static boolean isTimeOperand(Object expression) {
-    return expression instanceof TimeKeyExpression || (expression instanceof DateTimeLiteralExpression literal
-        && literal.getType() == DateTimeLiteralExpression.DateTime.TIME);
+  private static boolean mayReadCurrentDate(Object expression) {
+    return !(expression instanceof DateTimeLiteralExpression literal
+        && (literal.getType() == DateTimeLiteralExpression.DateTime.DATE
+            || literal.getType() == DateTimeLiteralExpression.DateTime.TIMESTAMP
+            || literal.getType() == DateTimeLiteralExpression.DateTime.DATETIME
+            || literal.getType() == DateTimeLiteralExpression.DateTime.TIMESTAMPTZ));
   }
 
   /**

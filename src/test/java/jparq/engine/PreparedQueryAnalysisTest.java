@@ -25,7 +25,11 @@ class PreparedQueryAnalysisTest {
       "SELECT 1 FROM mtcars WHERE EXISTS (SELECT 1 WHERE CURRENT_TIME = CURRENT_TIME)",
       "SELECT ROW_NUMBER() OVER (ORDER BY CURRENT_TIMESTAMP) FROM mtcars",
       "SELECT TIMESTAMPADD(DAY, 1, TIME '10:00:00')", "SELECT TIMESTAMPADD(QUARTER, 1, TIME '10:00:00')",
-      "SELECT TIMESTAMPDIFF(DAY, TIME '10:00:00', DATE '2024-01-01')"
+      "SELECT TIMESTAMPDIFF(DAY, TIME '10:00:00', DATE '2024-01-01')", "SELECT TIMESTAMPADD(DAY, 1, {t '10:00:00'})",
+      "SELECT TIMESTAMPADD(DAY, 1, CAST('10:00:00' AS TIME))",
+      "SELECT TIMESTAMPDIFF(DAY, CAST('10:00:00' AS TIME), DATE '2024-01-01')",
+      "SELECT TIMESTAMPADD(SQL_TSI_DAY, 1, TIMESTAMPADD(SQL_TSI_HOUR, 1, TIME '10:00:00'))",
+      "SELECT TIMESTAMPADD(DAY, 1, disp) FROM mtcars"
   })
   void detectsDatetimeDependency(String sql) {
     assertTrue(SqlParser.prepareQuery(sql).timeDependent(), sql);
@@ -44,7 +48,9 @@ class PreparedQueryAnalysisTest {
       "SELECT m.\"CURRENT_TIMESTAMP\" FROM mtcars m", "SELECT 1 /* CURRENT_TIME */",
       "WITH c AS (SELECT RAND() AS v) SELECT v FROM c", "SELECT 1 -- LOCALTIMESTAMP",
       "SELECT TIMESTAMPADD(HOUR, 1, TIME '10:00:00')",
-      "SELECT TIMESTAMPDIFF(HOUR, TIME '10:00:00', TIMESTAMP '2024-01-01 12:00:00')"
+      "SELECT TIMESTAMPDIFF(HOUR, TIME '10:00:00', TIMESTAMP '2024-01-01 12:00:00')",
+      "SELECT TIMESTAMPADD(DAY, 1, DATE '2024-01-01')",
+      "SELECT TIMESTAMPDIFF(DAY, DATE '2024-01-01', TIMESTAMP '2024-01-03 06:00:00')"
   })
   void ignoresDatetimeTextAndIdentifiers(String sql) {
     assertFalse(SqlParser.prepareQuery(sql).timeDependent(), sql);

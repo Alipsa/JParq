@@ -294,7 +294,8 @@ public final class DateTimeFunctions {
    * unit applied to a date-only value promotes it to midnight and returns a
    * timestamp; a day-or-larger unit applied to a time-only value anchors the time
    * to the statement's current date and returns a timestamp, per the ODBC rule,
-   * instead of leaking an unchecked temporal exception (issue #345).
+   * instead of leaking an unchecked temporal exception (issue #345). A time with
+   * a time zone preserves its offset in the resulting timestamp with zone.
    *
    * @param args
    *          arguments: interval unit, interval value, timestamp
@@ -747,6 +748,28 @@ public final class DateTimeFunctions {
   }
 
   /**
+   * Applies a day-or-larger interval to a time value with a time zone per the
+   * ODBC specification, which sets the date portion of a time value to the
+   * current date before calculating the resulting timestamp. The standard's
+   * time-with-zone to timestamp-with-zone conversion keeps the displacement, so
+   * the result preserves the input offset.
+   *
+   * @param ot
+   *          time-of-day value with its zone offset
+   * @param amount
+   *          interval count
+   * @param unit
+   *          day-or-larger interval unit
+   * @return the timestamp with zone anchored to the statement's current date
+   * @throws DateTimeException
+   *           if the result exceeds the temporal range
+   */
+  private static Object odbcAnchoredOffsetTimestamp(OffsetTime ot, long amount, ChronoUnit unit) {
+    LocalDate date = StatementTime.current().toLocalDate();
+    return OffsetDateTime.of(date, ot.toLocalTime(), ot.getOffset()).plus(amount, unit);
+  }
+
+  /**
    * Adds a signed interval without narrowing its amount, rejecting JDBC storage
    * overflow while preserving calendar and time-zone normalization. A sub-day
    * unit applied to a date-only value promotes it to midnight and returns a
@@ -805,8 +828,7 @@ public final class DateTimeFunctions {
       return isSubDay(unit) ? toTime(lt.plus(amount, unit)) : odbcAnchoredTimestamp(lt, amount, unit);
     }
     if (target instanceof OffsetTime ot) {
-      LocalTime lt = ot.toLocalTime();
-      return isSubDay(unit) ? ot.plus(amount, unit) : odbcAnchoredTimestamp(lt, amount, unit);
+      return isSubDay(unit) ? ot.plus(amount, unit) : odbcAnchoredOffsetTimestamp(ot, amount, unit);
     }
     return null;
   }
