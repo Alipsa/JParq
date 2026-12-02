@@ -2,7 +2,6 @@ package jparq;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
 import java.nio.file.Path;
@@ -175,6 +174,10 @@ class AggregateExpressionTest {
               "Unknown column 'nosuch' in SELECT expression 'SUM(nosuch)'"),
           List.of("SELECT cyl + SUM(nosuch) FROM mtcars GROUP BY cyl", "42000",
               "Unknown column 'nosuch' in SELECT expression 'cyl + SUM(nosuch)'"),
+          List.of("SELECT cyl AS c, GROUPING(nosuch) FROM mtcars GROUP BY ROLLUP(cyl)", "42000",
+              "Unknown column 'nosuch' in SELECT expression 'GROUPING(nosuch)'"),
+          List.of("SELECT cyl, 1 + GROUPING(nosuch) FROM mtcars GROUP BY ROLLUP(cyl)", "42000",
+              "Unknown column 'nosuch' in SELECT expression '1 + GROUPING(nosuch)'"),
           List.of("SELECT SUM(nosuch) FROM mtcars", "42000",
               "Unknown column 'nosuch' in SELECT expression 'SUM(nosuch)'"),
           List.of("SELECT mpg, nosuch FROM mtcars GROUP BY GROUPING SETS ((cyl), ())", "42000",
@@ -204,12 +207,14 @@ class AggregateExpressionTest {
   void unknownColumnsBeforeGroupingAcrossClauses(boolean pushdown) throws Exception {
     try (var connection = connect(pushdown)) {
       for (String clause : List.of("HAVING", "ORDER BY")) {
-        for (String expression : List.of("mpg + nosuch > 0", "mpg + SUM(nosuch) > 0", "SUM(nosuch) > 0")) {
+        for (String expression : List.of("mpg + nosuch > 0", "mpg + SUM(nosuch) > 0", "SUM(nosuch) > 0",
+            "cyl + SUM(nosuch) > 0", "1 + GROUPING(nosuch)")) {
           for (String selected : List.of("cyl", "mpg")) {
             String sql = "SELECT " + selected + " FROM mtcars GROUP BY cyl " + clause + " " + expression;
             var failure = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
             assertEquals("42000", failure.getSQLState(), sql);
-            assertTrue(failure.getMessage().contains("Unknown column 'nosuch'"), sql);
+            assertEquals("Failed to prepare query: " + sql + ": Unknown column 'nosuch' in " + clause + " expression '"
+                + expression + "'", failure.getMessage(), sql);
           }
         }
       }
@@ -221,8 +226,6 @@ class AggregateExpressionTest {
         assertEquals("42000", failure.getSQLState(), sql);
       }
       assertRows(connection, "SELECT cyl AS n FROM mtcars GROUP BY cyl HAVING n > 6 ORDER BY n", List.of(List.of("8")));
-      assertRows(connection, "SELECT cyl AS n FROM mtcars GROUP BY cyl ORDER BY SUM(n)",
-          List.of(List.of("6"), List.of("4"), List.of("8")));
       assertRows(connection, "SELECT cyl FROM mtcars GROUP BY cyl ORDER BY 1",
           List.of(List.of("4"), List.of("6"), List.of("8")));
       assertRows(connection, "SELECT cyl, (SELECT MAX(mpg) FROM mtcars) FROM mtcars GROUP BY cyl ORDER BY cyl",

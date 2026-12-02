@@ -755,29 +755,86 @@ public final class AggregateFunctions {
    */
   private static void validateInputReferences(Expression expression, String clause, Set<String> aliases,
       ColumnBinding columnBinding, AliasContext groupByAliases) {
+    validateInputReferences(expression, clause, aliases, columnBinding, groupByAliases, expression);
+  }
+
+  /**
+   * Checks a nested scope while retaining the complete diagnostic expression.
+   *
+   * @param expression
+   *          expression to inspect, or null
+   * @param clause
+   *          clause name for diagnostics
+   * @param aliases
+   *          visible output names outside aggregate arguments
+   * @param columnBinding
+   *          input resolver, or null when the schema is unknown
+   * @param groupByAliases
+   *          aliases available to GROUPING arguments
+   * @param diagnosticExpression
+   *          complete clause expression to describe in errors
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 for an unknown column
+   */
+  private static void validateInputReferences(Expression expression, String clause, Set<String> aliases,
+      ColumnBinding columnBinding, AliasContext groupByAliases, Expression diagnosticExpression) {
     if (expression == null || columnBinding == null) {
       return;
     }
+    Set<String> visibleAliases = expression instanceof Function function && isAggregateName(function.getName())
+        ? Set.of()
+        : aliases;
     GroupedExpression.validate(expression, operand -> {
-      if (operand instanceof Column column && columnBinding.resolve(column) == null && !(column.getTable() == null
-          && ColumnMappingUtil.containsEquivalentKey(aliases, Identifier.lookupKey(column.getColumnName())))) {
-        throw syntaxFailure("Unknown column '" + column + "' in " + clause + " expression '"
-            + SqlExceptions.describe(expression) + "'");
+      if (operand instanceof Column column && columnBinding.resolve(column) == null
+          && !isOutputAlias(column, visibleAliases)) {
+        throw unknownColumn(column, clause, diagnosticExpression);
       }
       if (operand instanceof Function function && isGroupingFunction(function)) {
         for (Expression argument : parameters(function)) {
           validateInputReferences(resolveAliasReference(argument, groupByAliases), clause, Set.of(), columnBinding,
-              groupByAliases);
+              groupByAliases, diagnosticExpression);
         }
         return true;
       }
-      if (operand instanceof Function function && isAggregateName(function.getName()) && !aliases.isEmpty()) {
-        validateInputReferences(operand, clause, Set.of(), columnBinding, groupByAliases);
+      // A root aggregate already uses input scope; recurse only for nested
+      // aggregates.
+      if (operand != expression && operand instanceof Function function && isAggregateName(function.getName())) {
+        validateInputReferences(operand, clause, Set.of(), columnBinding, groupByAliases, diagnosticExpression);
         return true;
       }
       return operand instanceof Select
           || operand instanceof Function function && CorrelatedBindings.isReserved(function);
     });
+  }
+
+  /**
+   * Checks whether an unqualified reference matches a visible output name.
+   *
+   * @param column
+   *          reference to inspect
+   * @param aliases
+   *          visible output names
+   * @return whether the reference is an output alias
+   */
+  private static boolean isOutputAlias(Column column, Set<String> aliases) {
+    return column.getTable() == null
+        && ColumnMappingUtil.containsEquivalentKey(aliases, Identifier.lookupKey(column.getColumnName()));
+  }
+
+  /**
+   * Creates the shared unknown-column diagnostic.
+   *
+   * @param column
+   *          unresolved reference
+   * @param clause
+   *          clause containing the reference
+   * @param expression
+   *          complete clause expression
+   * @return failure carrying SQLState 42000
+   */
+  private static IllegalArgumentException unknownColumn(Column column, String clause, Expression expression) {
+    return syntaxFailure(
+        "Unknown column '" + column + "' in " + clause + " expression '" + SqlExceptions.describe(expression) + "'");
   }
 
   /**
@@ -811,15 +868,17 @@ public final class AggregateFunctions {
     }
     GroupedExpression.validate(expression, operand -> {
       if (operand instanceof Column column && findGroupIndex(column, groupIndexByText, groups, columnBinding) == null) {
-        boolean outputAlias = column.getTable() == null
-            && ColumnMappingUtil.containsEquivalentKey(aliases, Identifier.lookupKey(column.getColumnName()));
+        boolean outputAlias = isOutputAlias(column, aliases);
         if ((inputPrecedence || !outputAlias) && columnBinding != null && columnBinding.resolve(column) != null) {
           throw groupingFailure("Ungrouped input column in " + clause + ": " + column
               + "; columns must appear in the GROUP BY clause or be used in an aggregate");
         }
         if (!outputAlias) {
-          throw syntaxFailure("Unknown column '" + column + "' in " + clause + " expression '"
-              + SqlExceptions.describe(expression) + "'");
+          if (columnBinding == null) {
+            throw groupingFailure(
+                "Column '" + column + "' in " + clause + " must appear in the GROUP BY clause or SELECT list");
+          }
+          throw unknownColumn(column, clause, expression);
         }
       }
       return isGroupOperand(operand, groupIndexByText, groups, columnBinding);

@@ -1,5 +1,6 @@
 package jparq.aggregate;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -12,6 +13,7 @@ import static se.alipsa.jparq.engine.function.AggregateFunctions.tablesEquivalen
 
 import java.sql.Date;
 import java.sql.Time;
+import java.util.List;
 import net.sf.jsqlparser.expression.Alias;
 import net.sf.jsqlparser.expression.DateValue;
 import net.sf.jsqlparser.expression.Expression;
@@ -28,12 +30,28 @@ import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.select.AllColumns;
 import org.junit.jupiter.api.Test;
+import se.alipsa.jparq.engine.SqlExceptions;
+import se.alipsa.jparq.engine.SqlParser;
 import se.alipsa.jparq.engine.function.AggregateFunctions;
 
 /**
  * Unit tests covering helper utilities inside {@link AggregateFunctions}.
  */
 class AggregateFunctionsHelperTest {
+
+  /**
+   * Keeps grouping diagnostics neutral when no input schema is available.
+   */
+  @Test
+  void unknownSchemaDoesNotClaimColumnsAreUnknown() {
+    for (String clause : List.of("HAVING", "ORDER BY")) {
+      var select = SqlParser.parseSelect("SELECT cyl FROM mtcars GROUP BY cyl " + clause + " mpg > 0");
+      var failure = assertThrows(IllegalArgumentException.class, () -> AggregateFunctions.plan(select, null));
+      assertEquals("Column 'mpg' in " + clause + " must appear in the GROUP BY clause or SELECT list",
+          failure.getMessage());
+      assertEquals("42803", SqlExceptions.findSqlStateFailure(failure).getSQLState());
+    }
+  }
 
   /**
    * Recognizes parser star arguments even when isAllColumns is false.
