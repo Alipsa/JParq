@@ -608,9 +608,9 @@ public final class AggregateFunctions {
    *          input qualifier and column mappings shared with execution
    * @return aggregate plan, or null for a nonaggregate query
    * @throws IllegalArgumentException
-   *           if a selected column is not grouped or cannot be resolved; the
-   *           cause carries SQLState 42803 for a column outside the grouped scope
-   *           and SQLState 42000 for a column unknown in the input
+   *           if a SELECT, HAVING, or ORDER BY column is not grouped or cannot be
+   *           resolved; the cause carries SQLState 42803 for a column outside the
+   *           grouped scope and SQLState 42000 for a column unknown in the input
    */
   public static AggregatePlan plan(SqlParser.Select select, Schema inputSchema, CorrelationMappings mappings) {
     List<Expression> expressions = select.expressions();
@@ -652,6 +652,24 @@ public final class AggregateFunctions {
     aggregateSources.forEach(AggregateFunctions::rejectGroupedWindows);
 
     List<String> labels = select.labels();
+    // Existence checks enter aggregate arguments and grouping expressions;
+    // grouping validation below stops at those operands instead.
+    Set<String> outputNames = new HashSet<>();
+    for (int i = 0; i < expressions.size(); i++) {
+      outputNames.add(Identifier.lookupKey(labelFor(labels, i, expressions.get(i))));
+      validateInputReferences(expressions.get(i), "SELECT", Set.of(), inputBinding, groupByAliases);
+    }
+    validateInputReferences(select.having(), "HAVING", outputNames, inputBinding, groupByAliases);
+    List<Expression> orderExpressions = new ArrayList<>();
+    for (OrderKey key : select.orderBy()) {
+      Expression ordering = key.expression();
+      if (ordering == null && key.projectionIndex() < 0 && inputBinding != null) {
+        ordering = new Column(key.qualifier() == null ? null : new Table(key.qualifier()), key.column());
+      }
+      orderExpressions.add(ordering);
+      validateInputReferences(ordering, "ORDER BY", outputNames, inputBinding, groupByAliases);
+    }
+
     List<AggregateSpec> specs = new ArrayList<>();
     List<ResultColumn> resultColumns = new ArrayList<>(expressions.size());
 
@@ -683,17 +701,6 @@ public final class AggregateFunctions {
 
       Integer groupIndex = findGroupIndex(expr, groupIndexByText, groupExpressions, inputBinding);
       if (groupIndex == null) {
-        // Existence is checked for every column before grouping so an unknown
-        // name is reported even when an ungrouped column is reached first.
-        if (inputBinding != null) {
-          GroupedExpression.validate(expr, operand -> {
-            if (operand instanceof Column column && inputBinding.resolve(column) == null) {
-              throw syntaxFailure(
-                  "Unknown column '" + column + "' in SELECT expression '" + SqlExceptions.describe(expr) + "'");
-            }
-            return isGroupOperand(operand, groupIndexByText, groupExpressions, inputBinding);
-          });
-        }
         GroupedExpression.validate(expr, operand -> {
           if (operand instanceof Column column
               && findGroupIndex(operand, groupIndexByText, groupExpressions, inputBinding) == null) {
@@ -709,18 +716,9 @@ public final class AggregateFunctions {
       resultColumns.add(new ResultColumn(label, ColumnKind.GROUP, -1, groupIndex, List.of(), null, null));
     }
 
-    Set<String> outputNames = resultColumns.stream().map(column -> Identifier.lookupKey(column.label()))
-        .collect(Collectors.toSet());
     validateGroupReferences(select.having(), "HAVING", groupIndexByText, groupExpressions, outputNames, inputBinding,
         false);
-    for (OrderKey key : select.orderBy()) {
-      Expression ordering = key.expression();
-      if (ordering == null && key.projectionIndex() < 0 && inputBinding != null) {
-        Column column = new Column(key.qualifier() == null ? null : new Table(key.qualifier()), key.column());
-        if (inputBinding.resolve(column) != null) {
-          ordering = column;
-        }
-      }
+    for (Expression ordering : orderExpressions) {
       validateGroupReferences(ordering, "ORDER BY", groupIndexByText, groupExpressions, outputNames, inputBinding,
           true);
     }
@@ -735,6 +733,51 @@ public final class AggregateFunctions {
     }
 
     return new AggregatePlan(specs, resultColumns, groupExpressions, groupingSets, groupByAliases, inputBinding);
+  }
+
+  /**
+   * Checks input names across a clause before any grouping errors are reported.
+   * Aggregate arguments use input names, while subqueries and reserved bindings
+   * retain their own scopes.
+   *
+   * @param expression
+   *          expression to inspect, or null
+   * @param clause
+   *          clause name for diagnostics
+   * @param aliases
+   *          visible output names outside aggregate arguments
+   * @param columnBinding
+   *          input resolver, or null when the schema is unknown
+   * @param groupByAliases
+   *          aliases available to GROUPING arguments
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 for an unknown column
+   */
+  private static void validateInputReferences(Expression expression, String clause, Set<String> aliases,
+      ColumnBinding columnBinding, AliasContext groupByAliases) {
+    if (expression == null || columnBinding == null) {
+      return;
+    }
+    GroupedExpression.validate(expression, operand -> {
+      if (operand instanceof Column column && columnBinding.resolve(column) == null && !(column.getTable() == null
+          && ColumnMappingUtil.containsEquivalentKey(aliases, Identifier.lookupKey(column.getColumnName())))) {
+        throw syntaxFailure("Unknown column '" + column + "' in " + clause + " expression '"
+            + SqlExceptions.describe(expression) + "'");
+      }
+      if (operand instanceof Function function && isGroupingFunction(function)) {
+        for (Expression argument : parameters(function)) {
+          validateInputReferences(resolveAliasReference(argument, groupByAliases), clause, Set.of(), columnBinding,
+              groupByAliases);
+        }
+        return true;
+      }
+      if (operand instanceof Function function && isAggregateName(function.getName()) && !aliases.isEmpty()) {
+        validateInputReferences(operand, clause, Set.of(), columnBinding, groupByAliases);
+        return true;
+      }
+      return operand instanceof Select
+          || operand instanceof Function function && CorrelatedBindings.isReserved(function);
+    });
   }
 
   /**
@@ -775,8 +818,8 @@ public final class AggregateFunctions {
               + "; columns must appear in the GROUP BY clause or be used in an aggregate");
         }
         if (!outputAlias) {
-          throw syntaxFailure("Missing columns in " + clause + " grouped scope: " + column
-              + "; columns must appear in the GROUP BY clause or SELECT list");
+          throw syntaxFailure("Unknown column '" + column + "' in " + clause + " expression '"
+              + SqlExceptions.describe(expression) + "'");
         }
       }
       return isGroupOperand(operand, groupIndexByText, groups, columnBinding);

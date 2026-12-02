@@ -191,7 +191,8 @@ class AggregateResultClausesTest {
               + ordering;
           SQLException error = assertThrows(SQLSyntaxErrorException.class, () -> rows(connection, sql, prepared), sql);
           assertEquals("42000", error.getSQLState(), sql);
-          assertTrue(error.getMessage().contains("Missing columns for table 'd': " + ordering.substring(2)),
+          assertTrue(
+              error.getMessage().contains("Unknown column '" + ordering.substring(2) + "' in ORDER BY expression"),
               error.getMessage());
         }
       }
