@@ -1,0 +1,485 @@
+package jparq.window;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.SQLSyntaxErrorException;
+import java.util.ArrayList;
+import java.util.List;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/**
+ * Verifies the clause scopes of window functions (#350). The SQL standard
+ * permits window functions in the SELECT list and in ORDER BY, and forbids them
+ * in WHERE, HAVING, GROUP BY, and join ON conditions. Disallowed uses must be
+ * rejected during planning with SQLState 42000, and ORDER BY window functions
+ * must be supported by planning their expressions together with the SELECT
+ * list.
+ */
+class WindowFunctionScopeTest {
+
+  private static Path mtcarsDirectory;
+
+  /**
+   * Locate the shared mtcars fixture directory once for every test.
+   *
+   * @throws Exception
+   *           if the fixture is missing from the test classpath
+   */
+  @BeforeAll
+  static void locateFixture() throws Exception {
+    mtcarsDirectory = Path.of(WindowFunctionScopeTest.class.getResource("/mtcars.parquet").toURI()).getParent();
+  }
+
+  /**
+   * Reject window functions in WHERE before any row is read, with and without
+   * pushdown.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsWindowFunctionsInWhere(boolean pushdown) throws Exception {
+    List<String> queries = List.of("SELECT cyl FROM mtcars WHERE ROW_NUMBER() OVER () > 0",
+        "SELECT cyl FROM mtcars WHERE RANK() OVER (ORDER BY mpg) = 1",
+        "SELECT cyl, COUNT(*) FROM mtcars WHERE ROW_NUMBER() OVER () > 0 GROUP BY cyl");
+    for (String sql : queries) {
+      assertRejectedAtPreparation(pushdown, sql, "Window functions are not allowed in the WHERE clause");
+    }
+  }
+
+  /**
+   * Reject window functions in HAVING with and without pushdown.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsWindowFunctionsInHaving(boolean pushdown) throws Exception {
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) FROM mtcars GROUP BY cyl HAVING ROW_NUMBER() OVER () > 0",
+        "Window functions are not allowed in the HAVING clause");
+  }
+
+  /**
+   * Reject window functions in GROUP BY expressions with and without pushdown.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsWindowFunctionsInGroupBy(boolean pushdown) throws Exception {
+    assertRejectedAtPreparation(pushdown, "SELECT cyl FROM mtcars GROUP BY ROW_NUMBER() OVER ()",
+        "Window functions are not allowed in the GROUP BY clause");
+  }
+
+  /**
+   * Reject window functions in join ON conditions of inner and outer joins, with
+   * and without pushdown.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsWindowFunctionsInJoinOn(boolean pushdown) throws Exception {
+    List<String> queries = List.of(
+        "SELECT a.cyl FROM mtcars a JOIN mtcars b ON a.cyl = b.cyl AND ROW_NUMBER() OVER () > 0",
+        "SELECT a.cyl FROM mtcars a LEFT JOIN mtcars b ON a.cyl = b.cyl AND ROW_NUMBER() OVER () > 0");
+    for (String sql : queries) {
+      assertRejectedAtPreparation(pushdown, sql, "Window functions are not allowed in the ON clause");
+    }
+  }
+
+  /**
+   * Reject window functions in the ORDER BY of a set operation, where no
+   * surrounding query scope can plan the window state.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsWindowFunctionsInSetOrdering(boolean pushdown) throws Exception {
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl FROM mtcars UNION SELECT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER ()",
+        "Window functions are not supported in the ORDER BY clause of a set operation");
+  }
+
+  /**
+   * Keep nested query scopes separate: a window function in the subquery's own
+   * ORDER BY is legal, while one in the subquery's WHERE is rejected by the
+   * subquery's own planning.
+   *
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @Test
+  void nestedQueryScopesRetainTheirWindowFunctions() throws Exception {
+    try (Connection connection = connection(true)) {
+      assertEquals(32, rows(connection,
+          "SELECT cyl FROM mtcars WHERE cyl IN (SELECT b.cyl FROM mtcars b ORDER BY ROW_NUMBER() OVER ())"));
+      try (PreparedStatement statement = connection.prepareStatement(
+          "SELECT cyl FROM mtcars WHERE cyl IN (SELECT b.cyl FROM mtcars b WHERE ROW_NUMBER() OVER () > 0)")) {
+        SQLException failure = assertThrowsSyntax(statement::executeQuery);
+        assertEquals("42000", failure.getSQLState());
+        assertTrue(rootMessage(failure).contains("Window functions are not allowed in the WHERE clause"),
+            "subquery WHERE window must be rejected by the subquery's planning: " + rootMessage(failure));
+      }
+    }
+  }
+
+  /**
+   * Order rows by a window function expression, matching the ordering implied by
+   * the window's ORDER BY, with and without pushdown.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void ordersByWindowFunctionExpressions(boolean pushdown) throws Exception {
+    try (Connection connection = connection(pushdown)) {
+      List<Integer> expected = columns(connection, "SELECT cyl FROM mtcars ORDER BY cyl");
+      List<Integer> actual = columns(connection, "SELECT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER (ORDER BY cyl)");
+      assertEquals(expected, actual, "ROW_NUMBER() OVER (ORDER BY cyl) must sort like ORDER BY cyl");
+
+      List<Integer> inputOrder = columns(connection, "SELECT cyl FROM mtcars");
+      List<Integer> rowNumberOrder = columns(connection, "SELECT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER ()");
+      assertEquals(inputOrder, rowNumberOrder, "ROW_NUMBER() OVER () must retain the input row order");
+    }
+  }
+
+  /**
+   * Order rows by an alias that denotes a window function expression.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void ordersByWindowFunctionAliases(boolean pushdown) throws Exception {
+    try (Connection connection = connection(pushdown)) {
+      List<Integer> sequence = new ArrayList<>(32);
+      for (int rn = 1; rn <= 32; rn++) {
+        sequence.add(rn);
+      }
+      List<Integer> ascending = columns(connection,
+          "SELECT ROW_NUMBER() OVER (ORDER BY mpg) AS rn FROM mtcars ORDER BY rn");
+      assertEquals(sequence, ascending, "alias must resolve to the window expression");
+      List<Integer> reversed = new ArrayList<>(32);
+      for (int i = sequence.size() - 1; i >= 0; i--) {
+        reversed.add(sequence.get(i));
+      }
+      List<Integer> descending = columns(connection,
+          "SELECT ROW_NUMBER() OVER (ORDER BY mpg) AS rn FROM mtcars ORDER BY rn DESC");
+      assertEquals(reversed, descending, "DESC must invert the window ordering");
+    }
+  }
+
+  /**
+   * Combine ORDER BY window functions with LIMIT, DISTINCT, and empty input.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void ordersByWindowFunctionsWithLimitDistinctAndEmptyInput(boolean pushdown) throws Exception {
+    try (Connection connection = connection(pushdown)) {
+      assertEquals(List.of(4, 4, 4, 4, 4),
+          columns(connection, "SELECT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER (ORDER BY cyl) LIMIT 5"),
+          "LIMIT must apply after sorting by the window function");
+      assertEquals(List.of(4, 6, 8),
+          columns(connection, "SELECT DISTINCT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER (ORDER BY cyl)"),
+          "DISTINCT must keep the window ordering");
+      assertEquals(0,
+          rows(connection, "SELECT cyl FROM mtcars WHERE cyl > 100 ORDER BY ROW_NUMBER() OVER (ORDER BY cyl)"),
+          "an empty input must not evaluate the window function");
+    }
+  }
+
+  /**
+   * Report an unknown window function name in ORDER BY the same way the SELECT
+   * list does.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void reportsUnknownWindowFunctionInOrderBy(boolean pushdown) throws Exception {
+    assertRejectedAtPreparation(pushdown, "SELECT cyl FROM mtcars ORDER BY NO_SUCH(cyl) OVER ()",
+        "Unsupported window function: NO_SUCH");
+  }
+
+  /**
+   * Support ORDER BY window functions through prepared statements, including
+   * parameterized statements whose planning is deferred to execution.
+   *
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @Test
+  void preparedStatementSupportsOrderByWindowFunctions() throws Exception {
+    try (Connection connection = connection(true)) {
+      try (PreparedStatement statement = connection
+          .prepareStatement("SELECT cyl FROM mtcars WHERE cyl > ? ORDER BY ROW_NUMBER() OVER (ORDER BY cyl)")) {
+        statement.setInt(1, 4);
+        try (ResultSet resultSet = statement.executeQuery()) {
+          List<Integer> actual = new ArrayList<>();
+          while (resultSet.next()) {
+            actual.add(resultSet.getInt(1));
+          }
+          assertEquals(evensThenEights(), actual, "deferred planning must plan the ORDER BY window");
+        }
+      }
+    }
+  }
+
+  /**
+   * Reject a parameterized WHERE window function during the deferred planning
+   * with the same 42000 classification.
+   *
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @Test
+  void parameterizedWhereWindowIsRejectedAtExecution() throws Exception {
+    try (Connection connection = connection(true)) {
+      try (PreparedStatement statement = connection
+          .prepareStatement("SELECT cyl FROM mtcars WHERE cyl > ? AND ROW_NUMBER() OVER () > 0")) {
+        statement.setInt(1, 4);
+        SQLException failure = assertThrowsSyntax(statement::executeQuery);
+        assertEquals("42000", failure.getSQLState());
+        assertTrue(rootMessage(failure).contains("Window functions are not allowed in the WHERE clause"),
+            rootMessage(failure));
+      }
+    }
+  }
+
+  /**
+   * Keep the existing rejection of window functions ordered over grouped results.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void groupedQueriesStillRejectWindowOrdering(boolean pushdown) throws Exception {
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) FROM mtcars GROUP BY cyl ORDER BY RANK() OVER (ORDER BY cyl)",
+        "Window functions are not supported in grouped queries");
+  }
+
+  /**
+   * Support ORDER BY window functions in the materialized input of a derived
+   * table.
+   *
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @Test
+  void derivedTablesSupportOrderByWindowFunctions() throws Exception {
+    try (Connection connection = connection(true)) {
+      assertEquals(32, rows(connection, "SELECT * FROM (SELECT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER ()) s"));
+      assertEquals(32,
+          rows(connection, "SELECT cyl FROM (SELECT cyl, ROW_NUMBER() OVER () AS rn FROM mtcars ORDER BY rn) s"));
+      assertEquals(columns(connection, "SELECT cyl FROM mtcars ORDER BY cyl"),
+          columns(connection,
+              "SELECT cyl FROM (SELECT cyl, ROW_NUMBER() OVER (ORDER BY cyl) AS rn FROM mtcars ORDER BY rn) s"),
+          "the inner ORDER BY window must order the derived table input");
+    }
+  }
+
+  /**
+   * Assert that a statement is rejected while it is being prepared, before any
+   * execution, with SQLState 42000 and the expected diagnostic fragment.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @param sql
+   *          query to prepare
+   * @param messageFragment
+   *          diagnostic fragment that must be reported
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  private static void assertRejectedAtPreparation(boolean pushdown, String sql, String messageFragment)
+      throws Exception {
+    try (Connection connection = connection(pushdown)) {
+      SQLException failure = assertThrowsSyntax(() -> connection.prepareStatement(sql));
+      assertEquals("42000", failure.getSQLState(), sql);
+      assertTrue(rootMessage(failure).contains(messageFragment),
+          "expected '" + messageFragment + "' in: " + rootMessage(failure));
+    }
+  }
+
+  /**
+   * Assert that the supplied action raises a classified syntax failure.
+   *
+   * @param action
+   *          JDBC action to attempt
+   * @return the syntax failure for message and state inspection
+   */
+  private static SQLException assertThrowsSyntax(SqlExecution action) {
+    return assertThrows(SQLSyntaxErrorException.class, () -> action.run());
+  }
+
+  /**
+   * Open a connection to the mtcars fixture with the requested pushdown settings.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @return an open connection to the fixture directory
+   * @throws Exception
+   *           if the connection cannot be opened
+   */
+  private static Connection connection(boolean pushdown) throws Exception {
+    return DriverManager.getConnection(
+        "jdbc:jparq:" + mtcarsDirectory + "?predicatePushdown=" + pushdown + "&projectionPushdown=" + pushdown);
+  }
+
+  /**
+   * Read the first column of a single-column query.
+   *
+   * @param connection
+   *          open fixture connection
+   * @param sql
+   *          single-column query
+   * @return the column values in result order
+   * @throws Exception
+   *           if the query fails
+   */
+  private static List<Integer> columns(Connection connection, String sql) throws Exception {
+    List<Integer> values = new ArrayList<>();
+    try (PreparedStatement statement = connection.prepareStatement(sql);
+        ResultSet resultSet = statement.executeQuery()) {
+      while (resultSet.next()) {
+        values.add(resultSet.getInt(1));
+      }
+    }
+    return values;
+  }
+
+  /**
+   * Count the rows returned by a query.
+   *
+   * @param connection
+   *          open fixture connection
+   * @param sql
+   *          query to count
+   * @return the number of returned rows
+   * @throws Exception
+   *           if the query fails
+   */
+  private static int rows(Connection connection, String sql) throws Exception {
+    try (PreparedStatement statement = connection.prepareStatement(sql);
+        ResultSet resultSet = statement.executeQuery()) {
+      int count = 0;
+      while (resultSet.next()) {
+        count++;
+      }
+      return count;
+    }
+  }
+
+  /**
+   * Extract the innermost failure message of an exception chain.
+   *
+   * @param failure
+   *          JDBC failure to inspect
+   * @return the message of the innermost cause
+   */
+  private static String rootMessage(SQLException failure) {
+    Throwable cause = failure;
+    while (cause.getCause() != null) {
+      cause = cause.getCause();
+    }
+    return cause.getMessage();
+  }
+
+  /**
+   * Build the expected ordering for {@code cyl > 4}: the seven six-cylinder rows
+   * followed by the fourteen eight-cylinder rows.
+   *
+   * @return the expected column values
+   */
+  private static List<Integer> evensThenEights() {
+    List<Integer> expected = new ArrayList<>(21);
+    for (int i = 0; i < 7; i++) {
+      expected.add(6);
+    }
+    for (int i = 0; i < 14; i++) {
+      expected.add(8);
+    }
+    return expected;
+  }
+
+  /**
+   * JDBC action that may raise a syntax failure.
+   */
+  @FunctionalInterface
+  private interface SqlExecution {
+    /**
+     * Run the JDBC action.
+     *
+     * @throws SQLException
+     *           if the action fails
+     */
+    void run() throws SQLException;
+  }
+}

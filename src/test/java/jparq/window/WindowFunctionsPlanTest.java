@@ -124,7 +124,7 @@ class WindowFunctionsPlanTest {
    */
   @Test
   void planHandlesNullAndUnsupportedDefinitions() throws JSQLParserException {
-    Assertions.assertNull(WindowFunctions.plan(null), "Null expression lists should yield no plan");
+    Assertions.assertNull(WindowFunctions.plan((List<Expression>) null), "Null expression lists should yield no plan");
     Assertions.assertNull(WindowFunctions.plan(Collections.singletonList(null)),
         "Null entries inside the list should be skipped");
 
