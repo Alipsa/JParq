@@ -135,6 +135,117 @@ class AggregateExpressionTest {
   }
 
   /**
+   * Rejects ungrouped or unknown columns in SELECT expressions with wording that
+   * covers every grouped scope, with or without aggregates (#348). Unknown
+   * columns are reported before grouping violations, regardless of their position
+   * in the expression or SELECT list, including aggregate arguments.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void ungroupedSelectExpressionMessages(boolean pushdown) throws Exception {
+    try (var connection = connect(pushdown)) {
+      String grouped = " must appear in the GROUP BY clause, be built from grouping expressions, "
+          + "or be used in an aggregate function";
+      for (List<String> testCase : List.of(
+          List.of("SELECT ABS(1 + cyl) FROM mtcars GROUP BY cyl + 1", "42803",
+              "SELECT expression 'ABS(1 + cyl)'" + grouped),
+          List.of("SELECT mpg, COUNT(*) FROM mtcars GROUP BY cyl", "42803", "SELECT expression 'mpg'" + grouped),
+          List.of("SELECT mpg, COUNT(*) FROM mtcars", "42803", "SELECT expression 'mpg'" + grouped),
+          List.of("SELECT nosuch FROM mtcars GROUP BY cyl", "42000",
+              "Unknown column 'nosuch' in SELECT expression 'nosuch'"),
+          List.of("SELECT ABS(nosuch) FROM mtcars GROUP BY cyl", "42000",
+              "Unknown column 'nosuch' in SELECT expression 'ABS(nosuch)'"),
+          List.of("SELECT mpg + nosuch FROM mtcars GROUP BY cyl", "42000",
+              "Unknown column 'nosuch' in SELECT expression 'mpg + nosuch'"),
+          List.of("SELECT nosuch + mpg FROM mtcars GROUP BY cyl", "42000",
+              "Unknown column 'nosuch' in SELECT expression 'nosuch + mpg'"),
+          List.of("SELECT mpg + SUM(nosuch) FROM mtcars GROUP BY cyl", "42000",
+              "Unknown column 'nosuch' in SELECT expression 'mpg + SUM(nosuch)'"),
+          List.of("SELECT mpg, nosuch FROM mtcars GROUP BY cyl", "42000",
+              "Unknown column 'nosuch' in SELECT expression 'nosuch'"),
+          List.of("SELECT mpg, SUM(nosuch) FROM mtcars GROUP BY cyl", "42000",
+              "Unknown column 'nosuch' in SELECT expression 'SUM(nosuch)'"),
+          List.of("SELECT cyl + SUM(nosuch) FROM mtcars GROUP BY cyl", "42000",
+              "Unknown column 'nosuch' in SELECT expression 'cyl + SUM(nosuch)'"),
+          List.of("SELECT cyl AS c, GROUPING(nosuch) FROM mtcars GROUP BY ROLLUP(cyl)", "42000",
+              "Unknown column 'nosuch' in SELECT expression 'GROUPING(nosuch)'"),
+          List.of("SELECT cyl, 1 + GROUPING(nosuch) FROM mtcars GROUP BY ROLLUP(cyl)", "42000",
+              "Unknown column 'nosuch' in SELECT expression '1 + GROUPING(nosuch)'"),
+          List.of("SELECT SUM(nosuch) FROM mtcars", "42000",
+              "Unknown column 'nosuch' in SELECT expression 'SUM(nosuch)'"),
+          List.of("SELECT mpg, nosuch FROM mtcars GROUP BY GROUPING SETS ((cyl), ())", "42000",
+              "Unknown column 'nosuch' in SELECT expression 'nosuch'"))) {
+        String sql = testCase.getFirst();
+        SQLSyntaxErrorException failure = assertThrows(SQLSyntaxErrorException.class,
+            () -> connection.prepareStatement(sql), sql);
+        assertEquals(testCase.get(1), failure.getSQLState(), sql);
+        assertEquals("Failed to prepare query: " + sql + ": " + testCase.get(2), failure.getMessage(), sql);
+      }
+    }
+  }
+
+  /**
+   * Checks unknown names in HAVING and ORDER BY before grouping errors across
+   * clauses, preserving alias and aggregate argument scopes.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void unknownColumnsBeforeGroupingAcrossClauses(boolean pushdown) throws Exception {
+    try (var connection = connect(pushdown)) {
+      for (String clause : List.of("HAVING", "ORDER BY")) {
+        for (String expression : List.of("mpg + nosuch > 0", "mpg + SUM(nosuch) > 0", "SUM(nosuch) > 0",
+            "cyl + SUM(nosuch) > 0", "1 + GROUPING(nosuch) > 0")) {
+          for (String selected : List.of("cyl", "mpg")) {
+            String sql = "SELECT " + selected + " FROM mtcars GROUP BY cyl " + clause + " " + expression;
+            var failure = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
+            assertEquals("42000", failure.getSQLState(), sql);
+            assertEquals("Failed to prepare query: " + sql + ": Unknown column 'nosuch' in " + clause + " expression '"
+                + expression + "'", failure.getMessage(), sql);
+          }
+        }
+      }
+      for (List<String> testCase : List.of(List.of("HAVING", "SUM(m.n) > 4"), List.of("HAVING", "MAX(m.n) > 4"),
+          List.of("HAVING", "m.n > 4"), List.of("ORDER BY", "SUM(m.n)"), List.of("ORDER BY", "m.n + 1"))) {
+        String clause = testCase.getFirst();
+        String expression = testCase.get(1);
+        for (String selected : List.of("cyl AS n", "cyl AS n, COUNT(*)")) {
+          String sql = "SELECT " + selected + " FROM mtcars m GROUP BY cyl " + clause + " " + expression;
+          var failure = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
+          assertEquals("42000", failure.getSQLState(), sql);
+          assertEquals("Failed to prepare query: " + sql + ": Unknown column 'm.n' in " + clause + " expression '"
+              + expression + "'", failure.getMessage(), sql);
+        }
+      }
+      for (String sql : List.of("SELECT mpg FROM mtcars GROUP BY cyl ORDER BY nosuch",
+          "SELECT cyl FROM mtcars GROUP BY cyl HAVING mpg > 0 ORDER BY nosuch",
+          "SELECT cyl AS n FROM mtcars GROUP BY cyl HAVING SUM(n) > 0",
+          "SELECT cyl AS n FROM mtcars GROUP BY cyl HAVING n + nosuch > 0")) {
+        var failure = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
+        assertEquals("42000", failure.getSQLState(), sql);
+      }
+      assertRows(connection, "SELECT cyl AS n FROM mtcars GROUP BY cyl HAVING n > 6 ORDER BY n", List.of(List.of("8")));
+      assertRows(connection, "SELECT cyl FROM mtcars GROUP BY cyl ORDER BY 1",
+          List.of(List.of("4"), List.of("6"), List.of("8")));
+      assertRows(connection, "SELECT cyl, (SELECT MAX(mpg) FROM mtcars) FROM mtcars GROUP BY cyl ORDER BY cyl",
+          List.of(List.of("4", "33.9"), List.of("6", "33.9"), List.of("8", "33.9")));
+    }
+  }
+
+  /**
    * Tests arithmetic and scalar wrappers, including labels and result
    * cardinality.
    *

@@ -1,9 +1,13 @@
 package jparq.aggregate;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.spy;
 import static se.alipsa.jparq.engine.function.AggregateFunctions.aggregateSpec;
 import static se.alipsa.jparq.engine.function.AggregateFunctions.columnsEquivalent;
 import static se.alipsa.jparq.engine.function.AggregateFunctions.expressionsEquivalent;
@@ -12,6 +16,7 @@ import static se.alipsa.jparq.engine.function.AggregateFunctions.tablesEquivalen
 
 import java.sql.Date;
 import java.sql.Time;
+import java.util.List;
 import net.sf.jsqlparser.expression.Alias;
 import net.sf.jsqlparser.expression.DateValue;
 import net.sf.jsqlparser.expression.Expression;
@@ -27,13 +32,70 @@ import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionLi
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.select.AllColumns;
+import org.apache.avro.Schema;
 import org.junit.jupiter.api.Test;
+import se.alipsa.jparq.engine.MaterializedNames;
+import se.alipsa.jparq.engine.SqlExceptions;
+import se.alipsa.jparq.engine.SqlParser;
 import se.alipsa.jparq.engine.function.AggregateFunctions;
 
 /**
  * Unit tests covering helper utilities inside {@link AggregateFunctions}.
  */
 class AggregateFunctionsHelperTest {
+
+  /**
+   * Keeps schema-less diagnostics neutral and preserves SQLState 42000 for
+   * references whose existence cannot be determined.
+   */
+  @Test
+  void unknownSchemaDoesNotClaimColumnsAreUnknown() {
+    for (String clause : List.of("HAVING", "ORDER BY")) {
+      for (String column : List.of("mpg", "nosuch")) {
+        String expression = column + " > 0";
+        var select = SqlParser.parseSelect("SELECT cyl FROM mtcars GROUP BY cyl " + clause + " " + expression);
+        var failure = assertThrows(IllegalArgumentException.class, () -> AggregateFunctions.plan(select, null));
+        assertEquals("Cannot validate column '" + column + "' in " + clause + " expression '" + expression
+            + "' without an input schema", failure.getMessage());
+        assertEquals("42000", SqlExceptions.findSqlStateFailure(failure).getSQLState());
+      }
+    }
+  }
+
+  /**
+   * Keeps unexpected schema failures visible for unqualified input references.
+   */
+  @Test
+  void unqualifiedAggregateArgumentsPreserveUnexpectedFailures() {
+    var schema = spy(
+        Schema.createRecord("input", null, null, false, List.of(new Schema.Field("cyl", Schema.create(Schema.Type.INT)),
+            new Schema.Field("n", Schema.create(Schema.Type.INT)))));
+    var unexpected = new IllegalArgumentException("Unexpected schema lookup failure");
+    doThrow(unexpected).when(schema).getField("n");
+    for (String clause : List.of("HAVING", "ORDER BY")) {
+      var select = SqlParser.parseSelect("SELECT cyl FROM mtcars GROUP BY cyl " + clause + " SUM(n) > 4");
+      var failure = assertThrows(IllegalArgumentException.class, () -> AggregateFunctions.plan(select, schema));
+      assertSame(unexpected, failure);
+    }
+  }
+
+  /**
+   * Preserves classified ambiguity failures from aggregate arguments.
+   */
+  @Test
+  void aggregateArgumentsPreserveAmbiguity() {
+    var schema = Schema.createRecord("input", null, null, false,
+        List.of(new Schema.Field("cyl", Schema.create(Schema.Type.INT)),
+            new Schema.Field("left_n", Schema.create(Schema.Type.INT)),
+            new Schema.Field("right_n", Schema.create(Schema.Type.INT))));
+    schema.getField("left_n").addProp(MaterializedNames.LOOKUP_KEY, "U:n");
+    schema.getField("right_n").addProp(MaterializedNames.LOOKUP_KEY, "Q:n");
+    for (String clause : List.of("HAVING", "ORDER BY")) {
+      var select = SqlParser.parseSelect("SELECT cyl FROM mtcars GROUP BY cyl " + clause + " SUM(n) > 4");
+      var failure = assertThrows(IllegalArgumentException.class, () -> AggregateFunctions.plan(select, schema));
+      assertEquals("42702", SqlExceptions.findSqlStateFailure(failure).getSQLState(), failure.getMessage());
+    }
+  }
 
   /**
    * Recognizes parser star arguments even when isAllColumns is false.

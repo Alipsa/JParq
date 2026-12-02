@@ -608,8 +608,10 @@ public final class AggregateFunctions {
    *          input qualifier and column mappings shared with execution
    * @return aggregate plan, or null for a nonaggregate query
    * @throws IllegalArgumentException
-   *           if a selected column is not grouped; the cause carries SQLState
-   *           42803
+   *           if a SELECT, HAVING, or ORDER BY column is not grouped or cannot be
+   *           resolved; the cause carries SQLState 42803 for a column outside the
+   *           grouped scope and SQLState 42000 for an unknown column or a
+   *           reference that cannot be validated without an input schema
    */
   public static AggregatePlan plan(SqlParser.Select select, Schema inputSchema, CorrelationMappings mappings) {
     List<Expression> expressions = select.expressions();
@@ -632,8 +634,17 @@ public final class AggregateFunctions {
       if (!isQualified(column) && !ColumnMappingUtil.containsEquivalentKey(groupByAliases.availableColumns(), key)) {
         return null;
       }
-      String field = bindingEvaluator.resolveColumnName(column);
-      return field != null && inputSchema.getField(field) != null ? field : null;
+      try {
+        String field = bindingEvaluator.resolveColumnName(column);
+        return field != null && inputSchema.getField(field) != null ? field : null;
+      } catch (IllegalArgumentException failure) {
+        if (!isQualified(column) || SqlExceptions.findSqlStateFailure(failure) != null) {
+          throw failure;
+        }
+        // Qualified lookups can throw instead of returning an unresolved name.
+        // Let existence validation supply the clause-level diagnostic.
+        return null;
+      }
     };
     List<GroupExpression> groupExpressions = buildGroupExpressions(resolveGroupByAliases(select, groupByAliases));
     final Map<String, Integer> groupIndexByText = groupIndexLookup(groupExpressions);
@@ -651,6 +662,24 @@ public final class AggregateFunctions {
     aggregateSources.forEach(AggregateFunctions::rejectGroupedWindows);
 
     List<String> labels = select.labels();
+    // Existence checks enter aggregate arguments and grouping expressions;
+    // grouping validation below stops at those operands instead.
+    Set<String> outputNames = new HashSet<>();
+    for (int i = 0; i < expressions.size(); i++) {
+      outputNames.add(Identifier.lookupKey(labelFor(labels, i, expressions.get(i))));
+      validateInputReferences(expressions.get(i), "SELECT", Set.of(), inputBinding, groupByAliases);
+    }
+    validateInputReferences(select.having(), "HAVING", outputNames, inputBinding, groupByAliases);
+    List<Expression> orderExpressions = new ArrayList<>();
+    for (OrderKey key : select.orderBy()) {
+      Expression ordering = key.expression();
+      if (ordering == null && key.projectionIndex() < 0 && inputBinding != null) {
+        ordering = new Column(key.qualifier() == null ? null : new Table(key.qualifier()), key.column());
+      }
+      orderExpressions.add(ordering);
+      validateInputReferences(ordering, "ORDER BY", outputNames, inputBinding, groupByAliases);
+    }
+
     List<AggregateSpec> specs = new ArrayList<>();
     List<ResultColumn> resultColumns = new ArrayList<>(expressions.size());
 
@@ -685,12 +714,9 @@ public final class AggregateFunctions {
         GroupedExpression.validate(expr, operand -> {
           if (operand instanceof Column column
               && findGroupIndex(operand, groupIndexByText, groupExpressions, inputBinding) == null) {
-            String message = "SELECT expression '" + SqlExceptions.describe(expr)
-                + "' must appear in the GROUP BY clause when aggregates are present";
-            if (inputBinding != null && inputBinding.resolve(column) == null) {
-              throw syntaxFailure(message);
-            }
-            throw groupingFailure(message);
+            throw groupingFailure("SELECT expression '" + SqlExceptions.describe(expr)
+                + "' must appear in the GROUP BY clause, be built from grouping expressions, "
+                + "or be used in an aggregate function");
           }
           return isGroupOperand(operand, groupIndexByText, groupExpressions, inputBinding);
         });
@@ -700,18 +726,9 @@ public final class AggregateFunctions {
       resultColumns.add(new ResultColumn(label, ColumnKind.GROUP, -1, groupIndex, List.of(), null, null));
     }
 
-    Set<String> outputNames = resultColumns.stream().map(column -> Identifier.lookupKey(column.label()))
-        .collect(Collectors.toSet());
     validateGroupReferences(select.having(), "HAVING", groupIndexByText, groupExpressions, outputNames, inputBinding,
         false);
-    for (OrderKey key : select.orderBy()) {
-      Expression ordering = key.expression();
-      if (ordering == null && key.projectionIndex() < 0 && inputBinding != null) {
-        Column column = new Column(key.qualifier() == null ? null : new Table(key.qualifier()), key.column());
-        if (inputBinding.resolve(column) != null) {
-          ordering = column;
-        }
-      }
+    for (Expression ordering : orderExpressions) {
       validateGroupReferences(ordering, "ORDER BY", groupIndexByText, groupExpressions, outputNames, inputBinding,
           true);
     }
@@ -729,6 +746,108 @@ public final class AggregateFunctions {
   }
 
   /**
+   * Checks input names across a clause before any grouping errors are reported.
+   * Aggregate arguments use input names, while subqueries and reserved bindings
+   * retain their own scopes.
+   *
+   * @param expression
+   *          expression to inspect, or null
+   * @param clause
+   *          clause name for diagnostics
+   * @param aliases
+   *          visible output names outside aggregate arguments
+   * @param columnBinding
+   *          input resolver, or null when the schema is unknown
+   * @param groupByAliases
+   *          aliases available to GROUPING arguments
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 for an unknown column
+   */
+  private static void validateInputReferences(Expression expression, String clause, Set<String> aliases,
+      ColumnBinding columnBinding, AliasContext groupByAliases) {
+    validateInputReferences(expression, clause, aliases, columnBinding, groupByAliases, expression);
+  }
+
+  /**
+   * Checks a nested scope while retaining the complete diagnostic expression.
+   *
+   * @param expression
+   *          expression to inspect, or null
+   * @param clause
+   *          clause name for diagnostics
+   * @param aliases
+   *          visible output names outside aggregate arguments
+   * @param columnBinding
+   *          input resolver, or null when the schema is unknown
+   * @param groupByAliases
+   *          aliases available to GROUPING arguments
+   * @param diagnosticExpression
+   *          complete clause expression to describe in errors
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 for an unknown column
+   */
+  private static void validateInputReferences(Expression expression, String clause, Set<String> aliases,
+      ColumnBinding columnBinding, AliasContext groupByAliases, Expression diagnosticExpression) {
+    if (expression == null || columnBinding == null) {
+      return;
+    }
+    Set<String> visibleAliases = expression instanceof Function function && isAggregateName(function.getName())
+        ? Set.of()
+        : aliases;
+    GroupedExpression.validate(expression, operand -> {
+      if (operand instanceof Column column && columnBinding.resolve(column) == null
+          && !isOutputAlias(column, visibleAliases)) {
+        throw unknownColumn(column, clause, diagnosticExpression);
+      }
+      if (operand instanceof Function function && isGroupingFunction(function)) {
+        for (Expression argument : parameters(function)) {
+          validateInputReferences(resolveAliasReference(argument, groupByAliases), clause, Set.of(), columnBinding,
+              groupByAliases, diagnosticExpression);
+        }
+        return true;
+      }
+      // A root aggregate already uses input scope; recurse only for nested
+      // aggregates.
+      if (operand != expression && operand instanceof Function function && isAggregateName(function.getName())) {
+        validateInputReferences(operand, clause, Set.of(), columnBinding, groupByAliases, diagnosticExpression);
+        return true;
+      }
+      return operand instanceof Select
+          || operand instanceof Function function && CorrelatedBindings.isReserved(function);
+    });
+  }
+
+  /**
+   * Checks whether an unqualified reference matches a visible output name.
+   *
+   * @param column
+   *          reference to inspect
+   * @param aliases
+   *          visible output names
+   * @return whether the reference is an output alias
+   */
+  private static boolean isOutputAlias(Column column, Set<String> aliases) {
+    return column.getTable() == null
+        && ColumnMappingUtil.containsEquivalentKey(aliases, Identifier.lookupKey(column.getColumnName()));
+  }
+
+  /**
+   * Creates the shared unknown-column diagnostic.
+   *
+   * @param column
+   *          unresolved reference
+   * @param clause
+   *          clause containing the reference
+   * @param expression
+   *          complete clause expression
+   * @return failure carrying SQLState 42000
+   */
+  private static IllegalArgumentException unknownColumn(Column column, String clause, Expression expression) {
+    return syntaxFailure(
+        "Unknown column '" + column + "' in " + clause + " expression '" + SqlExceptions.describe(expression) + "'");
+  }
+
+  /**
    * Validates grouped scalar references without entering aggregate or subquery
    * scopes.
    *
@@ -743,8 +862,11 @@ public final class AggregateFunctions {
    * @param aliases
    *          visible SELECT aliases
    * @throws IllegalArgumentException
-   *           carrying SQLState 42803 for an ungrouped input column or 42000 for
-   *           an unknown column
+   *           carrying SQLState 42803 for a known ungrouped input column or 42000
+   *           for an unknown column or a reference that cannot be validated
+   *           without an input schema; schema-less validation retains the general
+   *           syntax/access-rule classification because column existence cannot
+   *           be determined
    * @param columnBinding
    *          resolver for bound input fields, or null when unavailable
    * @param inputPrecedence
@@ -759,15 +881,17 @@ public final class AggregateFunctions {
     }
     GroupedExpression.validate(expression, operand -> {
       if (operand instanceof Column column && findGroupIndex(column, groupIndexByText, groups, columnBinding) == null) {
-        boolean outputAlias = column.getTable() == null
-            && ColumnMappingUtil.containsEquivalentKey(aliases, Identifier.lookupKey(column.getColumnName()));
+        boolean outputAlias = isOutputAlias(column, aliases);
         if ((inputPrecedence || !outputAlias) && columnBinding != null && columnBinding.resolve(column) != null) {
           throw groupingFailure("Ungrouped input column in " + clause + ": " + column
               + "; columns must appear in the GROUP BY clause or be used in an aggregate");
         }
         if (!outputAlias) {
-          throw syntaxFailure("Missing columns in " + clause + " grouped scope: " + column
-              + "; columns must appear in the GROUP BY clause or SELECT list");
+          if (columnBinding == null) {
+            throw syntaxFailure("Cannot validate column '" + column + "' in " + clause + " expression '"
+                + SqlExceptions.describe(expression) + "' without an input schema");
+          }
+          throw unknownColumn(column, clause, expression);
         }
       }
       return isGroupOperand(operand, groupIndexByText, groups, columnBinding);

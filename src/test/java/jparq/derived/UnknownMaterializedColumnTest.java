@@ -47,7 +47,10 @@ class UnknownMaterializedColumnTest {
             String sql = prefix + query;
             SQLException exception = assertThrows(SQLException.class, () -> connection.prepareStatement(sql), sql);
             assertTrue(exception.getMessage().contains("zzz"), sql + ": " + exception);
-            assertTrue(exception.getMessage().contains("Missing columns"), sql + ": " + exception);
+            String expected = query.startsWith("SELECT COUNT(zzz)") || query.contains(" HAVING ")
+                ? "Unknown column 'zzz'"
+                : "Missing columns";
+            assertTrue(exception.getMessage().contains(expected), sql + ": " + exception);
             assertEquals("42000", exception.getSQLState(), sql);
           }
         }
