@@ -638,7 +638,7 @@ public final class AggregateFunctions {
         String field = bindingEvaluator.resolveColumnName(column);
         return field != null && inputSchema.getField(field) != null ? field : null;
       } catch (IllegalArgumentException failure) {
-        if (SqlExceptions.findSqlStateFailure(failure) != null) {
+        if (!isQualified(column) || SqlExceptions.findSqlStateFailure(failure) != null) {
           throw failure;
         }
         // Qualified lookups can throw instead of returning an unresolved name.

@@ -3,8 +3,11 @@ package jparq.aggregate;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.spy;
 import static se.alipsa.jparq.engine.function.AggregateFunctions.aggregateSpec;
 import static se.alipsa.jparq.engine.function.AggregateFunctions.columnsEquivalent;
 import static se.alipsa.jparq.engine.function.AggregateFunctions.expressionsEquivalent;
@@ -56,6 +59,23 @@ class AggregateFunctionsHelperTest {
             + "' without an input schema", failure.getMessage());
         assertEquals("42000", SqlExceptions.findSqlStateFailure(failure).getSQLState());
       }
+    }
+  }
+
+  /**
+   * Keeps unexpected schema failures visible for unqualified input references.
+   */
+  @Test
+  void unqualifiedAggregateArgumentsPreserveUnexpectedFailures() {
+    var schema = spy(
+        Schema.createRecord("input", null, null, false, List.of(new Schema.Field("cyl", Schema.create(Schema.Type.INT)),
+            new Schema.Field("n", Schema.create(Schema.Type.INT)))));
+    var unexpected = new IllegalArgumentException("Unexpected schema lookup failure");
+    doThrow(unexpected).when(schema).getField("n");
+    for (String clause : List.of("HAVING", "ORDER BY")) {
+      var select = SqlParser.parseSelect("SELECT cyl FROM mtcars GROUP BY cyl " + clause + " SUM(n) > 4");
+      var failure = assertThrows(IllegalArgumentException.class, () -> AggregateFunctions.plan(select, schema));
+      assertSame(unexpected, failure);
     }
   }
 
