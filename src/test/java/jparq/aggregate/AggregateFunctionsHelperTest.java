@@ -40,16 +40,20 @@ import se.alipsa.jparq.engine.function.AggregateFunctions;
 class AggregateFunctionsHelperTest {
 
   /**
-   * Keeps grouping diagnostics neutral when no input schema is available.
+   * Keeps schema-less diagnostics neutral and preserves SQLState 42000 for
+   * references whose existence cannot be determined.
    */
   @Test
   void unknownSchemaDoesNotClaimColumnsAreUnknown() {
     for (String clause : List.of("HAVING", "ORDER BY")) {
-      var select = SqlParser.parseSelect("SELECT cyl FROM mtcars GROUP BY cyl " + clause + " mpg > 0");
-      var failure = assertThrows(IllegalArgumentException.class, () -> AggregateFunctions.plan(select, null));
-      assertEquals("Column 'mpg' in " + clause + " must appear in the GROUP BY clause or SELECT list",
-          failure.getMessage());
-      assertEquals("42803", SqlExceptions.findSqlStateFailure(failure).getSQLState());
+      for (String column : List.of("mpg", "nosuch")) {
+        String expression = column + " > 0";
+        var select = SqlParser.parseSelect("SELECT cyl FROM mtcars GROUP BY cyl " + clause + " " + expression);
+        var failure = assertThrows(IllegalArgumentException.class, () -> AggregateFunctions.plan(select, null));
+        assertEquals("Cannot validate column '" + column + "' in " + clause + " expression '" + expression
+            + "' without an input schema", failure.getMessage());
+        assertEquals("42000", SqlExceptions.findSqlStateFailure(failure).getSQLState());
+      }
     }
   }
 

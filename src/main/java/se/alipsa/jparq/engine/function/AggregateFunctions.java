@@ -610,7 +610,8 @@ public final class AggregateFunctions {
    * @throws IllegalArgumentException
    *           if a SELECT, HAVING, or ORDER BY column is not grouped or cannot be
    *           resolved; the cause carries SQLState 42803 for a column outside the
-   *           grouped scope and SQLState 42000 for a column unknown in the input
+   *           grouped scope and SQLState 42000 for an unknown column or a
+   *           reference that cannot be validated without an input schema
    */
   public static AggregatePlan plan(SqlParser.Select select, Schema inputSchema, CorrelationMappings mappings) {
     List<Expression> expressions = select.expressions();
@@ -852,8 +853,11 @@ public final class AggregateFunctions {
    * @param aliases
    *          visible SELECT aliases
    * @throws IllegalArgumentException
-   *           carrying SQLState 42803 for an ungrouped input column or 42000 for
-   *           an unknown column
+   *           carrying SQLState 42803 for a known ungrouped input column or 42000
+   *           for an unknown column or a reference that cannot be validated
+   *           without an input schema; schema-less validation retains the general
+   *           syntax/access-rule classification because column existence cannot
+   *           be determined
    * @param columnBinding
    *          resolver for bound input fields, or null when unavailable
    * @param inputPrecedence
@@ -875,8 +879,8 @@ public final class AggregateFunctions {
         }
         if (!outputAlias) {
           if (columnBinding == null) {
-            throw groupingFailure(
-                "Column '" + column + "' in " + clause + " must appear in the GROUP BY clause or SELECT list");
+            throw syntaxFailure("Cannot validate column '" + column + "' in " + clause + " expression '"
+                + SqlExceptions.describe(expression) + "' without an input schema");
           }
           throw unknownColumn(column, clause, expression);
         }

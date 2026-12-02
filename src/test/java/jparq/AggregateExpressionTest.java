@@ -208,7 +208,7 @@ class AggregateExpressionTest {
     try (var connection = connect(pushdown)) {
       for (String clause : List.of("HAVING", "ORDER BY")) {
         for (String expression : List.of("mpg + nosuch > 0", "mpg + SUM(nosuch) > 0", "SUM(nosuch) > 0",
-            "cyl + SUM(nosuch) > 0", "1 + GROUPING(nosuch)")) {
+            "cyl + SUM(nosuch) > 0", "1 + GROUPING(nosuch) > 0")) {
           for (String selected : List.of("cyl", "mpg")) {
             String sql = "SELECT " + selected + " FROM mtcars GROUP BY cyl " + clause + " " + expression;
             var failure = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
