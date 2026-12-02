@@ -218,6 +218,18 @@ class AggregateExpressionTest {
           }
         }
       }
+      for (List<String> testCase : List.of(List.of("HAVING", "SUM(m.n) > 4"), List.of("HAVING", "MAX(m.n) > 4"),
+          List.of("HAVING", "m.n > 4"), List.of("ORDER BY", "SUM(m.n)"), List.of("ORDER BY", "m.n + 1"))) {
+        String clause = testCase.getFirst();
+        String expression = testCase.get(1);
+        for (String selected : List.of("cyl AS n", "cyl AS n, COUNT(*)")) {
+          String sql = "SELECT " + selected + " FROM mtcars m GROUP BY cyl " + clause + " " + expression;
+          var failure = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
+          assertEquals("42000", failure.getSQLState(), sql);
+          assertEquals("Failed to prepare query: " + sql + ": Unknown column 'm.n' in " + clause + " expression '"
+              + expression + "'", failure.getMessage(), sql);
+        }
+      }
       for (String sql : List.of("SELECT mpg FROM mtcars GROUP BY cyl ORDER BY nosuch",
           "SELECT cyl FROM mtcars GROUP BY cyl HAVING mpg > 0 ORDER BY nosuch",
           "SELECT cyl AS n FROM mtcars GROUP BY cyl HAVING SUM(n) > 0",

@@ -634,8 +634,17 @@ public final class AggregateFunctions {
       if (!isQualified(column) && !ColumnMappingUtil.containsEquivalentKey(groupByAliases.availableColumns(), key)) {
         return null;
       }
-      String field = bindingEvaluator.resolveColumnName(column);
-      return field != null && inputSchema.getField(field) != null ? field : null;
+      try {
+        String field = bindingEvaluator.resolveColumnName(column);
+        return field != null && inputSchema.getField(field) != null ? field : null;
+      } catch (IllegalArgumentException failure) {
+        if (SqlExceptions.findSqlStateFailure(failure) != null) {
+          throw failure;
+        }
+        // Qualified lookups can throw instead of returning an unresolved name.
+        // Let existence validation supply the clause-level diagnostic.
+        return null;
+      }
     };
     List<GroupExpression> groupExpressions = buildGroupExpressions(resolveGroupByAliases(select, groupByAliases));
     final Map<String, Integer> groupIndexByText = groupIndexLookup(groupExpressions);

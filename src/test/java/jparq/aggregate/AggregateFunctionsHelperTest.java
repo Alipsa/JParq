@@ -29,7 +29,9 @@ import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionLi
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.select.AllColumns;
+import org.apache.avro.Schema;
 import org.junit.jupiter.api.Test;
+import se.alipsa.jparq.engine.MaterializedNames;
 import se.alipsa.jparq.engine.SqlExceptions;
 import se.alipsa.jparq.engine.SqlParser;
 import se.alipsa.jparq.engine.function.AggregateFunctions;
@@ -54,6 +56,24 @@ class AggregateFunctionsHelperTest {
             + "' without an input schema", failure.getMessage());
         assertEquals("42000", SqlExceptions.findSqlStateFailure(failure).getSQLState());
       }
+    }
+  }
+
+  /**
+   * Preserves classified ambiguity failures from aggregate arguments.
+   */
+  @Test
+  void aggregateArgumentsPreserveAmbiguity() {
+    var schema = Schema.createRecord("input", null, null, false,
+        List.of(new Schema.Field("cyl", Schema.create(Schema.Type.INT)),
+            new Schema.Field("left_n", Schema.create(Schema.Type.INT)),
+            new Schema.Field("right_n", Schema.create(Schema.Type.INT))));
+    schema.getField("left_n").addProp(MaterializedNames.LOOKUP_KEY, "U:n");
+    schema.getField("right_n").addProp(MaterializedNames.LOOKUP_KEY, "Q:n");
+    for (String clause : List.of("HAVING", "ORDER BY")) {
+      var select = SqlParser.parseSelect("SELECT cyl FROM mtcars GROUP BY cyl " + clause + " SUM(n) > 4");
+      var failure = assertThrows(IllegalArgumentException.class, () -> AggregateFunctions.plan(select, schema));
+      assertEquals("42702", SqlExceptions.findSqlStateFailure(failure).getSQLState(), failure.getMessage());
     }
   }
 
