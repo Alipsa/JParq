@@ -335,7 +335,7 @@ public class JParqResultSet extends ResultSetAdapter {
     this.aggregateInferredMetadata = null;
     this.windowState = WindowState.empty();
 
-    WindowPlan windowPlan = WindowFunctions.plan(select);
+    WindowPlan windowPlan = WindowFunctions.planSelect(select);
     Map<String, Expression> orderByExpressions = extractOrderByExpressions(select, physicalColumnOrder);
 
     try {

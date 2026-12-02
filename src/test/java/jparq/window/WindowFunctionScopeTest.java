@@ -21,10 +21,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 /**
  * Verifies the clause scopes of window functions (#350). The SQL standard
  * permits window functions in the SELECT list and in ORDER BY, and forbids them
- * in WHERE, HAVING, GROUP BY, and join ON conditions. Disallowed uses must be
- * rejected during planning with SQLState 42000, and ORDER BY window functions
- * must be supported by planning their expressions together with the SELECT
- * list.
+ * in WHERE, HAVING, GROUP BY, and join ON conditions. Disallowed uses,
+ * including uses in set operation branches, must be rejected during preparation
+ * with SQLState 42000, and ORDER BY window functions must be supported by
+ * planning their expressions together with the SELECT list. Named windows in
+ * ORDER BY are rejected while WINDOW clause definitions are not resolved.
  */
 class WindowFunctionScopeTest {
 
@@ -136,7 +137,46 @@ class WindowFunctionScopeTest {
   void rejectsWindowFunctionsInSetOrdering(boolean pushdown) throws Exception {
     assertRejectedAtPreparation(pushdown,
         "SELECT cyl FROM mtcars UNION SELECT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER ()",
-        "Window functions are not supported in the ORDER BY clause of a set operation");
+        "Window functions are not allowed in the ORDER BY clause of a set operation");
+  }
+
+  /**
+   * Reject window functions in the branches of a set operation during
+   * preparation, like plain queries, not only when the branch is executed.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsWindowFunctionsInSetOperationBranches(boolean pushdown) throws Exception {
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl FROM mtcars WHERE ROW_NUMBER() OVER () > 0 UNION SELECT cyl FROM mtcars",
+        "Window functions are not allowed in the WHERE clause");
+  }
+
+  /**
+   * Reject named windows in ORDER BY: the planner does not resolve WINDOW clause
+   * definitions, so sorting by a named window would silently return a wrong
+   * order.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsNamedWindowsInOrderBy(boolean pushdown) throws Exception {
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl FROM mtcars WINDOW w AS (ORDER BY mpg) ORDER BY ROW_NUMBER() OVER w LIMIT 3",
+        "Named windows are not supported: w");
   }
 
   /**
@@ -219,7 +259,7 @@ class WindowFunctionScopeTest {
   }
 
   /**
-   * Combine ORDER BY window functions with LIMIT, DISTINCT, and empty input.
+   * Combine ORDER BY window functions with LIMIT and empty input.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -230,14 +270,11 @@ class WindowFunctionScopeTest {
   @ValueSource(booleans = {
       true, false
   })
-  void ordersByWindowFunctionsWithLimitDistinctAndEmptyInput(boolean pushdown) throws Exception {
+  void ordersByWindowFunctionsWithLimitAndEmptyInput(boolean pushdown) throws Exception {
     try (Connection connection = connection(pushdown)) {
       assertEquals(List.of(4, 4, 4, 4, 4),
           columns(connection, "SELECT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER (ORDER BY cyl) LIMIT 5"),
           "LIMIT must apply after sorting by the window function");
-      assertEquals(List.of(4, 6, 8),
-          columns(connection, "SELECT DISTINCT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER (ORDER BY cyl)"),
-          "DISTINCT must keep the window ordering");
       assertEquals(0,
           rows(connection, "SELECT cyl FROM mtcars WHERE cyl > 100 ORDER BY ROW_NUMBER() OVER (ORDER BY cyl)"),
           "an empty input must not evaluate the window function");

@@ -66,7 +66,10 @@ final class WindowCollector {
   /**
    * Register an analytic expression for duplicate detection so the same
    * expression object is only planned once, even when it appears in both the
-   * SELECT list and an ORDER BY expression.
+   * SELECT list and an ORDER BY expression. Deduplication is by identity:
+   * textually identical expressions written separately, for example the same
+   * window repeated in the SELECT list and in ORDER BY, are each planned, which
+   * duplicates computation but never the result.
    *
    * @param analytic
    *          the analytic expression encountered, or {@code null}

@@ -365,7 +365,7 @@ public class JParqPreparedStatement implements PreparedStatement {
 
         if (query instanceof SqlParser.SetQuery setQuery) {
           tmpSetQuery = setQuery;
-          WindowFunctions.rejectSetOrderWindowFunctions(setQuery.orderBy());
+          WindowFunctions.rejectDisallowedWindowClauses(setQuery);
           tmpSetOperation = true;
           tmpTableRefs = List.of();
           tmpJoinQuery = false;
@@ -6261,7 +6261,7 @@ public class JParqPreparedStatement implements PreparedStatement {
         addColumn(needed, key.column());
       }
     }
-    WindowPlan windowPlan = WindowFunctions.plan(select);
+    WindowPlan windowPlan = WindowFunctions.planSelect(select);
     if (windowPlan != null) {
       for (Expression input : windowPlan.inputExpressions()) {
         collectColumnReferencesFromExpression(input, qualifiers, primaryQualifier, needed, referenced, schemaColumns);

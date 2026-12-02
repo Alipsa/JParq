@@ -110,18 +110,30 @@ public final class WindowFunctions {
    * before planning.
    * </p>
    *
+   * <p>
+   * A named window in an ORDER BY expression is rejected, because the planner
+   * does not resolve WINDOW clause definitions and evaluating one would silently
+   * return a wrong row order. Named windows in the SELECT list are planned as
+   * usual; their unresolved definitions are tracked separately.
+   * </p>
+   *
    * @param select
-   *          the parsed SELECT statement
+   *          the parsed SELECT statement, or {@code null}
    * @return a window plan capturing supported analytic expressions or
    *         {@code null} when none are present
    * @throws IllegalArgumentException
-   *           if an analytic function is unsupported or invalid; unsupported
-   *           names and WITHIN GROUP clauses carry SQLState 42000 in the cause
+   *           if an analytic function is unsupported or invalid, or an ORDER BY
+   *           expression references a named window; unsupported names, WITHIN
+   *           GROUP clauses, and named windows carry SQLState 42000 in the cause
    */
-  public static WindowPlan plan(SqlParser.Select select) {
+  public static WindowPlan planSelect(SqlParser.Select select) {
+    if (select == null) {
+      return null;
+    }
     List<Expression> expressions = new ArrayList<>(select.expressions());
     for (SqlParser.OrderKey key : select.orderBy()) {
       if (key.expression() != null) {
+        rejectNamedWindowIn(key.expression());
         expressions.add(key.expression());
       }
     }
@@ -155,6 +167,40 @@ public final class WindowFunctions {
   }
 
   /**
+   * Rejects window functions in the clauses of a set operation query that the SQL
+   * standard does not permit: the WHERE, HAVING, GROUP BY, and join ON clauses of
+   * every SELECT branch, including branches of nested set operations, and the set
+   * operation ORDER BY expressions, where set operation results are materialized
+   * before ordering so no query scope can plan the window state. Nested query
+   * scopes keep their own window functions, which are validated when those
+   * queries are planned.
+   *
+   * @param setQuery
+   *          the parsed set operation query, or {@code null}
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a window function appears in a
+   *           disallowed clause
+   */
+  public static void rejectDisallowedWindowClauses(SqlParser.SetQuery setQuery) {
+    if (setQuery == null) {
+      return;
+    }
+    if (setQuery.components() != null) {
+      for (SqlParser.SetComponent component : setQuery.components()) {
+        if (component == null) {
+          continue;
+        }
+        if (component.query() instanceof SqlParser.Select select) {
+          rejectDisallowedWindowClauses(select);
+        } else if (component.query() instanceof SqlParser.SetQuery nested) {
+          rejectDisallowedWindowClauses(nested);
+        }
+      }
+    }
+    rejectSetOrderWindowFunctions(setQuery.orderBy());
+  }
+
+  /**
    * Rejects window functions in the ON conditions of a join participant and of
    * any nested join group it contains.
    *
@@ -185,7 +231,7 @@ public final class WindowFunctions {
    * @throws IllegalArgumentException
    *           carrying SQLState 42000 when a window function is present
    */
-  public static void rejectSetOrderWindowFunctions(List<SqlParser.SetOrder> orderBy) {
+  private static void rejectSetOrderWindowFunctions(List<SqlParser.SetOrder> orderBy) {
     if (orderBy == null) {
       return;
     }
@@ -205,7 +251,7 @@ public final class WindowFunctions {
    *           carrying SQLState 42000 when a window function is present
    */
   private static void rejectSetOrderExpression(Expression expression) {
-    rejectAnalyticIn(expression, analytic -> "Window functions are not supported in the ORDER BY clause of a set"
+    rejectAnalyticIn(expression, analytic -> "Window functions are not allowed in the ORDER BY clause of a set"
         + " operation: " + SqlExceptions.describe(analytic));
   }
 
@@ -247,6 +293,41 @@ public final class WindowFunctions {
       @Override
       public <S> Void visit(AnalyticExpression analytic, S context) {
         throw SqlExceptions.syntaxFailure(message.apply(analytic));
+      }
+
+      @Override
+      public <S> Void visit(Select select, S context) {
+        return null;
+      }
+
+      @Override
+      public <S> Void visit(ParenthesedSelect select, S context) {
+        return null;
+      }
+    }, null);
+  }
+
+  /**
+   * Rejects named-window references in an ORDER BY expression. A named window
+   * references a WINDOW clause definition that the planner does not resolve, so
+   * sorting by one would silently drop the definition's partition and ordering
+   * and return a wrong row order. Nested query scopes are left untouched because
+   * their window functions belong to the nested query's planning.
+   *
+   * @param expression
+   *          ORDER BY expression to inspect, or {@code null}
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a named window is referenced
+   */
+  private static void rejectNamedWindowIn(Expression expression) {
+    if (expression == null) {
+      return;
+    }
+    expression.accept(new JSqlParserSupport.NamedArgumentVisitor() {
+      @Override
+      public <S> Void visit(AnalyticExpression analytic, S context) {
+        rejectNamedWindow(analytic);
+        return super.visit(analytic, context);
       }
 
       @Override
@@ -374,6 +455,26 @@ public final class WindowFunctions {
     AnalyticType type = analytic.getType();
     if (type == AnalyticType.WITHIN_GROUP || type == AnalyticType.WITHIN_GROUP_OVER) {
       throw SqlExceptions.syntaxFailure("WITHIN GROUP is not supported: " + analytic.getName());
+    }
+  }
+
+  /**
+   * Rejects references to named windows. A named window is a reference to a
+   * WINDOW clause definition, which the planner does not resolve; evaluating it
+   * would silently drop the definition's partition and ordering. Until that
+   * resolution is implemented, such references are rejected rather than allowed
+   * to produce a silently wrong result.
+   *
+   * @param analytic
+   *          analytic expression to inspect
+   * @throws IllegalArgumentException
+   *           if the expression references a named window; the cause carries
+   *           SQLState 42000
+   */
+  public static void rejectNamedWindow(AnalyticExpression analytic) {
+    String windowName = analytic.getWindowName();
+    if (windowName != null && !windowName.isBlank()) {
+      throw SqlExceptions.syntaxFailure("Named windows are not supported: " + windowName);
     }
   }
 
