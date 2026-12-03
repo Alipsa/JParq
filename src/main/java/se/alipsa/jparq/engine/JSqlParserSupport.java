@@ -1,5 +1,6 @@
 package se.alipsa.jparq.engine;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
@@ -11,21 +12,27 @@ import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.ExpressionVisitorAdapter;
 import net.sf.jsqlparser.expression.Function;
 import net.sf.jsqlparser.expression.TrimFunction;
+import net.sf.jsqlparser.expression.WindowDefinition;
 import net.sf.jsqlparser.parser.CCJSqlParser;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.parser.ParseException;
 import net.sf.jsqlparser.parser.StringProvider;
 import net.sf.jsqlparser.parser.TokenMgrException;
 import net.sf.jsqlparser.parser.feature.Feature;
+import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.Statement;
 import net.sf.jsqlparser.statement.select.FromItemVisitorAdapter;
+import net.sf.jsqlparser.statement.select.Join;
 import net.sf.jsqlparser.statement.select.LateralSubSelect;
+import net.sf.jsqlparser.statement.select.MySqlProcedureAnalyse;
+import net.sf.jsqlparser.statement.select.MySqlSelectIntoClause;
 import net.sf.jsqlparser.statement.select.ParenthesedFromItem;
 import net.sf.jsqlparser.statement.select.ParenthesedSelect;
 import net.sf.jsqlparser.statement.select.PivotVisitorAdapter;
 import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.Select;
+import net.sf.jsqlparser.statement.select.SelectItem;
 import net.sf.jsqlparser.statement.select.SelectItemVisitorAdapter;
 import net.sf.jsqlparser.statement.select.SelectVisitor;
 import net.sf.jsqlparser.statement.select.SelectVisitorAdapter;
@@ -71,8 +78,10 @@ public final class JSqlParserSupport {
   }
 
   /**
-   * Visits SELECT expressions, including nested sources, CTEs, table-function
-   * arguments, and LIMIT, OFFSET, and FETCH operands.
+   * Visits every clause of a SELECT, naming the WHERE, HAVING, GROUP BY, join ON,
+   * and ORDER BY clauses through {@link StatementExpressionVisitor#visitClause},
+   * including nested sources, CTEs, table-function arguments, and LIMIT, OFFSET,
+   * and FETCH operands.
    *
    * @param statement
    *          parsed SELECT to traverse
@@ -109,12 +118,74 @@ public final class JSqlParserSupport {
 
       /** {@inheritDoc} */
       @Override
+      public <S> Void visitJoins(Collection<Join> joins, S context) {
+        if (joins != null) {
+          for (Join join : joins) {
+            if (join == null) {
+              continue;
+            }
+            if (join.getFromItem() != null) {
+              join.getFromItem().accept(this, context);
+            }
+            if (join.getUsingColumns() != null) {
+              for (Column column : join.getUsingColumns()) {
+                if (column != null) {
+                  column.accept(getExpressionVisitor(), context);
+                }
+              }
+            }
+            if (join.getOnExpressions() != null && !join.getOnExpressions().isEmpty()) {
+              expressions.visitClause(StatementExpressionVisitor.Clause.JOIN_ON, () -> {
+                for (Expression on : join.getOnExpressions()) {
+                  expressions.visitExpression(on, context);
+                }
+              });
+            }
+          }
+        }
+        return null;
+      }
+
+      /** {@inheritDoc} */
+      @Override
       public <S> Void visit(TableFunction function, S context) {
-        return function.getFunction().accept(getExpressionVisitor(), context);
+        if (function.getFunction() != null) {
+          function.getFunction().accept(getExpressionVisitor(), context);
+        }
+        if (function.getRowsFromFunctions() != null) {
+          for (Function rowsFrom : function.getRowsFromFunctions()) {
+            if (rowsFrom != null) {
+              rowsFrom.accept(getExpressionVisitor(), context);
+            }
+          }
+        }
+        return null;
       }
     };
     SelectVisitorAdapter<Void> selects = new SelectVisitorAdapter<>(expressions, new PivotVisitorAdapter<>(expressions),
         new SelectItemVisitorAdapter<>(expressions), sources) {
+      /**
+       * Visits each select item through the select item visitor.
+       *
+       * @param items
+       *          the select items to visit, possibly null
+       * @param context
+       *          the visitor context
+       * @param <S>
+       *          the visitor context type
+       * @return null
+       */
+      private <S> Void visitSelectItems(List<SelectItem<?>> items, S context) {
+        if (items != null) {
+          for (SelectItem<?> item : items) {
+            if (item != null) {
+              item.accept(getSelectItemVisitor(), context);
+            }
+          }
+        }
+        return null;
+      }
+
       /** {@inheritDoc} */
       @Override
       public <S> Void visit(WithItem<?> item, S context) {
@@ -136,7 +207,8 @@ public final class JSqlParserSupport {
           inspectRowCounts(set, expressions);
           visitWithItems(set.getWithItemsList(), context);
           super.visit(set, context);
-          expressions.visitOrderBy(set.getOrderByElements(), context);
+          expressions.visitClause(StatementExpressionVisitor.Clause.ORDER_BY,
+              () -> expressions.visitOrderBy(set.getOrderByElements(), context));
           if (set.getOffset() != null) {
             expressions.visitExpression(set.getOffset().getOffset(), context);
           }
@@ -148,12 +220,89 @@ public final class JSqlParserSupport {
         return null;
       }
 
-      /** {@inheritDoc} */
+      /**
+       * Visits every clause of the plain select, naming each clause through
+       * {@link StatementExpressionVisitor#visitClause}. The clause list mirrors
+       * {@code SelectVisitorAdapter.visit(PlainSelect)}; keep the two in sync when
+       * JSqlParser adds clauses.
+       */
       @Override
       public <S> Void visit(PlainSelect select, S context) {
         expressions.visitQuery(select, () -> {
           inspectRowCounts(select, expressions);
-          super.visit(select, context);
+          visitWithItems(select.getWithItemsList(), context);
+          if (select.getDistinct() != null && select.getDistinct().getOnSelectItems() != null) {
+            visitSelectItems(select.getDistinct().getOnSelectItems(), context);
+          }
+          if (select.getTop() != null && select.getTop().getExpression() != null) {
+            select.getTop().getExpression().accept(expressions, context);
+          }
+          visitSelectItems(select.getSelectItems(), context);
+          if (select.getMySqlSelectIntoClause() != null) {
+            visitMySqlSelectIntoClause(select.getMySqlSelectIntoClause(), expressions, context);
+          }
+          if (select.getIntoTables() != null) {
+            getFromItemVisitor().visitTables(select.getIntoTables(), context);
+          }
+          if (select.getFromItem() != null) {
+            getFromItemVisitor().visitFromItem(select.getFromItem(), context);
+          }
+          if (select.getJoins() != null) {
+            getFromItemVisitor().visitJoins(select.getJoins(), context);
+          }
+          if (select.getPreWhere() != null) {
+            expressions.visitClause(StatementExpressionVisitor.Clause.PREWHERE,
+                () -> expressions.visitExpression(select.getPreWhere(), context));
+          }
+          if (select.getWhere() != null) {
+            expressions.visitClause(StatementExpressionVisitor.Clause.WHERE,
+                () -> expressions.visitExpression(select.getWhere(), context));
+          }
+          if (select.getPreferringClause() != null) {
+            expressions.visitPreferringClause(select.getPreferringClause(), context);
+          }
+          if (select.getGroupBy() != null) {
+            expressions.visitClause(StatementExpressionVisitor.Clause.GROUP_BY,
+                () -> expressions.visit(select.getGroupBy(), context));
+          }
+          if (select.getHaving() != null) {
+            expressions.visitClause(StatementExpressionVisitor.Clause.HAVING,
+                () -> expressions.visitExpression(select.getHaving(), context));
+          }
+          if (select.getQualify() != null) {
+            expressions.visitExpression(select.getQualify(), context);
+          }
+          if (select.getWindowDefinitions() != null) {
+            for (WindowDefinition definition : select.getWindowDefinitions()) {
+              if (definition != null && definition.getAllExpressions() != null) {
+                for (Expression expression : definition.getAllExpressions()) {
+                  expressions.visitExpression(expression, context);
+                }
+              }
+            }
+          }
+          if (select.getPivot() != null) {
+            select.getPivot().accept(getPivotVisitor(), context);
+          }
+          if (select.getUnPivot() != null) {
+            select.getUnPivot().accept(getPivotVisitor(), context);
+          }
+          expressions.visitClause(StatementExpressionVisitor.Clause.ORDER_BY,
+              () -> expressions.visitOrderBy(select.getOrderByElements(), context));
+          if (select.getOffset() != null && select.getOffset().getOffset() != null) {
+            expressions.visitExpression(select.getOffset().getOffset(), context);
+          }
+          if (select.getMySqlProcedureAnalyse() != null) {
+            MySqlProcedureAnalyse analyse = select.getMySqlProcedureAnalyse();
+            expressions.visitExpression(analyse.getMaxElements(), context);
+            expressions.visitExpression(analyse.getMaxMemory(), context);
+          }
+          if (select.getFetch() != null && select.getFetch().getExpression() != null) {
+            expressions.visitExpression(select.getFetch().getExpression(), context);
+          }
+          if (select.getIntoTempTable() != null) {
+            getFromItemVisitor().visitFromItem(select.getIntoTempTable(), context);
+          }
           expressions.visitLimit(select.getLimit(), context);
         });
         return null;
@@ -193,6 +342,29 @@ public final class JSqlParserSupport {
     if (select.getFetch() != null) {
       expressions.inspectRowCount(select.getFetch().getExpression(), "FETCH");
     }
+  }
+
+  /**
+   * Visits the operands of a MySQL SELECT INTO clause.
+   *
+   * @param into
+   *          the clause to visit, never null
+   * @param expressions
+   *          the expression visitor receiving the operands
+   * @param context
+   *          the visitor context
+   * @param <S>
+   *          the visitor context type
+   */
+  private static <S> void visitMySqlSelectIntoClause(MySqlSelectIntoClause into, StatementExpressionVisitor expressions,
+      S context) {
+    expressions.visitExpressions(into.getVariables(), context);
+    expressions.visitExpression(into.getFileName(), context);
+    expressions.visitExpression(into.getFieldsTerminatedBy(), context);
+    expressions.visitExpression(into.getFieldsEnclosedBy(), context);
+    expressions.visitExpression(into.getFieldsEscapedBy(), context);
+    expressions.visitExpression(into.getLinesStartingBy(), context);
+    expressions.visitExpression(into.getLinesTerminatedBy(), context);
   }
 
   /**
@@ -239,6 +411,26 @@ public final class JSqlParserSupport {
    * nested SELECT traversal automatically.
    */
   public abstract static class StatementExpressionVisitor extends NamedArgumentVisitor {
+    /**
+     * Names the clauses of a query in which its expressions can appear, so a
+     * visitor can distinguish a clause's expressions, for example to reject window
+     * functions outside the SELECT list and ORDER BY.
+     */
+    public enum Clause {
+      /** PREWHERE clause expression. */
+      PREWHERE,
+      /** WHERE clause expression. */
+      WHERE,
+      /** GROUP BY expressions, including grouping sets. */
+      GROUP_BY,
+      /** HAVING clause expression. */
+      HAVING,
+      /** A join ON condition expression. */
+      JOIN_ON,
+      /** ORDER BY key expressions. */
+      ORDER_BY
+    }
+
     /** Creates a visitor whose SELECT traversal is connected by the helper. */
     protected StatementExpressionVisitor() {
     }
@@ -288,6 +480,21 @@ public final class JSqlParserSupport {
      */
     protected void inspectRowCount(Expression expression, String clause) {
       // Subclasses may collect clause context independently of expression traversal.
+    }
+
+    /**
+     * Visits the expressions of a single query clause, naming the clause. The
+     * default runs the supplied traversal unchanged; a subclass that acts
+     * differently per clause, such as one rejecting window functions in a
+     * disallowed clause, sets its state around the traversal.
+     *
+     * @param clause
+     *          the clause whose expressions are visited
+     * @param traversal
+     *          the clause's default traversal
+     */
+    protected void visitClause(Clause clause, Runnable traversal) {
+      traversal.run();
     }
 
     /** {@inheritDoc} */

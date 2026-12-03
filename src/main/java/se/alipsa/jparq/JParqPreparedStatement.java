@@ -310,9 +310,13 @@ public class JParqPreparedStatement implements PreparedStatement {
     this.parameterCount = parseResult.parameterCount();
     this.namedParameterIndexes = parseResult.namedParameterIndexes();
     this.hasParameters = parameterCount > 0;
+    // Preparation validates the statement's clause scopes, including the
+    // rejection of window functions the SQL standard does not permit; the
+    // execution-local plan reuse skips it because the parent statement already
+    // validated the nested scope it came from.
     SqlParser.PreparedQuery preparation;
     try {
-      preparation = ownsStatement || hasParameters ? SqlParser.prepareQuery(originalSql) : null;
+      preparation = reusablePlan != null ? null : SqlParser.prepareQuery(originalSql);
     } catch (RuntimeException exception) {
       throw SqlExceptions.wrap("Failed to prepare query: " + sql, exception, preparationDiagnostics());
     }
@@ -347,9 +351,7 @@ public class JParqPreparedStatement implements PreparedStatement {
         tmpJoinQuery = false;
         tmpCteResults = this.inheritedCteContext;
       } else {
-        SqlParser.Query query = preparation != null
-            ? preparation.query()
-            : reusablePlan == null ? SqlParser.parseQuery(originalSql) : reusablePlan.query(originalSql);
+        SqlParser.Query query = preparation != null ? preparation.query() : reusablePlan.query(originalSql);
 
         Map<Identifier, CteResult> mutableCtes = new LinkedHashMap<>();
         if (inheritedCtes != null && !inheritedCtes.isEmpty()) {
@@ -365,14 +367,12 @@ public class JParqPreparedStatement implements PreparedStatement {
 
         if (query instanceof SqlParser.SetQuery setQuery) {
           tmpSetQuery = setQuery;
-          WindowFunctions.rejectDisallowedWindowClauses(setQuery);
           tmpSetOperation = true;
           tmpTableRefs = List.of();
           tmpJoinQuery = false;
         } else {
           tmpSelect = (SqlParser.Select) query;
           validatePredicateSubqueries(tmpSelect, tmpCteResults);
-          WindowFunctions.rejectDisallowedWindowClauses(tmpSelect);
           tmpSetOperation = false;
           tmpTableRefs = tmpSelect.tableReferences();
           SqlParser.TableReference baseRef = tmpTableRefs.isEmpty() ? null : tmpTableRefs.getFirst();

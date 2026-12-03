@@ -250,7 +250,6 @@ public class JParqResultSet extends ResultSetAdapter {
         }
       }
     }
-    WindowFunctions.rejectDisallowedWindowClauses(select);
     Expression effectiveResidual = pruneUnavailableQualifiers(residual, availableQualifiers);
     List<String> labels = (columnOrder != null ? new ArrayList<>(columnOrder) : new ArrayList<>());
     List<String> canonicalPhysical = canonicalizeProjection(select, physicalColumnOrder, qualifierMapping,

@@ -32,6 +32,7 @@ import net.sf.jsqlparser.util.deparser.ExpressionDeParser;
 import org.apache.avro.Schema;
 import se.alipsa.jparq.engine.function.DateTimeFunctions;
 import se.alipsa.jparq.engine.function.FunctionSupport;
+import se.alipsa.jparq.engine.window.WindowFunctions;
 import se.alipsa.jparq.helper.FunctionEscapeResolver;
 import se.alipsa.jparq.helper.JParqUtil;
 import se.alipsa.jparq.helper.LiteralConverter;
@@ -793,6 +794,9 @@ public final class SqlParser {
     SqlExpressionNormalizer.normalize(stmt);
     RelationQualifierValidation.validate(stmt);
     ArrayQueryValidation.validate(stmt, table -> null);
+    if (preparation != null) {
+      preparation.statement = stmt;
+    }
     return parseSelectStatement(stmt, List.of(), Map.of(), allowQualifiedWildcards);
   }
 
@@ -968,16 +972,20 @@ public final class SqlParser {
 
   /**
    * Parses and validates SQL while collecting execution-dependent planning needs.
+   * Window functions in clauses the SQL standard does not permit are rejected
+   * during preparation as well, in every nested query scope.
    *
    * @param sql
    *          SQL text after named parameters have been rewritten
    * @return parsed query, row-count bindings, and datetime dependency
    * @throws IllegalArgumentException
-   *           if SQL parsing or validation fails
+   *           if SQL parsing or validation fails, or a window function appears in
+   *           a disallowed clause; the cause carries SQLState 42000
    */
   public static PreparedQuery prepareQuery(String sql) {
     PreparationContext preparation = new PreparationContext();
     Query query = parseQuery(sql, true, preparation);
+    WindowFunctions.rejectDisallowedWindowClauses(preparation.statement);
     return new PreparedQuery(query, Map.copyOf(preparation.rowCountParameters), preparation.timeDependent);
   }
 
@@ -998,6 +1006,8 @@ public final class SqlParser {
   private static final class PreparationContext {
     private final Map<Integer, String> rowCountParameters = new LinkedHashMap<>();
     private boolean timeDependent;
+    /** Normalized statement captured for preparation-time clause validation. */
+    private net.sf.jsqlparser.statement.select.Select statement;
   }
 
   private static String normalizeSql(String sql) {

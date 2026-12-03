@@ -1,5 +1,6 @@
 package jparq.window;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -22,10 +23,12 @@ import org.junit.jupiter.params.provider.ValueSource;
  * Verifies the clause scopes of window functions (#350). The SQL standard
  * permits window functions in the SELECT list and in ORDER BY, and forbids them
  * in WHERE, HAVING, GROUP BY, and join ON conditions. Disallowed uses,
- * including uses in set operation branches, must be rejected during preparation
- * with SQLState 42000, and ORDER BY window functions must be supported by
- * planning their expressions together with the SELECT list. Named windows in
- * ORDER BY are rejected while WINDOW clause definitions are not resolved.
+ * including uses in set operation branches and in the subqueries of ANY, ALL,
+ * and SOME operands, must be rejected during preparation with SQLState 42000,
+ * for plain, parameterized, and time-dependent prepared statements alike, and
+ * ORDER BY window functions must be supported by planning their expressions
+ * together with the SELECT list. Named windows in ORDER BY are rejected while
+ * WINDOW clause definitions are not resolved.
  */
 class WindowFunctionScopeTest {
 
@@ -382,23 +385,133 @@ class WindowFunctionScopeTest {
   }
 
   /**
-   * Reject a parameterized WHERE window function during the deferred planning
-   * with the same 42000 classification.
+   * Reject a parameterized WHERE window function during preparation, before the
+   * deferred planning at execution, with the same 42000 classification.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void parameterizedWhereWindowIsRejectedAtPreparation(boolean pushdown) throws Exception {
+    assertRejectedAtPreparation(pushdown, "SELECT cyl FROM mtcars WHERE cyl > ? AND ROW_NUMBER() OVER () > 0",
+        "Window functions are not allowed in the WHERE clause");
+  }
+
+  /**
+   * Reject a WHERE window function in a time-dependent prepared statement during
+   * preparation, not only in the deferred planning at execution.
    *
    * @throws Exception
    *           if fixture setup or query execution fails
    */
   @Test
-  void parameterizedWhereWindowIsRejectedAtExecution() throws Exception {
-    try (Connection connection = connection(true)) {
-      try (PreparedStatement statement = connection
-          .prepareStatement("SELECT cyl FROM mtcars WHERE cyl > ? AND ROW_NUMBER() OVER () > 0")) {
-        statement.setInt(1, 4);
-        SQLException failure = assertThrowsSyntax(statement::executeQuery);
-        assertEquals("42000", failure.getSQLState());
-        assertTrue(rootMessage(failure).contains("Window functions are not allowed in the WHERE clause"),
-            rootMessage(failure));
+  void timeDependentWhereWindowIsRejectedAtPreparation() throws Exception {
+    assertRejectedAtPreparation(true,
+        "SELECT cyl FROM mtcars WHERE cyl > 100 AND CURRENT_DATE IS NOT NULL AND ROW_NUMBER() OVER () > 0",
+        "Window functions are not allowed in the WHERE clause");
+  }
+
+  /**
+   * Reject a window function in the subquery of an ANY, ALL, or SOME operand
+   * during preparation; the default expression traversal does not descend into
+   * those operands, so the walker must visit them explicitly.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsWindowFunctionsInQuantifiedSubqueries(boolean pushdown) throws Exception {
+    List<String> queries = List.of(
+        "SELECT cyl FROM mtcars WHERE cyl > 100 AND cyl < ANY (SELECT b.cyl FROM mtcars b WHERE ROW_NUMBER() OVER ()"
+            + " > 0)",
+        "SELECT cyl FROM mtcars WHERE cyl > 100 AND cyl > ALL (SELECT b.cyl FROM mtcars b WHERE ROW_NUMBER() OVER ()"
+            + " > 0)",
+        "SELECT cyl FROM mtcars WHERE cyl > 100 AND cyl < SOME (SELECT b.cyl FROM mtcars b WHERE ROW_NUMBER() OVER ()"
+            + " > 0)");
+    for (String sql : queries) {
+      assertRejectedAtPreparation(pushdown, sql, "Window functions are not allowed in the WHERE clause");
+    }
+  }
+
+  /**
+   * Keep the window functions of a quantified subquery's own ORDER BY: they are
+   * legal in that scope and the comparison still executes.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void quantifiedSubqueriesKeepTheirWindowFunctions(boolean pushdown) throws Exception {
+    try (Connection connection = connection(pushdown)) {
+      assertEquals(18, rows(connection,
+          "SELECT cyl FROM mtcars WHERE cyl < ANY (SELECT b.cyl FROM mtcars b ORDER BY ROW_NUMBER() OVER ())"));
+    }
+  }
+
+  /**
+   * Keep WITHIN GROUP aggregates out of the window clause rejection: they are not
+   * window functions. A grouped query reports them as unsupported WITHIN GROUP
+   * during preparation, and a non-grouped WHERE use passes preparation instead of
+   * being misreported as a window in a disallowed clause.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void withinGroupAggregatesAreNotWindowClauses(boolean pushdown) throws Exception {
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) FROM mtcars GROUP BY cyl HAVING PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY mpg) > 1",
+        "WITHIN GROUP is not supported: PERCENTILE_CONT");
+    assertDoesNotThrow(() -> {
+      try (Connection connection = connection(pushdown);
+          PreparedStatement statement = connection
+              .prepareStatement("SELECT cyl FROM mtcars WHERE PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY mpg) > 1")) {
+        return statement;
       }
+    });
+  }
+
+  /**
+   * Reject a window function in a subquery of the ORDER BY during preparation,
+   * for join queries and plain queries alike.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsWindowFunctionsInOrderBySubqueries(boolean pushdown) throws Exception {
+    List<String> queries = List.of(
+        "SELECT a.cyl FROM mtcars a JOIN mtcars b ON a.cyl = b.cyl WHERE a.cyl > 100 ORDER BY (SELECT MAX(c.cyl) FROM"
+            + " mtcars c WHERE ROW_NUMBER() OVER () > 0)",
+        "SELECT cyl FROM mtcars WHERE cyl > 100 ORDER BY (SELECT MAX(c.cyl) FROM mtcars c WHERE ROW_NUMBER() OVER ()"
+            + " > 0)");
+    for (String sql : queries) {
+      assertRejectedAtPreparation(pushdown, sql, "Window functions are not allowed in the WHERE clause");
     }
   }
 
