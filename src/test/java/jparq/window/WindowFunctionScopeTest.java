@@ -100,8 +100,8 @@ class WindowFunctionScopeTest {
   }
 
   /**
-   * Reject window functions in join ON conditions of inner and outer joins, with
-   * and without pushdown.
+   * Reject window functions in join ON conditions of inner and outer joins,
+   * including nested join groups, with and without pushdown.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -115,7 +115,9 @@ class WindowFunctionScopeTest {
   void rejectsWindowFunctionsInJoinOn(boolean pushdown) throws Exception {
     List<String> queries = List.of(
         "SELECT a.cyl FROM mtcars a JOIN mtcars b ON a.cyl = b.cyl AND ROW_NUMBER() OVER () > 0",
-        "SELECT a.cyl FROM mtcars a LEFT JOIN mtcars b ON a.cyl = b.cyl AND ROW_NUMBER() OVER () > 0");
+        "SELECT a.cyl FROM mtcars a LEFT JOIN mtcars b ON a.cyl = b.cyl AND ROW_NUMBER() OVER () > 0",
+        "SELECT a.cyl FROM mtcars a JOIN (mtcars b JOIN mtcars c ON b.cyl = c.cyl AND ROW_NUMBER() OVER () > 0)"
+            + " ON a.cyl = b.cyl");
     for (String sql : queries) {
       assertRejectedAtPreparation(pushdown, sql, "Window functions are not allowed in the ON clause");
     }
@@ -180,26 +182,47 @@ class WindowFunctionScopeTest {
   }
 
   /**
-   * Keep nested query scopes separate: a window function in the subquery's own
-   * ORDER BY is legal, while one in the subquery's WHERE is rejected by the
-   * subquery's own planning.
+   * Reject ordering by an alias that resolves to a SELECT-list named window: the
+   * ORDER BY key is evaluated against the unresolved named-window definition, so
+   * it would silently return a wrong order.
    *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
    * @throws Exception
    *           if fixture setup or query execution fails
    */
-  @Test
-  void nestedQueryScopesRetainTheirWindowFunctions() throws Exception {
-    try (Connection connection = connection(true)) {
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsNamedWindowAliasInOrderBy(boolean pushdown) throws Exception {
+    assertRejectedAtPreparation(pushdown,
+        "SELECT mpg, ROW_NUMBER() OVER w AS rn FROM mtcars WINDOW w AS (ORDER BY mpg DESC) ORDER BY rn LIMIT 3",
+        "Named windows are not supported: w");
+  }
+
+  /**
+   * Keep nested query scopes separate: a window function in the subquery's own
+   * ORDER BY is legal, while one in the subquery's WHERE is rejected during
+   * preparation, before the subquery can run, independent of data and pushdown.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void nestedQueryScopesRetainTheirWindowFunctions(boolean pushdown) throws Exception {
+    try (Connection connection = connection(pushdown)) {
       assertEquals(32, rows(connection,
           "SELECT cyl FROM mtcars WHERE cyl IN (SELECT b.cyl FROM mtcars b ORDER BY ROW_NUMBER() OVER ())"));
-      try (PreparedStatement statement = connection.prepareStatement(
-          "SELECT cyl FROM mtcars WHERE cyl IN (SELECT b.cyl FROM mtcars b WHERE ROW_NUMBER() OVER () > 0)")) {
-        SQLException failure = assertThrowsSyntax(statement::executeQuery);
-        assertEquals("42000", failure.getSQLState());
-        assertTrue(rootMessage(failure).contains("Window functions are not allowed in the WHERE clause"),
-            "subquery WHERE window must be rejected by the subquery's planning: " + rootMessage(failure));
-      }
     }
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl FROM mtcars WHERE cyl IN (SELECT b.cyl FROM mtcars b WHERE ROW_NUMBER() OVER () > 0)",
+        "Window functions are not allowed in the WHERE clause");
   }
 
   /**

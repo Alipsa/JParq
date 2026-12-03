@@ -22,9 +22,14 @@ import net.sf.jsqlparser.expression.WindowOffset;
 import net.sf.jsqlparser.expression.WindowRange;
 import net.sf.jsqlparser.expression.operators.relational.ExpressionList;
 import net.sf.jsqlparser.statement.select.AllColumns;
+import net.sf.jsqlparser.statement.select.GroupByElement;
+import net.sf.jsqlparser.statement.select.Join;
 import net.sf.jsqlparser.statement.select.OrderByElement;
+import net.sf.jsqlparser.statement.select.ParenthesedFromItem;
 import net.sf.jsqlparser.statement.select.ParenthesedSelect;
+import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.Select;
+import net.sf.jsqlparser.statement.select.SetOperationList;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericRecord;
 import org.slf4j.Logger;
@@ -113,8 +118,11 @@ public final class WindowFunctions {
    * <p>
    * A named window in an ORDER BY expression is rejected, because the planner
    * does not resolve WINDOW clause definitions and evaluating one would silently
-   * return a wrong row order. Named windows in the SELECT list are planned as
-   * usual; their unresolved definitions are tracked separately.
+   * return a wrong row order. Ordering by an alias that resolves to a SELECT-list
+   * named window is rejected for the same reason, because the ORDER BY key is
+   * evaluated against the unresolved named-window definition. Named windows in
+   * the SELECT list are otherwise planned as usual; their unresolved definitions
+   * are tracked separately.
    * </p>
    *
    * @param select
@@ -143,8 +151,11 @@ public final class WindowFunctions {
   /**
    * Rejects window functions in clauses where the SQL standard does not permit
    * them: WHERE, HAVING, GROUP BY expressions, and join ON conditions, including
-   * nested join groups. Nested query scopes keep their own window functions,
-   * which are validated when those queries are planned.
+   * nested join groups. The same clauses of every nested query scope are
+   * validated as well, so a disallowed window in a subquery is rejected during
+   * preparation rather than only when the subquery is executed. A nested query's
+   * own SELECT list and ORDER BY keep their window functions, which that query
+   * plans.
    *
    * @param select
    *          the parsed SELECT statement whose clauses are inspected
@@ -157,7 +168,7 @@ public final class WindowFunctions {
       return;
     }
     for (SqlParser.TableReference reference : select.tableReferences()) {
-      rejectJoinConditions(reference, "ON");
+      rejectJoinConditions(reference);
     }
     rejectInClause(select.where(), "WHERE");
     rejectInClause(select.having(), "HAVING");
@@ -171,9 +182,11 @@ public final class WindowFunctions {
    * standard does not permit: the WHERE, HAVING, GROUP BY, and join ON clauses of
    * every SELECT branch, including branches of nested set operations, and the set
    * operation ORDER BY expressions, where set operation results are materialized
-   * before ordering so no query scope can plan the window state. Nested query
-   * scopes keep their own window functions, which are validated when those
-   * queries are planned.
+   * before ordering so no query scope can plan the window state. The same clauses
+   * of every nested query scope are validated as well, so a disallowed window in
+   * a subquery is rejected during preparation rather than only when the subquery
+   * is executed. A nested query's own SELECT list and ORDER BY keep their window
+   * functions, which that query plans.
    *
    * @param setQuery
    *          the parsed set operation query, or {@code null}
@@ -206,18 +219,16 @@ public final class WindowFunctions {
    *
    * @param reference
    *          the table reference whose ON conditions are inspected
-   * @param clause
-   *          clause name reported in the diagnostic
    * @throws IllegalArgumentException
    *           carrying SQLState 42000 when a window function is present
    */
-  private static void rejectJoinConditions(SqlParser.TableReference reference, String clause) {
+  private static void rejectJoinConditions(SqlParser.TableReference reference) {
     if (reference == null) {
       return;
     }
-    rejectInClause(reference.joinCondition(), clause);
+    rejectInClause(reference.joinCondition(), "ON");
     for (SqlParser.TableReference nested : reference.joinGroup()) {
-      rejectJoinConditions(nested, clause);
+      rejectJoinConditions(nested);
     }
   }
 
@@ -237,28 +248,17 @@ public final class WindowFunctions {
     }
     for (SqlParser.SetOrder order : orderBy) {
       if (order != null) {
-        rejectSetOrderExpression(order.expression());
+        rejectAnalyticIn(order.expression(), analytic -> "Window functions are not allowed in the ORDER BY clause of"
+            + " a set operation: " + SqlExceptions.describe(analytic));
       }
     }
   }
 
   /**
-   * Rejects a window function in a set operation ordering expression.
-   *
-   * @param expression
-   *          ordering expression to inspect, or {@code null}
-   * @throws IllegalArgumentException
-   *           carrying SQLState 42000 when a window function is present
-   */
-  private static void rejectSetOrderExpression(Expression expression) {
-    rejectAnalyticIn(expression, analytic -> "Window functions are not allowed in the ORDER BY clause of a set"
-        + " operation: " + SqlExceptions.describe(analytic));
-  }
-
-  /**
-   * Rejects the first window function found in a clause expression. Nested query
-   * scopes are left untouched because their window functions belong to the nested
-   * query's planning.
+   * Rejects the first window function found in a clause expression. The
+   * disallowed clauses of nested query scopes are inspected as well, while a
+   * nested query's own SELECT list and ORDER BY keep their window functions for
+   * that query to plan.
    *
    * @param expression
    *          clause expression to inspect, or {@code null}
@@ -274,9 +274,9 @@ public final class WindowFunctions {
 
   /**
    * Throws a classified syntax failure for the first window function found in the
-   * expression, using the supplied diagnostic. Nested query scopes are left
-   * untouched because their window functions belong to the nested query's
-   * planning.
+   * expression, using the supplied diagnostic. The disallowed clauses of nested
+   * query scopes are inspected as well, while a nested query's own SELECT list
+   * and ORDER BY keep their window functions for that query to plan.
    *
    * @param expression
    *          expression to inspect, or {@code null}
@@ -289,20 +289,10 @@ public final class WindowFunctions {
     if (expression == null) {
       return;
     }
-    expression.accept(new JSqlParserSupport.NamedArgumentVisitor() {
+    expression.accept(new ClauseScopeVisitor() {
       @Override
       public <S> Void visit(AnalyticExpression analytic, S context) {
         throw SqlExceptions.syntaxFailure(message.apply(analytic));
-      }
-
-      @Override
-      public <S> Void visit(Select select, S context) {
-        return null;
-      }
-
-      @Override
-      public <S> Void visit(ParenthesedSelect select, S context) {
-        return null;
       }
     }, null);
   }
@@ -311,8 +301,9 @@ public final class WindowFunctions {
    * Rejects named-window references in an ORDER BY expression. A named window
    * references a WINDOW clause definition that the planner does not resolve, so
    * sorting by one would silently drop the definition's partition and ordering
-   * and return a wrong row order. Nested query scopes are left untouched because
-   * their window functions belong to the nested query's planning.
+   * and return a wrong row order. The disallowed clauses of nested query scopes
+   * are inspected as well, while a nested query's own SELECT list and ORDER BY
+   * keep their window functions for that query to plan.
    *
    * @param expression
    *          ORDER BY expression to inspect, or {@code null}
@@ -323,23 +314,130 @@ public final class WindowFunctions {
     if (expression == null) {
       return;
     }
-    expression.accept(new JSqlParserSupport.NamedArgumentVisitor() {
+    expression.accept(new ClauseScopeVisitor() {
       @Override
       public <S> Void visit(AnalyticExpression analytic, S context) {
         rejectNamedWindow(analytic);
         return super.visit(analytic, context);
       }
-
-      @Override
-      public <S> Void visit(Select select, S context) {
-        return null;
-      }
-
-      @Override
-      public <S> Void visit(ParenthesedSelect select, S context) {
-        return null;
-      }
     }, null);
+  }
+
+  /**
+   * Rejects window functions in the clauses of a nested query scope that the SQL
+   * standard does not permit. Dispatches on the query form: a plain select's
+   * WHERE, HAVING, GROUP BY, and join ON clauses; the branches of a set
+   * operation; or the wrapped query of a parenthesized select. A nested query's
+   * own SELECT list and ORDER BY are left to that query's planning, so a window
+   * there is not rejected by the enclosing scope.
+   *
+   * @param query
+   *          the nested query to inspect, or {@code null}
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a window function appears in a
+   *           disallowed clause
+   */
+  private static void rejectNestedQueryClauses(Select query) {
+    if (query == null) {
+      return;
+    }
+    if (query instanceof ParenthesedSelect parenthesed) {
+      rejectNestedQueryClauses(parenthesed.getSelect());
+    } else if (query instanceof PlainSelect plain) {
+      rejectPlainSelectClauses(plain);
+    } else if (query instanceof SetOperationList setList) {
+      if (setList.getSelects() != null) {
+        for (Select branch : setList.getSelects()) {
+          rejectNestedQueryClauses(branch);
+        }
+      }
+    }
+  }
+
+  /**
+   * Rejects window functions in the WHERE, HAVING, GROUP BY, and join ON clauses
+   * of a plain select.
+   *
+   * @param plain
+   *          the plain select whose clauses are inspected
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a window function is present
+   */
+  private static void rejectPlainSelectClauses(PlainSelect plain) {
+    rejectInClause(plain.getWhere(), "WHERE");
+    rejectInClause(plain.getHaving(), "HAVING");
+    GroupByElement groupBy = plain.getGroupBy();
+    if (groupBy != null) {
+      if (groupBy.getGroupByExpressions() != null) {
+        for (Expression group : groupBy.getGroupByExpressions()) {
+          rejectInClause(group, "GROUP BY");
+        }
+      }
+      if (groupBy.getGroupingSets() != null) {
+        for (ExpressionList<Expression> groupingSet : groupBy.getGroupingSets()) {
+          if (groupingSet != null) {
+            for (Expression group : groupingSet) {
+              rejectInClause(group, "GROUP BY");
+            }
+          }
+        }
+      }
+    }
+    if (plain.getJoins() != null) {
+      for (Join join : plain.getJoins()) {
+        rejectNestedJoinConditions(join);
+      }
+    }
+  }
+
+  /**
+   * Rejects window functions in the ON conditions of a join and of any nested
+   * join group on the join's right side.
+   *
+   * @param join
+   *          the join whose ON conditions are inspected, or {@code null}
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a window function is present
+   */
+  private static void rejectNestedJoinConditions(Join join) {
+    if (join == null) {
+      return;
+    }
+    if (join.getOnExpressions() != null) {
+      for (Expression on : join.getOnExpressions()) {
+        rejectInClause(on, "ON");
+      }
+    }
+    if (join.getRightItem() instanceof ParenthesedFromItem group) {
+      if (group.getJoins() != null) {
+        for (Join nested : group.getJoins()) {
+          rejectNestedJoinConditions(nested);
+        }
+      }
+    }
+  }
+
+  /**
+   * Expression visitor shared by the clause-scope rejectors that keeps to the
+   * current query. A nested select is not skipped; instead the disallowed clauses
+   * of that nested scope are inspected, so a window in a subquery's WHERE,
+   * HAVING, GROUP BY, or ON is rejected wherever the subquery appears. The nested
+   * query's own SELECT list and ORDER BY are left to that query's planning.
+   */
+  private abstract static class ClauseScopeVisitor extends JSqlParserSupport.NamedArgumentVisitor {
+    /** {@inheritDoc} */
+    @Override
+    public <S> Void visit(Select select, S context) {
+      rejectNestedQueryClauses(select);
+      return null;
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public <S> Void visit(ParenthesedSelect select, S context) {
+      rejectNestedQueryClauses(select);
+      return null;
+    }
   }
 
   /**
@@ -471,7 +569,7 @@ public final class WindowFunctions {
    *           if the expression references a named window; the cause carries
    *           SQLState 42000
    */
-  public static void rejectNamedWindow(AnalyticExpression analytic) {
+  private static void rejectNamedWindow(AnalyticExpression analytic) {
     String windowName = analytic.getWindowName();
     if (windowName != null && !windowName.isBlank()) {
       throw SqlExceptions.syntaxFailure("Named windows are not supported: " + windowName);
