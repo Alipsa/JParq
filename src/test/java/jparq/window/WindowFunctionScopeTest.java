@@ -203,8 +203,10 @@ class WindowFunctionScopeTest {
 
   /**
    * Keep nested query scopes separate: a window function in the subquery's own
-   * ORDER BY is legal, while one in the subquery's WHERE is rejected during
-   * preparation, before the subquery can run, independent of data and pushdown.
+   * ORDER BY is legal, while one in a subquery's disallowed clause is rejected
+   * during preparation, before the subquery can run, independent of data and
+   * pushdown. Subqueries in the SELECT list and in a nested query's FROM, join,
+   * and WITH are discovered as well.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -220,9 +222,28 @@ class WindowFunctionScopeTest {
       assertEquals(32, rows(connection,
           "SELECT cyl FROM mtcars WHERE cyl IN (SELECT b.cyl FROM mtcars b ORDER BY ROW_NUMBER() OVER ())"));
     }
-    assertRejectedAtPreparation(pushdown,
+    List<String> whereWindows = List.of(
         "SELECT cyl FROM mtcars WHERE cyl IN (SELECT b.cyl FROM mtcars b WHERE ROW_NUMBER() OVER () > 0)",
-        "Window functions are not allowed in the WHERE clause");
+        "SELECT (SELECT MAX(b.cyl) FROM mtcars b WHERE ROW_NUMBER() OVER () > 0) FROM mtcars WHERE cyl > 100",
+        "SELECT CASE WHEN cyl > 100 THEN (SELECT MAX(b.cyl) FROM mtcars b WHERE ROW_NUMBER() OVER () > 0) ELSE 0"
+            + " END FROM mtcars LIMIT 1",
+        "SELECT cyl FROM mtcars WHERE cyl > 100 AND cyl IN (SELECT s.cyl FROM (SELECT b.cyl FROM mtcars b WHERE"
+            + " ROW_NUMBER() OVER () > 0) s)",
+        "SELECT cyl FROM mtcars WHERE cyl > 100 AND cyl IN (SELECT b.cyl FROM mtcars b JOIN (SELECT c.cyl FROM"
+            + " mtcars c WHERE ROW_NUMBER() OVER () > 0) s ON b.cyl = s.cyl)",
+        "SELECT cyl FROM mtcars WHERE cyl > 100 AND cyl IN (WITH t AS (SELECT b.cyl FROM mtcars b WHERE"
+            + " ROW_NUMBER() OVER () > 0) SELECT cyl FROM t)",
+        "SELECT cyl FROM mtcars WHERE cyl > 100 AND cyl IN (SELECT (SELECT MAX(c.cyl) FROM mtcars c WHERE"
+            + " ROW_NUMBER() OVER () > 0) FROM mtcars b)",
+        "SELECT a.cyl FROM mtcars a CROSS JOIN LATERAL (SELECT c.cyl FROM mtcars c WHERE ROW_NUMBER() OVER () > 0)"
+            + " s");
+    for (String sql : whereWindows) {
+      assertRejectedAtPreparation(pushdown, sql, "Window functions are not allowed in the WHERE clause");
+    }
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl FROM mtcars WHERE cyl > 100 AND cyl IN (SELECT b.cyl FROM (mtcars b JOIN mtcars c ON b.cyl = c.cyl"
+            + " AND ROW_NUMBER() OVER () > 0))",
+        "Window functions are not allowed in the ON clause");
   }
 
   /**
