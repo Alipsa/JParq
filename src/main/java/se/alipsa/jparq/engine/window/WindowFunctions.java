@@ -354,10 +354,10 @@ public final class WindowFunctions {
    * standard does not permit. Dispatches on the query form: a plain select's
    * WHERE, HAVING, GROUP BY, and join ON clauses; the branches, WITH items, and
    * ORDER BY of a set operation, where the ORDER BY is ordered over the
-   * materialized set result and never plans a window; or the wrapped query of a
-   * parenthesized select. A nested query's own SELECT list and ORDER BY are left
-   * to that query's planning, so a window there is not rejected by the enclosing
-   * scope.
+   * materialized set result and never plans a window; the wrapped query of a
+   * parenthesized select; or the row expressions of a VALUES predicate subquery.
+   * A nested query's own SELECT list and ORDER BY are left to that query's
+   * planning, so a window there is not rejected by the enclosing scope.
    *
    * @param query
    *          the nested query to inspect, or {@code null}
@@ -389,6 +389,8 @@ public final class WindowFunctions {
           rejectAnalyticIn(order.getExpression(), WindowFunctions::setOperationOrderMessage);
         }
       }
+    } else if (query instanceof Values values) {
+      discoverValuesRows(values);
     }
   }
 
@@ -523,11 +525,12 @@ public final class WindowFunctions {
   }
 
   /**
-   * Discovers the subqueries in every row and cell expression of a VALUES FROM
-   * item, so each nested scope's disallowed clauses are validated.
+   * Discovers the subqueries in every row and cell expression of a VALUES query,
+   * whether it appears as a FROM item or as a predicate subquery, so each nested
+   * scope's disallowed clauses are validated.
    *
    * @param values
-   *          the VALUES FROM item whose rows are inspected, or {@code null}
+   *          the VALUES query whose rows are inspected, or {@code null}
    * @throws IllegalArgumentException
    *           carrying SQLState 42000 when a row expression has a subquery with a
    *           disallowed clause

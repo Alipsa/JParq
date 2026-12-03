@@ -207,8 +207,8 @@ class WindowFunctionScopeTest {
    * during preparation, before the subquery can run, independent of data and
    * pushdown. Subqueries in the SELECT list and in a nested query's FROM, join,
    * and WITH are discovered as well, as are the disallowed clauses of a nested
-   * set operation's branches, WITH items, and ORDER BY and of table function
-   * arguments.
+   * set operation's branches, WITH items, and ORDER BY, of table function
+   * arguments, and of VALUES predicate subqueries.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -242,7 +242,11 @@ class WindowFunctionScopeTest {
         "SELECT cyl FROM mtcars WHERE cyl > 100 AND cyl IN (WITH t AS (SELECT b.cyl FROM mtcars b WHERE"
             + " ROW_NUMBER() OVER () > 0) SELECT cyl FROM t UNION SELECT cyl FROM t)",
         "SELECT cyl FROM mtcars WHERE cyl > 100 AND cyl IN (SELECT x FROM UNNEST(ARRAY[(SELECT MAX(c.cyl) FROM"
-            + " mtcars c WHERE ROW_NUMBER() OVER () > 0)]) u(x))");
+            + " mtcars c WHERE ROW_NUMBER() OVER () > 0)]) u(x))",
+        "SELECT cyl FROM mtcars WHERE EXISTS (VALUES ((SELECT MAX(c.cyl) FROM mtcars c WHERE ROW_NUMBER() OVER ()"
+            + " > 0)))",
+        "SELECT cyl FROM mtcars WHERE cyl > 100 AND cyl IN (VALUES ((SELECT MAX(c.cyl) FROM mtcars c WHERE"
+            + " ROW_NUMBER() OVER () > 0)))");
     for (String sql : whereWindows) {
       assertRejectedAtPreparation(pushdown, sql, "Window functions are not allowed in the WHERE clause");
     }
