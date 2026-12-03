@@ -127,7 +127,8 @@ class WindowFunctionScopeTest {
 
   /**
    * Reject window functions in the ORDER BY of a set operation, where no
-   * surrounding query scope can plan the window state.
+   * surrounding query scope can plan the window state, in the bare and the
+   * parenthesized form alike.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -141,6 +142,11 @@ class WindowFunctionScopeTest {
   void rejectsWindowFunctionsInSetOrdering(boolean pushdown) throws Exception {
     assertRejectedAtPreparation(pushdown,
         "SELECT cyl FROM mtcars UNION SELECT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER ()",
+        "Window functions are not allowed in the ORDER BY clause of a set operation");
+    // The parenthesized form carries the set operation's ORDER BY on the
+    // ParenthesedSelect itself; it is the same clause.
+    assertRejectedAtPreparation(pushdown,
+        "(SELECT cyl FROM mtcars UNION SELECT cyl FROM mtcars) ORDER BY ROW_NUMBER() OVER ()",
         "Window functions are not allowed in the ORDER BY clause of a set operation");
   }
 
@@ -248,6 +254,11 @@ class WindowFunctionScopeTest {
           "SELECT COUNT(*) FROM mtcars WHERE cyl < ANY (SELECT ROW_NUMBER() OVER () FROM mtcars b)"));
       assertEquals(List.of(32), columns(connection,
           "SELECT COUNT(*) FROM mtcars WHERE cyl IN (SELECT rn FROM (SELECT ROW_NUMBER() OVER () AS rn FROM mtcars) x)"));
+      // A parenthesized plain select is not a set operation, so its ORDER BY
+      // keeps its window function. Only the row count is pinned, because the
+      // outer ordering of a parenthesized select is a pre-existing limitation
+      // (#412).
+      assertEquals(32, rows(connection, "(SELECT cyl FROM mtcars) ORDER BY ROW_NUMBER() OVER (ORDER BY cyl)"));
     }
     List<String> whereWindows = List.of(
         "SELECT cyl FROM mtcars WHERE cyl IN (SELECT b.cyl FROM mtcars b WHERE ROW_NUMBER() OVER () > 0)",

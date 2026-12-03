@@ -193,10 +193,36 @@ public final class JSqlParserSupport {
         return null;
       }
 
-      /** {@inheritDoc} */
+      /**
+       * Visits the parenthesized select's own clauses, naming its ORDER BY through
+       * {@link StatementExpressionVisitor#visitClause}. The clause list mirrors
+       * {@code SelectVisitorAdapter.visit(ParenthesedSelect)}; keep the two in sync
+       * when JSqlParser adds clauses.
+       */
       @Override
       public <S> Void visit(ParenthesedSelect select, S context) {
-        expressions.visitQuery(select, () -> super.visit(select, context));
+        expressions.visitQuery(select, () -> {
+          inspectRowCounts(select, expressions);
+          visitWithItems(select.getWithItemsList(), context);
+          if (select.getSelect() != null) {
+            select.getSelect().accept(this, context);
+          }
+          expressions.visitClause(StatementExpressionVisitor.Clause.ORDER_BY,
+              () -> expressions.visitOrderBy(select.getOrderByElements(), context));
+          if (select.getPivot() != null) {
+            select.getPivot().accept(getPivotVisitor(), context);
+          }
+          if (select.getUnPivot() != null) {
+            select.getUnPivot().accept(getPivotVisitor(), context);
+          }
+          expressions.visitLimit(select.getLimit(), context);
+          if (select.getOffset() != null && select.getOffset().getOffset() != null) {
+            expressions.visitExpression(select.getOffset().getOffset(), context);
+          }
+          if (select.getFetch() != null && select.getFetch().getExpression() != null) {
+            expressions.visitExpression(select.getFetch().getExpression(), context);
+          }
+        });
         return null;
       }
 

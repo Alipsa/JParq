@@ -148,15 +148,15 @@ public final class WindowFunctions {
    * Rejects window functions in the clauses of a query that the SQL standard does
    * not permit, in every nested query scope the statement contains: WHERE,
    * HAVING, and GROUP BY expressions, the ON conditions of every join, including
-   * nested join groups, and the ORDER BY of a set operation, where the set result
-   * is materialized before ordering and no scope can plan the window state.
-   * Subqueries in any clause are visited as well, including ANY, ALL, and SOME
-   * operands whose subqueries the default expression traversal does not descend
-   * into, so a disallowed window in any subquery is rejected during preparation
-   * rather than only when the subquery is executed. A nested query's own SELECT
-   * list and ORDER BY keep their window functions, which that query plans. An
-   * aggregate with a WITHIN GROUP or FILTER clause is not a window function and
-   * is left to the planner's own diagnostics.
+   * nested join groups, and the ORDER BY of a set operation, including the
+   * parenthesized form, where the set result is materialized before ordering and
+   * no scope can plan the window state. Subqueries in any clause are visited as
+   * well, including ANY, ALL, and SOME operands whose subqueries the default
+   * expression traversal does not descend into, so a disallowed window in any
+   * subquery is rejected during preparation rather than only when the subquery is
+   * executed. A nested query's own SELECT list and ORDER BY keep their window
+   * functions, which that query plans. An aggregate with a WITHIN GROUP or FILTER
+   * clause is not a window function and is left to the planner's own diagnostics.
    *
    * @param query
    *          the parsed query whose clauses are inspected, or {@code null}
@@ -295,8 +295,28 @@ public final class WindowFunctions {
     }
     return switch (clause) {
       case PREWHERE, WHERE, GROUP_BY, HAVING, JOIN_ON -> true;
-      case ORDER_BY -> query instanceof SetOperationList;
+      case ORDER_BY -> isSetOperationOrder(query);
     };
+  }
+
+  /**
+   * Reports whether an ORDER BY clause orders a set operation, whose result is
+   * materialized before ordering so no query scope can plan a window. A
+   * ParenthesedSelect wrapping a set operation carries that ORDER BY on itself,
+   * so the wrapped query decides; a parenthesized plain select keeps its ORDER BY
+   * window functions, which that select plans.
+   *
+   * @param query
+   *          the query scope owning the ORDER BY, or null at the statement
+   *          boundary
+   * @return true when the ORDER BY sorts a set operation result
+   */
+  private static boolean isSetOperationOrder(Select query) {
+    Select current = query;
+    while (current instanceof ParenthesedSelect parenthesed) {
+      current = parenthesed.getSelect();
+    }
+    return current instanceof SetOperationList;
   }
 
   /**
