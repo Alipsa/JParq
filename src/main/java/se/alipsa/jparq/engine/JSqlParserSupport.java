@@ -437,7 +437,11 @@ public final class JSqlParserSupport {
 
     /**
      * Traverses a query within its lexical scope. Subclasses may inspect WITH
-     * declarations before invoking the body traversal or skip a shadowed scope.
+     * declarations before invoking the body traversal or skip a shadowed scope. A
+     * clause is a property of the query that contains it, so a subclass that tracks
+     * clause state in {@link #visitClause} must reset that state when entering a
+     * nested query here; otherwise the nested query's SELECT list, LIMIT, QUALIFY,
+     * and WINDOW definitions would inherit the enclosing clause.
      *
      * @param select
      *          the query being visited

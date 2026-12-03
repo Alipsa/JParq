@@ -225,11 +225,19 @@ public final class WindowFunctions {
     @Override
     protected void visitQuery(Select select, Runnable traversal) {
       Select previous = currentQuery;
+      JSqlParserSupport.StatementExpressionVisitor.Clause previousClause = currentClause;
+      // A nested query's clauses are named by its own traversal; without
+      // clearing the clause, its SELECT list, LIMIT, QUALIFY and WINDOW
+      // definitions would inherit the enclosing clause, for example a window in
+      // a WHERE subquery's SELECT list would be rejected as if it were in the
+      // outer WHERE.
       currentQuery = select;
+      currentClause = null;
       try {
         traversal.run();
       } finally {
         currentQuery = previous;
+        currentClause = previousClause;
       }
     }
 

@@ -1,6 +1,5 @@
 package jparq.window;
 
-import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -206,12 +205,13 @@ class WindowFunctionScopeTest {
 
   /**
    * Keep nested query scopes separate: a window function in the subquery's own
-   * ORDER BY is legal, while one in a subquery's disallowed clause is rejected
-   * during preparation, before the subquery can run, independent of data and
-   * pushdown. Subqueries in the SELECT list and in a nested query's FROM, join,
-   * and WITH are discovered as well, as are the disallowed clauses of a nested
-   * set operation's branches, WITH items, and ORDER BY, of table function
-   * arguments, and of VALUES predicate subqueries.
+   * SELECT list or ORDER BY is legal in that scope, whatever clause of the
+   * enclosing query the subquery sits in, while one in a subquery's disallowed
+   * clause is rejected during preparation, before the subquery can run,
+   * independent of data and pushdown. Subqueries in the SELECT list and in a
+   * nested query's FROM, join, and WITH are discovered as well, as are the
+   * disallowed clauses of a nested set operation's branches, WITH items, and
+   * ORDER BY, of table function arguments, and of VALUES predicate subqueries.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -226,6 +226,28 @@ class WindowFunctionScopeTest {
     try (Connection connection = connection(pushdown)) {
       assertEquals(32, rows(connection,
           "SELECT cyl FROM mtcars WHERE cyl IN (SELECT b.cyl FROM mtcars b ORDER BY ROW_NUMBER() OVER ())"));
+      // A window in the subquery's own SELECT list is legal in that scope
+      // wherever the subquery appears; the enclosing clause's context must not
+      // leak into the nested scope.
+      assertEquals(List.of(32),
+          columns(connection, "SELECT COUNT(*) FROM mtcars WHERE cyl IN (SELECT ROW_NUMBER() OVER () FROM mtcars b)"));
+      assertEquals(3, rows(connection,
+          "SELECT cyl FROM mtcars GROUP BY cyl HAVING COUNT(*) > (SELECT MAX(x.rn) - 30 FROM (SELECT ROW_NUMBER() OVER ()"
+              + " AS rn FROM mtcars) x)"));
+      assertEquals(List.of(366), columns(connection,
+          "SELECT COUNT(*) FROM mtcars a JOIN mtcars b ON a.cyl = b.cyl AND EXISTS (SELECT ROW_NUMBER() OVER () FROM"
+              + " mtcars c)"));
+      assertEquals(3,
+          rows(connection,
+              "SELECT COUNT(*) FROM mtcars GROUP BY cyl + (SELECT MIN(rn) FROM (SELECT ROW_NUMBER() OVER () AS rn FROM"
+                  + " mtcars) s)"));
+      assertEquals(List.of(32), columns(connection,
+          "SELECT COUNT(*) FROM mtcars WHERE cyl IN (WITH t AS (SELECT ROW_NUMBER() OVER () AS rn FROM mtcars) SELECT"
+              + " rn FROM t)"));
+      assertEquals(List.of(32), columns(connection,
+          "SELECT COUNT(*) FROM mtcars WHERE cyl < ANY (SELECT ROW_NUMBER() OVER () FROM mtcars b)"));
+      assertEquals(List.of(32), columns(connection,
+          "SELECT COUNT(*) FROM mtcars WHERE cyl IN (SELECT rn FROM (SELECT ROW_NUMBER() OVER () AS rn FROM mtcars) x)"));
     }
     List<String> whereWindows = List.of(
         "SELECT cyl FROM mtcars WHERE cyl IN (SELECT b.cyl FROM mtcars b WHERE ROW_NUMBER() OVER () > 0)",
@@ -466,8 +488,9 @@ class WindowFunctionScopeTest {
   /**
    * Keep WITHIN GROUP aggregates out of the window clause rejection: they are not
    * window functions. A grouped query reports them as unsupported WITHIN GROUP
-   * during preparation, and a non-grouped WHERE use passes preparation instead of
-   * being misreported as a window in a disallowed clause.
+   * with SQLState 42000 during preparation, not as a window function in a
+   * disallowed clause. Accepting an aggregate directly in WHERE is a separate
+   * standard deviation tracked by #642 and is not pinned here.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -482,13 +505,6 @@ class WindowFunctionScopeTest {
     assertRejectedAtPreparation(pushdown,
         "SELECT cyl, COUNT(*) FROM mtcars GROUP BY cyl HAVING PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY mpg) > 1",
         "WITHIN GROUP is not supported: PERCENTILE_CONT");
-    assertDoesNotThrow(() -> {
-      try (Connection connection = connection(pushdown);
-          PreparedStatement statement = connection
-              .prepareStatement("SELECT cyl FROM mtcars WHERE PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY mpg) > 1")) {
-        return statement;
-      }
-    });
   }
 
   /**
