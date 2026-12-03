@@ -206,7 +206,9 @@ class WindowFunctionScopeTest {
    * ORDER BY is legal, while one in a subquery's disallowed clause is rejected
    * during preparation, before the subquery can run, independent of data and
    * pushdown. Subqueries in the SELECT list and in a nested query's FROM, join,
-   * and WITH are discovered as well.
+   * and WITH are discovered as well, as are the disallowed clauses of a nested
+   * set operation's branches, WITH items, and ORDER BY and of table function
+   * arguments.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -236,7 +238,11 @@ class WindowFunctionScopeTest {
         "SELECT cyl FROM mtcars WHERE cyl > 100 AND cyl IN (SELECT (SELECT MAX(c.cyl) FROM mtcars c WHERE"
             + " ROW_NUMBER() OVER () > 0) FROM mtcars b)",
         "SELECT a.cyl FROM mtcars a CROSS JOIN LATERAL (SELECT c.cyl FROM mtcars c WHERE ROW_NUMBER() OVER () > 0)"
-            + " s");
+            + " s",
+        "SELECT cyl FROM mtcars WHERE cyl > 100 AND cyl IN (WITH t AS (SELECT b.cyl FROM mtcars b WHERE"
+            + " ROW_NUMBER() OVER () > 0) SELECT cyl FROM t UNION SELECT cyl FROM t)",
+        "SELECT cyl FROM mtcars WHERE cyl > 100 AND cyl IN (SELECT x FROM UNNEST(ARRAY[(SELECT MAX(c.cyl) FROM"
+            + " mtcars c WHERE ROW_NUMBER() OVER () > 0)]) u(x))");
     for (String sql : whereWindows) {
       assertRejectedAtPreparation(pushdown, sql, "Window functions are not allowed in the WHERE clause");
     }
@@ -244,6 +250,10 @@ class WindowFunctionScopeTest {
         "SELECT cyl FROM mtcars WHERE cyl > 100 AND cyl IN (SELECT b.cyl FROM (mtcars b JOIN mtcars c ON b.cyl = c.cyl"
             + " AND ROW_NUMBER() OVER () > 0))",
         "Window functions are not allowed in the ON clause");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl FROM mtcars WHERE cyl > 100 AND cyl IN (SELECT cyl FROM mtcars UNION SELECT cyl FROM mtcars"
+            + " ORDER BY ROW_NUMBER() OVER ())",
+        "Window functions are not allowed in the ORDER BY clause of a set operation");
   }
 
   /**

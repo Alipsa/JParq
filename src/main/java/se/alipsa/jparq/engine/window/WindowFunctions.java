@@ -32,6 +32,8 @@ import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.Select;
 import net.sf.jsqlparser.statement.select.SelectItem;
 import net.sf.jsqlparser.statement.select.SetOperationList;
+import net.sf.jsqlparser.statement.select.TableFunction;
+import net.sf.jsqlparser.statement.select.Values;
 import net.sf.jsqlparser.statement.select.WithItem;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericRecord;
@@ -154,12 +156,11 @@ public final class WindowFunctions {
   /**
    * Rejects window functions in clauses where the SQL standard does not permit
    * them: WHERE, HAVING, GROUP BY expressions, and join ON conditions, including
-   * nested join groups. Subqueries are discovered in those clauses, in the SELECT
-   * list, and in every derived-table and LATERAL FROM item, and the same
-   * disallowed clauses of each nested scope are validated, so a disallowed window
-   * in any subquery is rejected during preparation rather than only when it is
-   * executed. A nested query's own SELECT list and ORDER BY keep their window
-   * functions, which that query plans.
+   * nested join groups. Subqueries in those clauses, in the SELECT list, and in
+   * derived-table, LATERAL, and table-function FROM items are validated scope by
+   * scope, so a disallowed window in any subquery is rejected during preparation
+   * rather than only when the subquery is executed. A nested query's own SELECT
+   * list and ORDER BY keep their window functions, which that query plans.
    *
    * @param select
    *          the parsed SELECT statement whose clauses are inspected
@@ -261,10 +262,22 @@ public final class WindowFunctions {
     }
     for (SqlParser.SetOrder order : orderBy) {
       if (order != null) {
-        rejectAnalyticIn(order.expression(), analytic -> "Window functions are not allowed in the ORDER BY clause of"
-            + " a set operation: " + SqlExceptions.describe(analytic));
+        rejectAnalyticIn(order.expression(), WindowFunctions::setOperationOrderMessage);
       }
     }
+  }
+
+  /**
+   * Builds the diagnostic for a window function in a set operation ORDER BY
+   * expression.
+   *
+   * @param analytic
+   *          window expression found in the ORDER BY
+   * @return diagnostic text for the classified syntax failure
+   */
+  private static String setOperationOrderMessage(AnalyticExpression analytic) {
+    return "Window functions are not allowed in the ORDER BY clause of a set operation: "
+        + SqlExceptions.describe(analytic);
   }
 
   /**
@@ -339,10 +352,12 @@ public final class WindowFunctions {
   /**
    * Rejects window functions in the clauses of a nested query scope that the SQL
    * standard does not permit. Dispatches on the query form: a plain select's
-   * WHERE, HAVING, GROUP BY, and join ON clauses; the branches of a set
-   * operation; or the wrapped query of a parenthesized select. A nested query's
-   * own SELECT list and ORDER BY are left to that query's planning, so a window
-   * there is not rejected by the enclosing scope.
+   * WHERE, HAVING, GROUP BY, and join ON clauses; the branches, WITH items, and
+   * ORDER BY of a set operation, where the ORDER BY is ordered over the
+   * materialized set result and never plans a window; or the wrapped query of a
+   * parenthesized select. A nested query's own SELECT list and ORDER BY are left
+   * to that query's planning, so a window there is not rejected by the enclosing
+   * scope.
    *
    * @param query
    *          the nested query to inspect, or {@code null}
@@ -362,6 +377,16 @@ public final class WindowFunctions {
       if (setList.getSelects() != null) {
         for (Select branch : setList.getSelects()) {
           rejectNestedQueryClauses(branch);
+        }
+      }
+      if (setList.getWithItemsList() != null) {
+        for (WithItem<?> item : setList.getWithItemsList()) {
+          rejectNestedQueryClauses(item.getSelect());
+        }
+      }
+      if (setList.getOrderByElements() != null) {
+        for (OrderByElement order : setList.getOrderByElements()) {
+          rejectAnalyticIn(order.getExpression(), WindowFunctions::setOperationOrderMessage);
         }
       }
     }
@@ -444,10 +469,12 @@ public final class WindowFunctions {
   }
 
   /**
-   * Rejects window functions in the subquery a FROM item references, recursing
+   * Rejects window functions in the subqueries a FROM item references, recursing
    * through a parenthesized join group's first item and its joins. A derived
    * table or LATERAL subquery is a nested query scope, so its disallowed clauses
-   * are validated rather than its SELECT list or ORDER BY.
+   * are validated rather than its SELECT list or ORDER BY. Table function
+   * arguments and VALUES rows are expressions of the current scope, so only the
+   * subqueries within them are validated.
    *
    * @param fromItem
    *          the FROM item to inspect, or {@code null}
@@ -466,6 +493,60 @@ public final class WindowFunctions {
         for (Join join : group.getJoins()) {
           rejectNestedJoinConditions(join);
         }
+      }
+    } else if (fromItem instanceof TableFunction tableFunction) {
+      discoverTableFunctionArguments(tableFunction);
+    } else if (fromItem instanceof Values values) {
+      discoverValuesRows(values);
+    }
+  }
+
+  /**
+   * Discovers the subqueries in a table function's arguments, whether they are
+   * carried by the wrapped function or by every ROWS FROM function.
+   *
+   * @param tableFunction
+   *          the table function whose arguments are inspected
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when an argument has a subquery with a
+   *           disallowed clause
+   */
+  private static void discoverTableFunctionArguments(TableFunction tableFunction) {
+    if (tableFunction.getFunction() != null) {
+      discoverNestedQueries(tableFunction.getFunction());
+    }
+    if (tableFunction.getRowsFromFunctions() != null) {
+      for (net.sf.jsqlparser.expression.Function function : tableFunction.getRowsFromFunctions()) {
+        discoverNestedQueries(function);
+      }
+    }
+  }
+
+  /**
+   * Discovers the subqueries in every row and cell expression of a VALUES FROM
+   * item, so each nested scope's disallowed clauses are validated.
+   *
+   * @param values
+   *          the VALUES FROM item whose rows are inspected, or {@code null}
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a row expression has a subquery with a
+   *           disallowed clause
+   */
+  private static void discoverValuesRows(Values values) {
+    if (values == null) {
+      return;
+    }
+    ExpressionList<Expression> rows = values.getExpressions();
+    if (rows == null) {
+      return;
+    }
+    for (Expression row : rows) {
+      if (row instanceof ExpressionList<?> cells) {
+        for (Expression cell : cells) {
+          discoverNestedQueries(cell);
+        }
+      } else {
+        discoverNestedQueries(row);
       }
     }
   }
