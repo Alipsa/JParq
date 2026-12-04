@@ -29,7 +29,9 @@ import org.junit.jupiter.params.provider.ValueSource;
  * must be supported by planning their expressions together with the SELECT
  * list. Named windows in ORDER BY, directly or in an ordering key the planner
  * binds to a SELECT-list named window, are rejected during preparation while
- * WINDOW clause definitions are not resolved.
+ * WINDOW clause definitions are not resolved; a positional key after a wildcard
+ * select item is resolved by planning instead, because the wildcard's width is
+ * only known once the input schema is bound.
  */
 class WindowFunctionScopeTest {
 
@@ -259,6 +261,56 @@ class WindowFunctionScopeTest {
         "SELECT mpg, ROW_NUMBER() OVER w AS rn FROM mtcars WHERE CURRENT_DATE IS NOT NULL WINDOW w AS (ORDER BY mpg DESC)"
             + " ORDER BY rn LIMIT 3",
         "Named windows are not supported: w");
+  }
+
+  /**
+   * A positional ORDER BY reference after a wildcard select item must not be
+   * checked against the raw select list, where the wildcard is a single item: the
+   * planner expands the wildcard before resolving positions, and its width is
+   * only known once the input schema is bound, so preparation must accept the key
+   * and planning must resolve it. A key that names the named window through the
+   * expansion, or the window's output alias, is rejected with 42000 whenever the
+   * query plans, at preparation for the plain form and at execution for the
+   * parameterized one.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void ordersPositionallyAfterWildcardSelectItems(boolean pushdown) throws Exception {
+    try (Connection connection = connection(pushdown)) {
+      List<Integer> expected = columns(connection, "SELECT mpg FROM mtcars ORDER BY mpg LIMIT 3");
+      List<Integer> star = columns(connection,
+          "SELECT *, ROW_NUMBER() OVER w AS rn FROM mtcars WINDOW w AS (ORDER BY mpg) ORDER BY 2 LIMIT 3", 2);
+      assertEquals(expected, star, "the position after a star must resolve in the expanded select list");
+      List<Integer> tableStar = columns(connection,
+          "SELECT m.*, ROW_NUMBER() OVER w AS rn FROM mtcars m WINDOW w AS (ORDER BY mpg) ORDER BY 2 LIMIT 3", 2);
+      assertEquals(expected, tableStar, "the position after a table star must resolve in the expanded select list");
+      // The window sits at position 13 of the expanded list, which preparation
+      // cannot see; the planner rejects the key when the query plans.
+      assertRejectedAtPreparation(pushdown,
+          "SELECT *, ROW_NUMBER() OVER w FROM mtcars WINDOW w AS (ORDER BY mpg DESC) ORDER BY 13 LIMIT 3",
+          "Named windows are not supported: w");
+      try (PreparedStatement statement = connection.prepareStatement(
+          "SELECT *, ROW_NUMBER() OVER w FROM mtcars WHERE cyl = ? WINDOW w AS (ORDER BY mpg DESC) ORDER BY 13 LIMIT"
+              + " 3")) {
+        statement.setInt(1, 4);
+        SQLException failure = assertThrowsSyntax(() -> statement.executeQuery());
+        assertEquals("42000", failure.getSQLState());
+        assertTrue(rootMessage(failure).contains("Named windows are not supported: w"),
+            "expected 'Named windows are not supported: w' in: " + rootMessage(failure));
+      }
+      // An output alias is position independent, so the wildcard does not
+      // shield it; the rejection still runs at preparation.
+      assertRejectedAtPreparation(pushdown,
+          "SELECT *, ROW_NUMBER() OVER w AS rn FROM mtcars WHERE cyl = ? WINDOW w AS (ORDER BY mpg) ORDER BY rn",
+          "Named windows are not supported: w");
+    }
   }
 
   /**
@@ -680,22 +732,39 @@ class WindowFunctionScopeTest {
   }
 
   /**
-   * Read the first column of a single-column query.
+   * Read the first column of a query.
    *
    * @param connection
    *          open fixture connection
    * @param sql
-   *          single-column query
+   *          query to read
    * @return the column values in result order
    * @throws Exception
    *           if the query fails
    */
   private static List<Integer> columns(Connection connection, String sql) throws Exception {
+    return columns(connection, sql, 1);
+  }
+
+  /**
+   * Read a column of a query.
+   *
+   * @param connection
+   *          open fixture connection
+   * @param sql
+   *          query to read
+   * @param index
+   *          1-based index of the column to read
+   * @return the column values in result order
+   * @throws Exception
+   *           if the query fails
+   */
+  private static List<Integer> columns(Connection connection, String sql, int index) throws Exception {
     List<Integer> values = new ArrayList<>();
     try (PreparedStatement statement = connection.prepareStatement(sql);
         ResultSet resultSet = statement.executeQuery()) {
       while (resultSet.next()) {
-        values.add(resultSet.getInt(1));
+        values.add(resultSet.getInt(index));
       }
     }
     return values;

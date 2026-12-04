@@ -207,15 +207,18 @@ public final class WindowFunctions {
   /**
    * Rejects ORDER BY keys of a plain select that the planner binds to a
    * SELECT-list named window: a bare output name, which takes precedence over
-   * input columns in the planner's ordering resolution, or a positional
-   * reference, which names the selected expression directly. Both forms are
-   * evaluated against the unresolved named-window definition whenever the query
-   * plans, so the rejection cannot wait for the planning that a parameterized or
-   * time-dependent statement defers. Output names declared twice with different
-   * expressions are skipped, because the planner classifies those keys as
-   * ambiguous before binding them. Other query shapes are outside this check: a
-   * parenthesized select's own ORDER BY is accepted but not applied until #412 is
-   * fixed, and a set operation's ORDER BY rejects window functions outright.
+   * input columns in the planner's ordering resolution, or a positional reference
+   * that names the selected expression directly. A positional reference after a
+   * wildcard select item is left to planning, because the wildcard's width is
+   * only known once the input schema is bound and only planning can say whether
+   * the position lands on the window. Both prepare-time forms are evaluated
+   * against the unresolved named-window definition, so the rejection cannot wait
+   * for the planning that a parameterized or time-dependent statement defers.
+   * Output names declared twice with different expressions are skipped, because
+   * the planner classifies those keys as ambiguous before binding them. Other
+   * query shapes are outside this check: a parenthesized select's own ORDER BY is
+   * accepted but not applied until #412 is fixed, and a set operation's ORDER BY
+   * rejects window functions outright.
    *
    * @param query
    *          the query scope whose ORDER BY is visited, or null
@@ -269,7 +272,10 @@ public final class WindowFunctions {
    * literal is parsed from its text, because the parsed value is only looked up
    * when it can name one of the query's own select items; literals beyond the
    * select list are left to the planner's ordering resolution, which classifies
-   * them without a raw numeric parse leaking out of preparation.
+   * them without a raw numeric parse leaking out of preparation. The planner
+   * counts positions after expanding wildcard select items, whose width is only
+   * known once the input schema is bound, so a wildcard before the referenced
+   * position defers to planning the same way.
    *
    * @param literal
    *          the positional reference as written, or null
@@ -290,6 +296,11 @@ public final class WindowFunctions {
     }
     if (position < 1 || position > items.size()) {
       return null;
+    }
+    for (int index = 0; index < position - 1; index++) {
+      if (items.get(index).getExpression() instanceof AllColumns) {
+        return null;
+      }
     }
     SelectItem<?> selected = items.get((int) position - 1);
     return selected == null ? null : namedWindowIn(selected.getExpression());
