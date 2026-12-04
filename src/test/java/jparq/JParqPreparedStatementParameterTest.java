@@ -11,10 +11,13 @@ import java.sql.Date;
 import java.sql.ParameterMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.SQLSyntaxErrorException;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.time.Duration;
+import java.time.Period;
 import java.util.List;
 import java.util.Properties;
 import org.junit.jupiter.api.AfterEach;
@@ -25,6 +28,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import se.alipsa.jparq.JParqConnection;
 import se.alipsa.jparq.JParqPreparedStatement;
+import se.alipsa.jparq.helper.TemporalInterval;
 
 /**
  * Verifies parameter binding and SQL injection protection for prepared
@@ -458,5 +462,64 @@ class JParqPreparedStatementParameterTest {
     assertTrue(exception.getMessage().toLowerCase().contains("failed to prepare query")
         || exception.getMessage().toLowerCase().contains("syntax")
         || exception.getMessage().toLowerCase().contains("parse"));
+  }
+
+  /**
+   * Classifies interval operands carried by bound parameters against their bound
+   * values at execution time. A substituted value is not a static literal, so a
+   * nonnumeric value is a data error rather than a syntax error.
+   *
+   * @throws SQLException
+   *           if parameter binding fails
+   */
+  @Test
+  void intervalParameterOperandIsClassifiedAtExecution() throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement("SELECT INTERVAL (?) DAY")) {
+      ps.setInt(1, 3);
+      try (ResultSet rs = ps.executeQuery()) {
+        assertTrue(rs.next());
+        assertEquals(TemporalInterval.of(Period.ofDays(3), Duration.ZERO), rs.getObject(1));
+        assertFalse(rs.next());
+      }
+    }
+    for (String value : new String[]{
+        "3", "abc"
+    }) {
+      SQLDataException failure = assertThrows(SQLDataException.class, () -> {
+        try (PreparedStatement ps = connection.prepareStatement("SELECT INTERVAL (?) DAY")) {
+          ps.setString(1, value);
+          try (ResultSet rs = ps.executeQuery()) {
+            assertTrue(rs.next());
+            rs.getObject(1);
+          }
+        }
+      });
+      assertEquals("22018", failure.getSQLState());
+    }
+    SQLDataException booleanFailure = assertThrows(SQLDataException.class, () -> {
+      try (PreparedStatement ps = connection.prepareStatement("SELECT INTERVAL (?) DAY")) {
+        ps.setBoolean(1, true);
+        try (ResultSet rs = ps.executeQuery()) {
+          assertTrue(rs.next());
+          rs.getObject(1);
+        }
+      }
+    });
+    assertEquals("22018", booleanFailure.getSQLState());
+  }
+
+  /**
+   * Keeps rejecting static nonnumeric interval literals at preparation time even
+   * when the same statement carries parameters elsewhere.
+   *
+   * @throws SQLException
+   *           if parameter binding fails
+   */
+  @Test
+  void intervalLiteralOperandStillFailsPreparationWithParameters() throws SQLException {
+    SQLSyntaxErrorException failure = assertThrows(SQLSyntaxErrorException.class,
+        () -> connection.prepareStatement("SELECT INTERVAL ('abc') DAY FROM mtcars WHERE model = ?"));
+    assertEquals("42000", failure.getSQLState());
+    assertTrue(failure.getMessage().contains("requires a numeric operand"));
   }
 }

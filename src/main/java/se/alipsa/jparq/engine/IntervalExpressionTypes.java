@@ -29,7 +29,6 @@ import org.apache.avro.LogicalType;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
 import se.alipsa.jparq.engine.function.DateTimeFunctions;
-import se.alipsa.jparq.engine.function.FunctionSupport;
 import se.alipsa.jparq.engine.function.StructArrayTypes;
 import se.alipsa.jparq.helper.IntervalQualifier;
 import se.alipsa.jparq.helper.IntervalType;
@@ -139,7 +138,7 @@ public final class IntervalExpressionTypes {
     }
     if (value instanceof IntervalExpression literal) {
       if (literal.getExpression() != null) {
-        return expressionOperandSchema(literal, columns, subqueries);
+        return expressionOperandSchema(literal);
       }
       TemporalInterval interval = DateTimeFunctions.toInterval(literal);
       return IntervalType.schema(interval.qualifier(), interval.fractionalPrecision());
@@ -181,19 +180,14 @@ public final class IntervalExpressionTypes {
    *
    * @param literal
    *          the interval expression with an expression operand
-   * @param columns
-   *          input column resolver
    * @return the declared unit's interval schema
    * @throws IllegalArgumentException
-   *           carrying SQLState 0A000 when the declared unit is unsupported or
-   *           compound, or SQLState 42000 when the operand's declared type is
-   *           known to be non-numeric
+   *           carrying SQLState 42000 when the expression does not carry exactly
+   *           one operand, or SQLState 0A000 when the declared unit is
+   *           unsupported or compound
    */
-  private static Schema expressionOperandSchema(IntervalExpression literal, Function<Column, Schema> columns,
-      Function<Select, Schema> subqueries) {
+  private static Schema expressionOperandSchema(IntervalExpression literal) {
     DateTimeFunctions.IntervalOperand operand = DateTimeFunctions.intervalOperand(literal);
-    rejectNonNumericOperand(operand.operand(),
-        operand.operand() == null ? null : ArrayExpressionSchemas.resolve(operand.operand(), columns, subqueries));
     Integer precision = operand.declaredPrecision();
     Schema result = IntervalType.schema(operand.qualifier(), precision == null ? 0 : precision);
     return precision == null ? IntervalType.implicitPrecision(result) : result;
@@ -202,7 +196,8 @@ public final class IntervalExpressionTypes {
   /**
    * Rejects interval value expression operands whose declared type is known to be
    * non-numeric, independently of the rows that would evaluate them. Unknown
-   * declarations defer to the runtime numeric check.
+   * declarations — including NULL-only declarations, which are compatible with
+   * any type — defer to the runtime numeric check.
    *
    * @param operand
    *          the operand expression, possibly null in literal positions
@@ -213,15 +208,26 @@ public final class IntervalExpressionTypes {
    *           non-numeric
    */
   public static void rejectNonNumericOperand(Expression operand, Schema declared) {
-    boolean nonNumeric = declared != null && NumericExpressionTypes.numeric(declared) == null;
-    if (!nonNumeric && operand instanceof net.sf.jsqlparser.expression.Function function
-        && FunctionSupport.returnsCharacter(function.getName())) {
-      nonNumeric = true;
+    if (declared == null || isNullOnly(declared) || NumericExpressionTypes.numeric(declared) != null) {
+      return;
     }
-    if (nonNumeric) {
-      throw SqlExceptions
-          .syntaxFailure("INTERVAL value expression requires a numeric operand: " + SqlExceptions.describe(operand));
+    throw SqlExceptions
+        .syntaxFailure("INTERVAL value expression requires a numeric operand: " + SqlExceptions.describe(operand));
+  }
+
+  /**
+   * Identifies declarations that carry no value information at all.
+   *
+   * @param schema
+   *          declared schema, not null
+   * @return whether every possible value of the declaration is NULL
+   */
+  private static boolean isNullOnly(Schema schema) {
+    if (schema.getType() == Schema.Type.NULL) {
+      return true;
     }
+    return schema.getType() == Schema.Type.UNION
+        && schema.getTypes().stream().allMatch(s -> s.getType() == Schema.Type.NULL);
   }
 
   /**

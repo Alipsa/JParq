@@ -13,16 +13,20 @@ import net.sf.jsqlparser.expression.CastExpression;
 import net.sf.jsqlparser.expression.DateTimeLiteralExpression;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.Function;
+import net.sf.jsqlparser.expression.JsonFunction;
 import net.sf.jsqlparser.expression.NullValue;
 import net.sf.jsqlparser.expression.SignedExpression;
 import net.sf.jsqlparser.expression.StringValue;
 import net.sf.jsqlparser.expression.TimeKeyExpression;
 import net.sf.jsqlparser.expression.TranscodingFunction;
+import net.sf.jsqlparser.expression.TrimFunction;
+import net.sf.jsqlparser.expression.operators.arithmetic.Concat;
 import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.statement.select.Select;
 import org.apache.avro.Schema;
 import se.alipsa.jparq.NumericType;
+import se.alipsa.jparq.engine.function.FunctionSupport;
 import se.alipsa.jparq.engine.function.StructArrayTypes;
 import se.alipsa.jparq.helper.IntervalType;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
@@ -131,6 +135,9 @@ public final class ArrayExpressionSchemas {
     if (expression instanceof Select select) {
       return scalarSchemas.apply(select);
     }
+    if (expression instanceof TrimFunction || expression instanceof JsonFunction) {
+      return Schema.create(Schema.Type.STRING);
+    }
     if (expression instanceof AnalyticExpression analytic && analytic.getName() != null) {
       Schema argumentSchema = switch (analytic.getName().toUpperCase(Locale.ROOT)) {
         case "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "LAG", "LEAD", "MIN", "MAX" ->
@@ -148,10 +155,18 @@ public final class ArrayExpressionSchemas {
       Schema element = common(array.getExpressions(), columns, scalarSchemas);
       return element == null ? null : Schema.createArray(element);
     }
+    if (expression instanceof Function function && function.getName() != null
+        && FunctionSupport.returnsCharacter(function.getName())) {
+      return Schema.create(Schema.Type.STRING);
+    }
     if (expression instanceof Function function && function.getParameters() != null) {
       if ("ARRAY".equalsIgnoreCase(function.getName())) {
         Schema element = common(function.getParameters(), columns, scalarSchemas);
         return element == null ? null : Schema.createArray(element);
+      }
+      if (("MIN".equalsIgnoreCase(function.getName()) || "MAX".equalsIgnoreCase(function.getName()))
+          && !function.getParameters().isEmpty()) {
+        return resolve(function.getParameters().getFirst(), columns, scalarSchemas);
       }
       if ("NULLIF".equalsIgnoreCase(function.getName()) && !function.getParameters().isEmpty()) {
         return resolve(function.getParameters().getFirst(), columns, scalarSchemas);
@@ -162,6 +177,11 @@ public final class ArrayExpressionSchemas {
     }
     if (expression instanceof CaseExpression choice) {
       return common(ExpressionBranches.caseResults(choice), columns, scalarSchemas);
+    }
+    if (expression instanceof Concat concat) {
+      Schema left = resolve(concat.getLeftExpression(), columns, scalarSchemas);
+      Schema right = resolve(concat.getRightExpression(), columns, scalarSchemas);
+      return isCharacter(left) || isCharacter(right) ? Schema.create(Schema.Type.STRING) : null;
     }
     if (expression instanceof BinaryExpression binary && NumericExpressionTypes.operation(expression) != null) {
       Schema first = resolve(binary.getLeftExpression(), columns, scalarSchemas);
@@ -230,6 +250,17 @@ public final class ArrayExpressionSchemas {
     Schema schema = nonnumericSchema("TIME");
     schema.addProp("jparq.temporal.nativePrecision", "true");
     return schema;
+  }
+
+  /**
+   * Identifies character value declarations.
+   *
+   * @param schema
+   *          value schema, possibly null
+   * @return whether the schema describes a character value
+   */
+  private static boolean isCharacter(Schema schema) {
+    return schema != null && JdbcTypeMapper.isCharacterType(JdbcTypeMapper.mapSchemaToJdbcType(schema));
   }
 
   /**

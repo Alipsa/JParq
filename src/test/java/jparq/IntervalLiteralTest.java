@@ -241,7 +241,12 @@ class IntervalLiteralTest {
   @ValueSource(strings = {
       "SELECT INTERVAL (model) DAY FROM mtcars", "SELECT INTERVAL (model) DAY FROM mtcars WHERE 1 = 0",
       "SELECT INTERVAL (UPPER(model)) DAY FROM mtcars", "SELECT INTERVAL (UPPER(model)) DAY FROM mtcars WHERE 1 = 0",
-      "SELECT INTERVAL (LOWER(model)) DAY FROM mtcars WHERE 1 = 0"
+      "SELECT INTERVAL (LOWER(model)) DAY FROM mtcars WHERE 1 = 0",
+      "SELECT INTERVAL (model || 'x') DAY FROM mtcars WHERE 1 = 0",
+      "SELECT INTERVAL (TRIM(model)) DAY FROM mtcars WHERE 1 = 0",
+      "SELECT INTERVAL ((SELECT MAX(model) FROM mtcars)) DAY", "SELECT INTERVAL (JSON_QUERY('{\"a\":3}', '$.a')) DAY",
+      "SELECT INTERVAL (JSON_VALUE('{\"a\":3}', '$.a')) DAY", "SELECT INTERVAL (JSON_OBJECT('a': 1)) DAY",
+      "SELECT INTERVAL (JSON_ARRAY(1)) DAY"
   })
   void nonnumericColumnOperandsFailPreparation(String sql) throws Exception {
     Path tableDirectory = Path.of(getClass().getResource("/mtcars.parquet").toURI()).getParent();
@@ -250,6 +255,45 @@ class IntervalLiteralTest {
       SQLSyntaxErrorException failure = assertThrows(SQLSyntaxErrorException.class, () -> statement.executeQuery(sql));
       assertEquals("42000", failure.getSQLState());
       assertTrue(failure.getMessage().contains("requires a numeric operand"), sql);
+    }
+  }
+
+  /**
+   * Accepts character-producing expressions whose declared type is numeric, so
+   * the 42000 rejection is reserved for operands known to be nonnumeric.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void numericFunctionOperandsAreAccepted() throws Exception {
+    Path tableDirectory = Path.of(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + tableDirectory);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT INTERVAL (LENGTH(model)) DAY FROM mtcars WHERE 1 = 0")) {
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Treats NULL-only columns as compatible with any operand type: the interval
+   * evaluates to NULL instead of being rejected as nonnumeric.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void nullOnlyColumnOperandsYieldNullIntervals() throws Exception {
+    for (String sql : new String[]{
+        "SELECT INTERVAL (c) DAY FROM (VALUES (NULL)) t(c)", "SELECT INTERVAL (c) DAY FROM (SELECT NULL AS c) t"
+    }) {
+      try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        assertTrue(result.next(), sql);
+        assertNull(result.getObject(1), sql);
+        assertFalse(result.next(), sql);
+      }
     }
   }
 

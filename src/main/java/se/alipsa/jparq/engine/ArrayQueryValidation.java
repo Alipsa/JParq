@@ -61,7 +61,25 @@ public final class ArrayQueryValidation {
    *           carrying a JDBC cause for invalid declarations
    */
   public static void validate(Select query, Function<Table, Schema> tables) {
-    visitSelect(query, new Scope(column -> null, tables, Map.of(), new HashSet<>(), false));
+    validate(query, tables, false);
+  }
+
+  /**
+   * Checks every clause and nested scope, optionally skipping interval operand
+   * type validation when the pre-parameter-substitution SQL of the same shape was
+   * already validated.
+   *
+   * @param query
+   *          parsed SQL query
+   * @param tables
+   *          source schema resolver, returning null for unknown sources
+   * @param skipIntervalOperands
+   *          whether to skip the interval value expression operand check
+   * @throws IllegalArgumentException
+   *           carrying a JDBC cause for invalid declarations
+   */
+  public static void validate(Select query, Function<Table, Schema> tables, boolean skipIntervalOperands) {
+    visitSelect(query, new Scope(column -> null, tables, Map.of(), new HashSet<>(), false, skipIntervalOperands));
   }
 
   /**
@@ -78,7 +96,28 @@ public final class ArrayQueryValidation {
    *           carrying a JDBC cause for invalid declarations
    */
   public static void validate(Expression expression, Function<Column, Schema> columns, Function<Table, Schema> tables) {
-    visitExpression(expression, new Scope(columns, tables, Map.of(), new HashSet<>(), true));
+    validate(expression, columns, tables, false);
+  }
+
+  /**
+   * Checks an expression using bound local columns, independently scoped nested
+   * queries, and the same interval operand skip rules as query validation.
+   *
+   * @param expression
+   *          SQL expression, possibly null
+   * @param columns
+   *          bound column schema resolver
+   * @param tables
+   *          nested input schema resolver
+   * @param skipIntervalOperands
+   *          whether interval operand validation already ran on the
+   *          pre-parameter-substitution SQL
+   * @throws IllegalArgumentException
+   *           carrying a JDBC cause for invalid declarations
+   */
+  public static void validate(Expression expression, Function<Column, Schema> columns, Function<Table, Schema> tables,
+      boolean skipIntervalOperands) {
+    visitExpression(expression, new Scope(columns, tables, Map.of(), new HashSet<>(), true, skipIntervalOperands));
   }
 
   /**
@@ -102,7 +141,7 @@ public final class ArrayQueryValidation {
    * @return known projection schema, or null when uncertain
    */
   public static Schema projectionSchema(Select query, Function<Table, Schema> tables) {
-    return projectedValue(query, new Scope(column -> null, tables, Map.of(), new HashSet<>(), false));
+    return projectedValue(query, new Scope(column -> null, tables, Map.of(), new HashSet<>(), false, false));
   }
 
   /**
@@ -175,8 +214,16 @@ public final class ArrayQueryValidation {
         if (interval.getExpression() != null) {
           DateTimeFunctions.IntervalOperand operand = DateTimeFunctions.intervalOperand(interval);
           Expression expression = operand.operand();
-          IntervalExpressionTypes.rejectNonNumericOperand(expression,
-              expression == null ? null : resolve(expression, scope));
+          if (expression != null && !scope.skipIntervalOperands()) {
+            DateTimeFunctions.rejectNonNumericLiteral(expression);
+            IntervalExpressionTypes.rejectNonNumericOperand(expression, resolve(expression, scope));
+          } else if (expression != null) {
+            // Bound parameter re-plan: substituted literal operands classify
+            // their evaluated value at runtime; declarations that still resolve
+            // are checked against the real input schemas.
+            IntervalExpressionTypes.rejectNonNumericOperand(expression,
+                DateTimeFunctions.isStaticLiteral(expression) ? null : resolve(expression, scope));
+          }
         }
         return super.visit(interval, context);
       }
@@ -428,7 +475,8 @@ public final class ArrayQueryValidation {
     if (query.getWithItemsList() != null) {
       query.getWithItemsList().forEach(cte -> ctes.put(Identifier.of(cte.getAliasName()), cte));
     }
-    return new Scope(outer.columns(), outer.tables(), ctes, outer.resolving(), outer.bound());
+    return new Scope(outer.columns(), outer.tables(), ctes, outer.resolving(), outer.bound(),
+        outer.skipIntervalOperands());
   }
 
   /**
@@ -455,7 +503,7 @@ public final class ArrayQueryValidation {
       boolean localQualifier = qualifier != null && inputs(query).stream()
           .anyMatch(input -> Identifier.of(qualifier).matches(Identifier.of(sourceName(input))));
       return localQualifier ? null : outer.columns().apply(column);
-    }, outer.tables(), outer.ctes(), outer.resolving(), bound);
+    }, outer.tables(), outer.ctes(), outer.resolving(), bound, outer.skipIntervalOperands());
   }
 
   /**
@@ -765,9 +813,12 @@ public final class ArrayQueryValidation {
    *          projections currently being resolved
    * @param bound
    *          whether source schemas have been supplied for declaration validation
+   * @param skipIntervalOperands
+   *          whether interval operand type validation already ran on the
+   *          pre-parameter-substitution SQL
    */
   private record Scope(Function<Column, Schema> columns, Function<Table, Schema> tables,
-      Map<Identifier, WithItem<?>> ctes, Set<Select> resolving, boolean bound) {
+      Map<Identifier, WithItem<?>> ctes, Set<Select> resolving, boolean bound, boolean skipIntervalOperands) {
   }
 
   /**

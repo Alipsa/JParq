@@ -31,10 +31,11 @@ import se.alipsa.jparq.engine.window.WindowFunctions;
  */
 public final class FunctionSupport {
 
+  // JSON functions parse to their own node types and TRIM to TrimFunction, so
+  // neither appears here: the schema resolver types those classes directly.
   private static final Set<String> CHARACTER_RESULT_FUNCTIONS = Set.of("UPPER", "UCASE", "LOWER", "LCASE", "CONCAT",
       "SUBSTRING", "LEFT", "RIGHT", "LTRIM", "RTRIM", "LPAD", "RPAD", "OVERLAY", "REPLACE", "INSERT", "REPEAT", "SPACE",
-      "CHAR", "NORMALIZE", "SOUNDEX", "JSON_VALUE", "JSON_QUERY", "JSON_OBJECT", "JSON_ARRAY", "DATABASE", "USER",
-      "SYSTEM_USER");
+      "CHAR", "NORMALIZE", "SOUNDEX", "DATABASE", "USER", "SYSTEM_USER");
 
   private final SubqueryExecutor subqueryExecutor;
   private final List<String> correlationQualifiers;

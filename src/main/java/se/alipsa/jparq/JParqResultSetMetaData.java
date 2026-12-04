@@ -186,6 +186,26 @@ public class JParqResultSetMetaData extends ResultSetMetaDataAdapter implements 
    *           carrying a JDBC cause for invalid declarations
    */
   void validateArrayDeclarations(SqlParser.Select query, Function<net.sf.jsqlparser.schema.Table, Schema> tables) {
+    validateArrayDeclarations(query, tables, false);
+  }
+
+  /**
+   * Validates ARRAY declarations and binary CAST operands in every clause using
+   * scoped subqueries, optionally skipping interval operand validation for bound
+   * parameter re-plans.
+   *
+   * @param query
+   *          query whose local inputs are described by this metadata
+   * @param tables
+   *          nested source schema resolver
+   * @param skipIntervalOperands
+   *          whether interval operand validation already ran on the
+   *          pre-parameter-substitution SQL
+   * @throws IllegalArgumentException
+   *           carrying a JDBC cause for invalid declarations
+   */
+  void validateArrayDeclarations(SqlParser.Select query, Function<net.sf.jsqlparser.schema.Table, Schema> tables,
+      boolean skipIntervalOperands) {
     List<Expression> clauses = new ArrayList<>(query.expressions());
     clauses.add(query.where());
     clauses.add(query.having());
@@ -203,7 +223,7 @@ public class JParqResultSetMetaData extends ResultSetMetaDataAdapter implements 
           field = qualifiedSourceField(reference, qualifiedSources);
         }
         return field == null ? null : field.schema();
-      }, tables);
+      }, tables, skipIntervalOperands);
     }
   }
 

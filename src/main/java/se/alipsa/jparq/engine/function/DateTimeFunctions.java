@@ -451,17 +451,16 @@ public final class DateTimeFunctions {
 
   /**
    * Resolves the real operand of an interval value expression: nested interval
-   * expressions carry the declared unit, a wrapper function carries the
-   * parenthesized operand, and the declared unit must be a supported single
-   * field.
+   * expressions carry the declared unit, and a wrapper function carries the
+   * parenthesized operand. The declared unit must be a supported single field.
    *
    * @param expr
    *          the interval expression with an expression operand
    * @return the declared unit, its explicit precision, and the real operand
    * @throws IllegalArgumentException
-   *           carrying SQLState 42000 when the operand is not a single numeric
-   *           expression, or SQLState 0A000 when the declared unit is unsupported
-   *           or compound
+   *           carrying SQLState 42000 when the expression does not carry exactly
+   *           one operand, or SQLState 0A000 when the declared unit is
+   *           unsupported or compound
    */
   public static IntervalOperand intervalOperand(IntervalExpression expr) {
     Expression operand = expr.getExpression();
@@ -477,12 +476,6 @@ public final class DateTimeFunctions {
       }
       operand = function.getParameters().getFirst();
     }
-    if (operand instanceof BooleanValue || operand instanceof StringValue || operand instanceof DateValue
-        || operand instanceof TimeValue || operand instanceof TimestampValue
-        || operand instanceof DateTimeLiteralExpression || operand instanceof IntervalExpression) {
-      throw SqlExceptions
-          .syntaxFailure("INTERVAL value expression requires a numeric operand: " + SqlExceptions.describe(operand));
-    }
     String unit = intervalUnit(unitCarrier);
     if (unit == null || !TemporalInterval.supportsUnit(unit)) {
       throw SqlExceptions.unsupportedFeature("Unsupported interval unit: " + unit);
@@ -494,6 +487,40 @@ public final class DateTimeFunctions {
     }
     IntervalQualifier declared = unitCarrier.getIntervalQualifier();
     return new IntervalOperand(qualifier, declared == null ? null : declared.getFractionalSecondsPrecision(), operand);
+  }
+
+  /**
+   * Identifies interval value expression operands that are static non-numeric
+   * literals, whose type is known without evaluating rows.
+   *
+   * @param operand
+   *          the real operand of an interval value expression, possibly null
+   * @return whether the operand is a boolean, string, date, time, or timestamp
+   *         literal or a nested interval literal
+   */
+  public static boolean isStaticLiteral(Expression operand) {
+    return operand instanceof BooleanValue || operand instanceof StringValue || operand instanceof DateValue
+        || operand instanceof TimeValue || operand instanceof TimestampValue
+        || operand instanceof DateTimeLiteralExpression || operand instanceof IntervalExpression;
+  }
+
+  /**
+   * Rejects interval value expression operands that are static non-numeric
+   * literals. Preparation-time validation calls this before rows exist; values
+   * that are only known at evaluation time are classified by the numeric check on
+   * the evaluated value instead.
+   *
+   * @param operand
+   *          the real operand of an interval value expression, possibly null
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when the operand is a boolean, string,
+   *           date, time, or timestamp literal or a nested interval literal
+   */
+  public static void rejectNonNumericLiteral(Expression operand) {
+    if (isStaticLiteral(operand)) {
+      throw SqlExceptions
+          .syntaxFailure("INTERVAL value expression requires a numeric operand: " + SqlExceptions.describe(operand));
+    }
   }
 
   /**
