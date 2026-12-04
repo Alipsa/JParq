@@ -310,9 +310,16 @@ public class JParqPreparedStatement implements PreparedStatement {
     this.parameterCount = parseResult.parameterCount();
     this.namedParameterIndexes = parseResult.namedParameterIndexes();
     this.hasParameters = parameterCount > 0;
+    // Preparation validates the statement's clause scopes, including the
+    // rejection of window functions the SQL standard does not permit. A
+    // reusable plan is only passed for the parameterless nested shapes, so
+    // preparation stays non-null whenever hasParameters or ownsStatement, the
+    // two cases that dereference it below; the parameterless nested shapes skip
+    // preparation because the parent statement already validated the scope they
+    // came from.
     SqlParser.PreparedQuery preparation;
     try {
-      preparation = ownsStatement || hasParameters ? SqlParser.prepareQuery(originalSql) : null;
+      preparation = reusablePlan != null && !hasParameters ? null : SqlParser.prepareQuery(originalSql);
     } catch (RuntimeException exception) {
       throw SqlExceptions.wrap("Failed to prepare query: " + sql, exception, preparationDiagnostics());
     }
@@ -347,9 +354,7 @@ public class JParqPreparedStatement implements PreparedStatement {
         tmpJoinQuery = false;
         tmpCteResults = this.inheritedCteContext;
       } else {
-        SqlParser.Query query = preparation != null
-            ? preparation.query()
-            : reusablePlan == null ? SqlParser.parseQuery(originalSql) : reusablePlan.query(originalSql);
+        SqlParser.Query query = preparation != null ? preparation.query() : reusablePlan.query(originalSql);
 
         Map<Identifier, CteResult> mutableCtes = new LinkedHashMap<>();
         if (inheritedCtes != null && !inheritedCtes.isEmpty()) {
@@ -6259,7 +6264,7 @@ public class JParqPreparedStatement implements PreparedStatement {
         addColumn(needed, key.column());
       }
     }
-    WindowPlan windowPlan = WindowFunctions.plan(select.expressions());
+    WindowPlan windowPlan = WindowFunctions.planSelect(select);
     if (windowPlan != null) {
       for (Expression input : windowPlan.inputExpressions()) {
         collectColumnReferencesFromExpression(input, qualifiers, primaryQualifier, needed, referenced, schemaColumns);

@@ -1,13 +1,19 @@
 package se.alipsa.jparq.engine.window;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
+import net.sf.jsqlparser.expression.AnalyticExpression;
 
 /**
  * Collects analytic window definitions discovered when scanning expressions for
  * planning.
  */
 final class WindowCollector {
+
+  private final Set<AnalyticExpression> claimedExpressions = Collections.newSetFromMap(new IdentityHashMap<>());
 
   private final List<RowNumberWindow> rowNumberWindows = new ArrayList<>();
   private final List<RankWindow> rankWindows = new ArrayList<>();
@@ -55,6 +61,26 @@ final class WindowCollector {
         && sumWindows.isEmpty() && avgWindows.isEmpty() && minWindows.isEmpty() && maxWindows.isEmpty()
         && lagWindows.isEmpty() && leadWindows.isEmpty() && nthValueWindows.isEmpty() && firstValueWindows.isEmpty()
         && lastValueWindows.isEmpty();
+  }
+
+  /**
+   * Register an analytic expression for duplicate detection so the same
+   * expression object is only planned once, even when it appears in both the
+   * SELECT list and an ORDER BY expression. Deduplication is by identity:
+   * textually identical expressions written separately, for example the same
+   * window repeated in the SELECT list and in ORDER BY, are each planned, which
+   * duplicates computation but never the result.
+   *
+   * @param analytic
+   *          the analytic expression encountered, or {@code null}
+   * @return {@code true} when the expression was not claimed before, otherwise
+   *         {@code false}
+   */
+  boolean claim(AnalyticExpression analytic) {
+    if (analytic == null) {
+      return false;
+    }
+    return claimedExpressions.add(analytic);
   }
 
   /**

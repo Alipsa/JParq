@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -17,23 +18,32 @@ import java.util.function.Function;
 import net.sf.jsqlparser.expression.AnalyticExpression;
 import net.sf.jsqlparser.expression.AnalyticType;
 import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.expression.LongValue;
 import net.sf.jsqlparser.expression.WindowElement;
 import net.sf.jsqlparser.expression.WindowOffset;
 import net.sf.jsqlparser.expression.WindowRange;
 import net.sf.jsqlparser.expression.operators.relational.ExpressionList;
+import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.statement.select.AllColumns;
 import net.sf.jsqlparser.statement.select.OrderByElement;
+import net.sf.jsqlparser.statement.select.ParenthesedSelect;
+import net.sf.jsqlparser.statement.select.PlainSelect;
+import net.sf.jsqlparser.statement.select.Select;
+import net.sf.jsqlparser.statement.select.SelectItem;
+import net.sf.jsqlparser.statement.select.SetOperationList;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import se.alipsa.jparq.NumericType;
 import se.alipsa.jparq.engine.CorrelationMappings;
+import se.alipsa.jparq.engine.Identifier;
 import se.alipsa.jparq.engine.JSqlParserSupport;
 import se.alipsa.jparq.engine.OrderingUtil;
 import se.alipsa.jparq.engine.RelationalKeys;
 import se.alipsa.jparq.engine.SqlComparisons;
 import se.alipsa.jparq.engine.SqlExceptions;
+import se.alipsa.jparq.engine.SqlParser;
 import se.alipsa.jparq.engine.SubqueryExecutor;
 import se.alipsa.jparq.engine.TemporalOperands.Operand;
 import se.alipsa.jparq.engine.ValueExpressionEvaluator;
@@ -92,6 +102,390 @@ public final class WindowFunctions {
       return null;
     }
     return collector.toWindowPlan();
+  }
+
+  /**
+   * Create a plan describing analytic window functions that require
+   * pre-computation, scanning both the SELECT list and the ORDER BY expressions.
+   * The standard permits window functions in ORDER BY, so they are planned
+   * together with the SELECT list and evaluated before sorting.
+   *
+   * <p>
+   * Window functions in clauses the standard does not permit, such as WHERE,
+   * HAVING, GROUP BY, or a join ON condition, are rejected by
+   * {@link #rejectDisallowedWindowClauses(Select)} during preparation, before
+   * planning.
+   * </p>
+   *
+   * <p>
+   * A named window in an ORDER BY expression is rejected, because the planner
+   * does not resolve WINDOW clause definitions and evaluating one would silently
+   * return a wrong row order. {@link #rejectDisallowedWindowClauses(Select)}
+   * rejects the direct form, and ORDER BY keys that name a SELECT-list named
+   * window through a bare output alias or a positional reference, during
+   * preparation; this method rejects the remaining keys whose binding to a named
+   * window only becomes visible when the planner resolves ordering expressions,
+   * such as an alias expanded inside an ordering expression. Named windows in the
+   * SELECT list are otherwise planned as usual; their unresolved definitions are
+   * tracked separately.
+   * </p>
+   *
+   * @param select
+   *          the parsed SELECT statement, or {@code null}
+   * @return a window plan capturing supported analytic expressions or
+   *         {@code null} when none are present
+   * @throws IllegalArgumentException
+   *           if an analytic function is unsupported or invalid, or an ORDER BY
+   *           expression references a named window; unsupported names, WITHIN
+   *           GROUP clauses, and named windows carry SQLState 42000 in the cause
+   */
+  public static WindowPlan planSelect(SqlParser.Select select) {
+    if (select == null) {
+      return null;
+    }
+    List<Expression> expressions = new ArrayList<>(select.expressions());
+    for (SqlParser.OrderKey key : select.orderBy()) {
+      if (key.expression() != null) {
+        rejectNamedWindowIn(key.expression());
+        expressions.add(key.expression());
+      }
+    }
+    return plan(expressions);
+  }
+
+  /**
+   * Rejects window functions in the clauses of a query that the SQL standard does
+   * not permit, in every nested query scope the statement contains: WHERE,
+   * HAVING, and GROUP BY expressions, the ON conditions of every join, including
+   * nested join groups, VALUES rows and table-function arguments, which sit
+   * outside any query specification's select list and ORDER BY, and the ORDER BY
+   * of a set operation, including the parenthesized form, where the set result is
+   * materialized before ordering and no scope can plan the window state. A plain
+   * select's ORDER BY also rejects named windows, directly or through an ordering
+   * key the planner binds to a SELECT-list named window. Subqueries in any clause
+   * are visited as well, including ANY, ALL, and SOME operands whose subqueries
+   * the default expression traversal does not descend into, so a disallowed
+   * window in any subquery is rejected during preparation rather than only when
+   * the subquery is executed. A nested query's own SELECT list and ORDER BY keep
+   * their window functions, which that query plans. An aggregate with a WITHIN
+   * GROUP or FILTER clause is not a window function and is left to the planner's
+   * own diagnostics.
+   *
+   * @param query
+   *          the parsed query whose clauses are inspected, or {@code null}
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a window function appears in a
+   *           disallowed clause
+   */
+  public static void rejectDisallowedWindowClauses(Select query) {
+    if (query == null) {
+      return;
+    }
+    JSqlParserSupport.visitExpressions(query, new ClauseScopeVisitor());
+  }
+
+  /**
+   * Rejects named-window references in an ORDER BY expression. A named window
+   * references a WINDOW clause definition that the planner does not resolve, so
+   * sorting by one would silently drop the definition's partition and ordering
+   * and return a wrong row order. The walk stops at nested query scopes, whose
+   * disallowed clauses the enclosing statement's clause-scope validation and the
+   * scope's own planning handle.
+   *
+   * @param expression
+   *          ORDER BY expression to inspect, or {@code null}
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a named window is referenced
+   */
+  private static void rejectNamedWindowIn(Expression expression) {
+    String namedWindow = namedWindowIn(expression);
+    if (namedWindow != null) {
+      throw SqlExceptions.syntaxFailure("Named windows are not supported: " + namedWindow);
+    }
+  }
+
+  /**
+   * Rejects ORDER BY keys of a plain select that the planner binds to a
+   * SELECT-list named window: a bare output name, which takes precedence over
+   * input columns in the planner's ordering resolution, or a positional reference
+   * that names the selected expression directly. A positional reference after a
+   * wildcard select item is left to planning, because the wildcard's width is
+   * only known once the input schema is bound and only planning can say whether
+   * the position lands on the window. Both prepare-time forms are evaluated
+   * against the unresolved named-window definition, so the rejection cannot wait
+   * for the planning that a parameterized or time-dependent statement defers.
+   * Output names declared twice with different expressions are skipped, because
+   * the planner classifies those keys as ambiguous before binding them. Other
+   * query shapes are outside this check: a parenthesized select's own ORDER BY is
+   * accepted but not applied until #412 is fixed, and a set operation's ORDER BY
+   * rejects window functions outright.
+   *
+   * @param query
+   *          the query scope whose ORDER BY is visited, or null
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when an ordering key names a SELECT-list
+   *           named window
+   */
+  private static void rejectNamedWindowOutputReferences(Select query) {
+    if (!(query instanceof PlainSelect select) || select.getOrderByElements() == null) {
+      return;
+    }
+    List<SelectItem<?>> items = select.getSelectItems();
+    if (items == null || items.isEmpty()) {
+      return;
+    }
+    Map<String, Expression> aliases = new HashMap<>();
+    Set<String> contested = new HashSet<>();
+    for (SelectItem<?> item : items) {
+      if (item == null || item.getAlias() == null) {
+        continue;
+      }
+      String key = Identifier.lookupKey(item.getAlias().getName());
+      if (key == null) {
+        continue;
+      }
+      Expression expression = item.getExpression();
+      Expression previous = aliases.putIfAbsent(key, expression);
+      if (previous != null && !String.valueOf(previous).equals(String.valueOf(expression))) {
+        contested.add(key);
+      }
+    }
+    for (OrderByElement element : select.getOrderByElements()) {
+      Expression expression = element == null ? null : element.getExpression();
+      String namedWindow = null;
+      if (expression instanceof Column column && column.getTable() == null) {
+        String key = Identifier.lookupKey(column.getColumnName());
+        if (key != null && !contested.contains(key)) {
+          namedWindow = namedWindowIn(aliases.get(key));
+        }
+      } else if (expression instanceof LongValue) {
+        namedWindow = namedWindowAtPosition(expression.toString(), items);
+      }
+      if (namedWindow != null) {
+        throw SqlExceptions.syntaxFailure("Named windows are not supported: " + namedWindow);
+      }
+    }
+  }
+
+  /**
+   * Finds a named-window SELECT item by a positional ORDER BY reference. The
+   * literal is parsed from its text, because the parsed value is only looked up
+   * when it can name one of the query's own select items; literals beyond the
+   * select list are left to the planner's ordering resolution, which classifies
+   * them without a raw numeric parse leaking out of preparation. The planner
+   * counts positions after expanding wildcard select items, whose width is only
+   * known once the input schema is bound, so a wildcard before the referenced
+   * position defers to planning the same way.
+   *
+   * @param literal
+   *          the positional reference as written, or null
+   * @param items
+   *          the query's select items
+   * @return the named window referenced by the item at that position, or null
+   *         when the position names no such item
+   */
+  private static String namedWindowAtPosition(String literal, List<SelectItem<?>> items) {
+    if (!OrderingUtil.isPosition(literal)) {
+      return null;
+    }
+    long position;
+    try {
+      position = Long.parseLong(literal);
+    } catch (NumberFormatException overflow) {
+      return null;
+    }
+    if (position < 1 || position > items.size()) {
+      return null;
+    }
+    for (int index = 0; index < position - 1; index++) {
+      if (items.get(index).getExpression() instanceof AllColumns) {
+        return null;
+      }
+    }
+    SelectItem<?> selected = items.get((int) position - 1);
+    return selected == null ? null : namedWindowIn(selected.getExpression());
+  }
+
+  /**
+   * Finds the first named window referenced by an expression, stopping at nested
+   * query scopes, whose own clauses and planning handle their windows.
+   *
+   * @param expression
+   *          expression to inspect, or null
+   * @return the referenced named window's name, or null when the expression
+   *         references no named window
+   */
+  private static String namedWindowIn(Expression expression) {
+    if (expression == null) {
+      return null;
+    }
+    final String[] namedWindow = new String[1];
+    expression.accept(new JSqlParserSupport.NamedArgumentVisitor() {
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(AnalyticExpression analytic, S context) {
+        if (namedWindow[0] == null) {
+          String name = analytic.getWindowName();
+          if (name != null && !name.isBlank()) {
+            namedWindow[0] = name;
+          }
+        }
+        return namedWindow[0] != null ? null : super.visit(analytic, context);
+      }
+
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(Select select, S context) {
+        return null;
+      }
+
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(ParenthesedSelect select, S context) {
+        return null;
+      }
+    }, null);
+    return namedWindow[0];
+  }
+
+  /**
+   * Clause-scope rejector driven by the shared statement expression walker. The
+   * walker visits a nested query's clauses in turn rather than skipping it, so a
+   * window in a subquery's WHERE, HAVING, GROUP BY, or ON is rejected wherever
+   * the subquery appears, while the nested query's own SELECT list and ORDER BY
+   * keep their window functions for that query to plan. A plain select's ORDER BY
+   * additionally rejects named windows, directly or through an ordering key the
+   * planner binds to a SELECT-list named window, so the rejection no longer
+   * depends on when that select's planning runs.
+   */
+  private static final class ClauseScopeVisitor extends JSqlParserSupport.StatementExpressionVisitor {
+    private Select currentQuery;
+    private JSqlParserSupport.StatementExpressionVisitor.Clause currentClause;
+
+    /** {@inheritDoc} */
+    @Override
+    protected void visitQuery(Select select, Runnable traversal) {
+      Select previous = currentQuery;
+      JSqlParserSupport.StatementExpressionVisitor.Clause previousClause = currentClause;
+      // A nested query's clauses are named by its own traversal; without
+      // clearing the clause, its SELECT list, LIMIT, QUALIFY and WINDOW
+      // definitions would inherit the enclosing clause, for example a window in
+      // a WHERE subquery's SELECT list would be rejected as if it were in the
+      // outer WHERE.
+      currentQuery = select;
+      currentClause = null;
+      try {
+        traversal.run();
+      } finally {
+        currentQuery = previous;
+        currentClause = previousClause;
+      }
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    protected void visitClause(JSqlParserSupport.StatementExpressionVisitor.Clause clause, Runnable traversal) {
+      if (clause == JSqlParserSupport.StatementExpressionVisitor.Clause.ORDER_BY) {
+        rejectNamedWindowOutputReferences(currentQuery);
+      }
+      JSqlParserSupport.StatementExpressionVisitor.Clause previous = currentClause;
+      currentClause = clause;
+      try {
+        traversal.run();
+      } finally {
+        currentClause = previous;
+      }
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public <S> Void visit(AnalyticExpression analytic, S context) {
+      if (analytic != null) {
+        if (isWindowFunction(analytic) && clauseRejectsWindows(currentClause, currentQuery)) {
+          throw SqlExceptions.syntaxFailure(clauseMessage(currentClause) + SqlExceptions.describe(analytic));
+        }
+        if (currentClause == JSqlParserSupport.StatementExpressionVisitor.Clause.ORDER_BY
+            && currentQuery instanceof PlainSelect) {
+          rejectNamedWindow(analytic);
+        }
+      }
+      return super.visit(analytic, context);
+    }
+  }
+
+  /**
+   * Reports whether the analytic expression is a window function, as opposed to
+   * an aggregate with a WITHIN GROUP or FILTER clause, which the planner
+   * classifies with its own diagnostics.
+   *
+   * @param analytic
+   *          analytic expression to inspect, never null
+   * @return true when the expression carries an OVER clause
+   */
+  private static boolean isWindowFunction(AnalyticExpression analytic) {
+    AnalyticType type = analytic.getType();
+    return type == AnalyticType.OVER || type == AnalyticType.WITHIN_GROUP_OVER;
+  }
+
+  /**
+   * Reports whether a window function is disallowed in the clause of the query.
+   *
+   * @param clause
+   *          the clause the window function was found in, or null outside a named
+   *          clause
+   * @param query
+   *          the query scope the clause belongs to, or null at the statement
+   *          boundary
+   * @return true when the clause does not permit window functions
+   */
+  private static boolean clauseRejectsWindows(JSqlParserSupport.StatementExpressionVisitor.Clause clause,
+      Select query) {
+    if (clause == null) {
+      return false;
+    }
+    return switch (clause) {
+      case PREWHERE, WHERE, GROUP_BY, HAVING, JOIN_ON, VALUES_ROWS, TABLE_FUNCTION -> true;
+      case ORDER_BY -> isSetOperationOrder(query);
+    };
+  }
+
+  /**
+   * Reports whether an ORDER BY clause orders a set operation, whose result is
+   * materialized before ordering so no query scope can plan a window. A
+   * ParenthesedSelect wrapping a set operation carries that ORDER BY on itself,
+   * so the wrapped query decides; a parenthesized plain select's ORDER BY is
+   * accepted but not applied until #412 is fixed, so its window functions are
+   * kept rather than rejected.
+   *
+   * @param query
+   *          the query scope owning the ORDER BY, or null at the statement
+   *          boundary
+   * @return true when the ORDER BY sorts a set operation result
+   */
+  private static boolean isSetOperationOrder(Select query) {
+    Select current = query;
+    while (current instanceof ParenthesedSelect parenthesed) {
+      current = parenthesed.getSelect();
+    }
+    return current instanceof SetOperationList;
+  }
+
+  /**
+   * Builds the diagnostic prefix for a window function in a disallowed clause.
+   *
+   * @param clause
+   *          the disallowed clause the window function was found in
+   * @return the diagnostic prefix ending in a separator
+   */
+  private static String clauseMessage(JSqlParserSupport.StatementExpressionVisitor.Clause clause) {
+    return switch (clause) {
+      case ORDER_BY -> "Window functions are not allowed in the ORDER BY clause of a set operation: ";
+      case VALUES_ROWS -> "Window functions are not allowed in the VALUES clause: ";
+      case TABLE_FUNCTION -> "Window functions are not allowed in a table function argument: ";
+      case GROUP_BY -> "Window functions are not allowed in the GROUP BY clause: ";
+      case JOIN_ON -> "Window functions are not allowed in the ON clause: ";
+      default -> "Window functions are not allowed in the " + clause.name() + " clause: ";
+    };
   }
 
   /**
@@ -211,6 +605,26 @@ public final class WindowFunctions {
   }
 
   /**
+   * Rejects references to named windows. A named window is a reference to a
+   * WINDOW clause definition, which the planner does not resolve; evaluating it
+   * would silently drop the definition's partition and ordering. Until that
+   * resolution is implemented, such references are rejected rather than allowed
+   * to produce a silently wrong result.
+   *
+   * @param analytic
+   *          analytic expression to inspect
+   * @throws IllegalArgumentException
+   *           if the expression references a named window; the cause carries
+   *           SQLState 42000
+   */
+  private static void rejectNamedWindow(AnalyticExpression analytic) {
+    String windowName = analytic.getWindowName();
+    if (windowName != null && !windowName.isBlank()) {
+      throw SqlExceptions.syntaxFailure("Named windows are not supported: " + windowName);
+    }
+  }
+
+  /**
    * Register analytic expressions discovered during planning into the provided
    * collector.
    *
@@ -225,6 +639,9 @@ public final class WindowFunctions {
     }
     String name = analytic.getName();
     if (name == null) {
+      return;
+    }
+    if (!collector.claim(analytic)) {
       return;
     }
     String upper = name.toUpperCase(Locale.ROOT);
