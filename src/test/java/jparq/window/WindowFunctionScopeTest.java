@@ -22,11 +22,13 @@ import org.junit.jupiter.params.provider.ValueSource;
  * Verifies the clause scopes of window functions (#350). The SQL standard
  * permits window functions in the SELECT list and in ORDER BY, and forbids them
  * in WHERE, HAVING, GROUP BY, and join ON conditions. Disallowed uses,
- * including uses in set operation branches and in the subqueries of ANY, ALL,
- * and SOME operands, must be rejected during preparation with SQLState 42000,
- * for plain, parameterized, and time-dependent prepared statements alike, and
- * ORDER BY window functions must be supported by planning their expressions
- * together with the SELECT list. Named windows in ORDER BY are rejected while
+ * including uses in set operation branches, in VALUES rows and table function
+ * arguments (#639), and in the subqueries of ANY, ALL, and SOME operands, must
+ * be rejected during preparation with SQLState 42000, for plain, parameterized,
+ * and time-dependent prepared statements alike, and ORDER BY window functions
+ * must be supported by planning their expressions together with the SELECT
+ * list. Named windows in ORDER BY, directly or in an ordering key the planner
+ * binds to a SELECT-list named window, are rejected during preparation while
  * WINDOW clause definitions are not resolved.
  */
 class WindowFunctionScopeTest {
@@ -170,9 +172,38 @@ class WindowFunctionScopeTest {
   }
 
   /**
+   * Reject window functions in VALUES rows and in table function arguments, which
+   * sit outside any query specification's select list and ORDER BY, in top-level
+   * and nested scopes alike (#639).
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsWindowFunctionsInValuesRowsAndTableFunctionArguments(boolean pushdown) throws Exception {
+    assertRejectedAtPreparation(pushdown, "SELECT * FROM (VALUES (ROW_NUMBER() OVER ())) v(x)",
+        "Window functions are not allowed in the VALUES clause");
+    assertRejectedAtPreparation(pushdown, "SELECT * FROM UNNEST(ARRAY[ROW_NUMBER() OVER ()]) t(x)",
+        "Window functions are not allowed in a table function argument");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl FROM mtcars WHERE cyl IN (SELECT x FROM (VALUES (ROW_NUMBER() OVER ())) v(x))",
+        "Window functions are not allowed in the VALUES clause");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl FROM mtcars WHERE cyl IN (SELECT x FROM UNNEST(ARRAY[ROW_NUMBER() OVER ()]) u(x))",
+        "Window functions are not allowed in a table function argument");
+  }
+
+  /**
    * Reject named windows in ORDER BY: the planner does not resolve WINDOW clause
    * definitions, so sorting by a named window would silently return a wrong
-   * order.
+   * order. The rejection runs during preparation, so the parameterized and
+   * time-dependent forms, whose planning is deferred to execution, fail at
+   * prepareStatement instead of only at executeQuery.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -187,12 +218,23 @@ class WindowFunctionScopeTest {
     assertRejectedAtPreparation(pushdown,
         "SELECT cyl FROM mtcars WINDOW w AS (ORDER BY mpg) ORDER BY ROW_NUMBER() OVER w LIMIT 3",
         "Named windows are not supported: w");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl FROM mtcars WHERE cyl > ? WINDOW w AS (ORDER BY mpg) ORDER BY ROW_NUMBER() OVER w LIMIT 3",
+        "Named windows are not supported: w");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl FROM mtcars WHERE CURRENT_DATE IS NOT NULL WINDOW w AS (ORDER BY mpg) ORDER BY ROW_NUMBER() OVER w"
+            + " LIMIT 3",
+        "Named windows are not supported: w");
   }
 
   /**
-   * Reject ordering by an alias that resolves to a SELECT-list named window: the
-   * ORDER BY key is evaluated against the unresolved named-window definition, so
-   * it would silently return a wrong order.
+   * Reject ordering by a key the planner binds to a SELECT-list named window: an
+   * output alias, which takes precedence over input columns, or a positional
+   * reference. The ORDER BY key is evaluated against the unresolved named-window
+   * definition, so it would silently return a wrong order. The rejection runs
+   * during preparation, so the parameterized and time-dependent forms, whose
+   * planning is deferred to execution, fail at prepareStatement instead of only
+   * at executeQuery.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -206,6 +248,16 @@ class WindowFunctionScopeTest {
   void rejectsNamedWindowAliasInOrderBy(boolean pushdown) throws Exception {
     assertRejectedAtPreparation(pushdown,
         "SELECT mpg, ROW_NUMBER() OVER w AS rn FROM mtcars WINDOW w AS (ORDER BY mpg DESC) ORDER BY rn LIMIT 3",
+        "Named windows are not supported: w");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT mpg, ROW_NUMBER() OVER w AS rn FROM mtcars WINDOW w AS (ORDER BY mpg DESC) ORDER BY 2 LIMIT 3",
+        "Named windows are not supported: w");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT model, ROW_NUMBER() OVER w AS rn FROM mtcars WHERE cyl = ? WINDOW w AS (ORDER BY mpg) ORDER BY rn",
+        "Named windows are not supported: w");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT mpg, ROW_NUMBER() OVER w AS rn FROM mtcars WHERE CURRENT_DATE IS NOT NULL WINDOW w AS (ORDER BY mpg DESC)"
+            + " ORDER BY rn LIMIT 3",
         "Named windows are not supported: w");
   }
 
@@ -254,10 +306,9 @@ class WindowFunctionScopeTest {
           "SELECT COUNT(*) FROM mtcars WHERE cyl < ANY (SELECT ROW_NUMBER() OVER () FROM mtcars b)"));
       assertEquals(List.of(32), columns(connection,
           "SELECT COUNT(*) FROM mtcars WHERE cyl IN (SELECT rn FROM (SELECT ROW_NUMBER() OVER () AS rn FROM mtcars) x)"));
-      // A parenthesized plain select is not a set operation, so its ORDER BY
-      // keeps its window function. Only the row count is pinned, because the
-      // outer ordering of a parenthesized select is a pre-existing limitation
-      // (#412).
+      // A parenthesized plain select is not a set operation, so its ORDER BY is
+      // accepted, not rejected. The clause is silently dropped until #412 is
+      // fixed, so only the row count is pinned, not any ordering.
       assertEquals(32, rows(connection, "(SELECT cyl FROM mtcars) ORDER BY ROW_NUMBER() OVER (ORDER BY cyl)"));
     }
     List<String> whereWindows = List.of(

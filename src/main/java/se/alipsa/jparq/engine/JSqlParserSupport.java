@@ -79,9 +79,9 @@ public final class JSqlParserSupport {
 
   /**
    * Visits every clause of a SELECT, naming the WHERE, HAVING, GROUP BY, join ON,
-   * and ORDER BY clauses through {@link StatementExpressionVisitor#visitClause},
-   * including nested sources, CTEs, table-function arguments, and LIMIT, OFFSET,
-   * and FETCH operands.
+   * ORDER BY, VALUES-row, and table-function-argument contexts through
+   * {@link StatementExpressionVisitor#visitClause}, including nested sources,
+   * CTEs, table-function arguments, and LIMIT, OFFSET, and FETCH operands.
    *
    * @param statement
    *          parsed SELECT to traverse
@@ -107,6 +107,24 @@ public final class JSqlParserSupport {
       @Override
       public <S> Void visit(LateralSubSelect select, S context) {
         return select.accept(getSelectVisitor(), context);
+      }
+
+      /**
+       * Routes a FROM-position VALUES through the select visitor, so its rows are
+       * visited as a query scope with a named VALUES_ROWS clause rather than by the
+       * from-item adapter's bare expression walk.
+       *
+       * @param values
+       *          the VALUES from item
+       * @param context
+       *          the visitor context
+       * @param <S>
+       *          the visitor context type
+       * @return null
+       */
+      @Override
+      public <S> Void visit(Values values, S context) {
+        return values.accept(getSelectVisitor(), context);
       }
 
       /** {@inheritDoc} */
@@ -149,16 +167,18 @@ public final class JSqlParserSupport {
       /** {@inheritDoc} */
       @Override
       public <S> Void visit(TableFunction function, S context) {
-        if (function.getFunction() != null) {
-          function.getFunction().accept(getExpressionVisitor(), context);
-        }
-        if (function.getRowsFromFunctions() != null) {
-          for (Function rowsFrom : function.getRowsFromFunctions()) {
-            if (rowsFrom != null) {
-              rowsFrom.accept(getExpressionVisitor(), context);
+        expressions.visitClause(StatementExpressionVisitor.Clause.TABLE_FUNCTION, () -> {
+          if (function.getFunction() != null) {
+            function.getFunction().accept(getExpressionVisitor(), context);
+          }
+          if (function.getRowsFromFunctions() != null) {
+            for (Function rowsFrom : function.getRowsFromFunctions()) {
+              if (rowsFrom != null) {
+                rowsFrom.accept(getExpressionVisitor(), context);
+              }
             }
           }
-        }
+        });
         return null;
       }
     };
@@ -339,7 +359,8 @@ public final class JSqlParserSupport {
       public <S> Void visit(Values values, S context) {
         expressions.visitQuery(values, () -> {
           visitWithItems(values.getWithItemsList(), context);
-          expressions.visitExpressions(values.getExpressions(), context);
+          expressions.visitClause(StatementExpressionVisitor.Clause.VALUES_ROWS,
+              () -> expressions.visitExpressions(values.getExpressions(), context));
         });
         return null;
       }
@@ -454,7 +475,14 @@ public final class JSqlParserSupport {
       /** A join ON condition expression. */
       JOIN_ON,
       /** ORDER BY key expressions. */
-      ORDER_BY
+      ORDER_BY,
+      /**
+       * VALUES row expressions, which sit outside any query specification's select
+       * list.
+       */
+      VALUES_ROWS,
+      /** A table function argument expression in a FROM item. */
+      TABLE_FUNCTION
     }
 
     /** Creates a visitor whose SELECT traversal is connected by the helper. */

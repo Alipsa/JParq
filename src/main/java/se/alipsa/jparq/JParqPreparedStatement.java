@@ -311,12 +311,15 @@ public class JParqPreparedStatement implements PreparedStatement {
     this.namedParameterIndexes = parseResult.namedParameterIndexes();
     this.hasParameters = parameterCount > 0;
     // Preparation validates the statement's clause scopes, including the
-    // rejection of window functions the SQL standard does not permit; the
-    // execution-local plan reuse skips it because the parent statement already
-    // validated the nested scope it came from.
+    // rejection of window functions the SQL standard does not permit. A
+    // reusable plan is only passed for the parameterless nested shapes, so
+    // preparation stays non-null whenever hasParameters or ownsStatement, the
+    // two cases that dereference it below; the parameterless nested shapes skip
+    // preparation because the parent statement already validated the scope they
+    // came from.
     SqlParser.PreparedQuery preparation;
     try {
-      preparation = reusablePlan != null ? null : SqlParser.prepareQuery(originalSql);
+      preparation = reusablePlan != null && !hasParameters ? null : SqlParser.prepareQuery(originalSql);
     } catch (RuntimeException exception) {
       throw SqlExceptions.wrap("Failed to prepare query: " + sql, exception, preparationDiagnostics());
     }
