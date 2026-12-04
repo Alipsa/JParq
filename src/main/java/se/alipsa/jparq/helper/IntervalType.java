@@ -13,6 +13,7 @@ import org.apache.avro.Schema;
 public final class IntervalType {
 
   private static final String PROPERTY = "jparq.logicalType";
+  private static final String IMPLICIT_PRECISION = "jparq.interval.implicitPrecision";
   private static final int BYTE_COUNT = 25;
 
   /** Prevents utility class instantiation. */
@@ -61,7 +62,36 @@ public final class IntervalType {
     if (right == null) {
       return left;
     }
-    return schema(qualifier(left).common(qualifier(right)), Math.max(precision(left), precision(right)));
+    Schema result = schema(qualifier(left).common(qualifier(right)), Math.max(precision(left), precision(right)));
+    if (isImplicitPrecision(left) && isImplicitPrecision(right)) {
+      return implicitPrecision(result);
+    }
+    return result;
+  }
+
+  /**
+   * Marks a declaration whose text precision follows the value's own digits, used
+   * when no fractional precision is declared in the SQL.
+   *
+   * @param schema
+   *          interval column schema
+   * @return the same schema marked as implicitly precise
+   */
+  public static Schema implicitPrecision(Schema schema) {
+    schema.addProp(IMPLICIT_PRECISION, "true");
+    return schema;
+  }
+
+  /**
+   * Reports whether a declaration follows the value's own digits for its text
+   * precision.
+   *
+   * @param schema
+   *          interval schema, possibly nullable
+   * @return whether the text precision is value-derived
+   */
+  public static boolean isImplicitPrecision(Schema schema) {
+    return "true".equals(JdbcTypeMapper.nonNullSchema(schema).getProp(IMPLICIT_PRECISION));
   }
 
   /**
@@ -108,6 +138,8 @@ public final class IntervalType {
   /**
    * Applies a column declaration at an expression or JDBC output boundary.
    * Components are retained exactly; the declaration determines their text form.
+   * A declaration marked with {@link #implicitPrecision(Schema)} never truncates
+   * digits the value itself carries.
    *
    * @param interval
    *          value to expose
@@ -116,11 +148,13 @@ public final class IntervalType {
    * @return interval with the output declaration, reusing an already bound value
    */
   public static TemporalInterval project(TemporalInterval interval, Schema schema) {
-    if (interval.qualifier() == qualifier(schema) && interval.fractionalPrecision() == precision(schema)) {
+    int declared = precision(schema);
+    int textPrecision = isImplicitPrecision(schema) ? Math.max(declared, interval.fractionalPrecision()) : declared;
+    if (interval.qualifier() == qualifier(schema) && interval.fractionalPrecision() == textPrecision) {
       return interval;
     }
     return new TemporalInterval(interval.period(), interval.duration(), interval.isTemporalDifference(),
-        qualifier(schema), precision(schema));
+        qualifier(schema), textPrecision);
   }
 
   /**

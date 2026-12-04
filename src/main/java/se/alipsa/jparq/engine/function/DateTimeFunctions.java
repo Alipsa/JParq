@@ -407,9 +407,31 @@ public final class DateTimeFunctions {
   }
 
   /**
-   * Parses an interval using its structured SQL qualifier, or the legacy unit
-   * field when no qualifier is present. Unqualified literals contain value/unit
-   * pairs in a single string.
+   * Reports the unit declared by an interval expression: the structured SQL
+   * qualifier when present, otherwise the legacy unit field.
+   *
+   * @param expr
+   *          the interval expression, or null
+   * @return the unit text such as {@code DAY} or {@code DAY TO SECOND}, or null
+   *         when no unit is declared
+   */
+  public static String intervalUnit(IntervalExpression expr) {
+    if (expr == null) {
+      return null;
+    }
+    IntervalQualifier qualifier = expr.getIntervalQualifier();
+    return qualifier == null
+        ? expr.getIntervalType()
+        : qualifier.getTrailingField() == null
+            ? qualifier.getLeadingField()
+            : qualifier.getLeadingField() + " TO " + qualifier.getTrailingField();
+  }
+
+  /**
+   * Parses an interval literal using its structured SQL qualifier, or the legacy
+   * unit field when no qualifier is present. Unqualified literals contain
+   * value/unit pairs in a single string. Expression operands are evaluated with
+   * row context by the value evaluator and are rejected here.
    *
    * @param expr
    *          the interval expression
@@ -426,11 +448,7 @@ public final class DateTimeFunctions {
       return TemporalInterval.of(Period.ZERO, Duration.ZERO);
     }
     IntervalQualifier qualifier = expr.getIntervalQualifier();
-    String unit = qualifier == null
-        ? expr.getIntervalType()
-        : qualifier.getTrailingField() == null
-            ? qualifier.getLeadingField()
-            : qualifier.getLeadingField() + " TO " + qualifier.getTrailingField();
+    String unit = intervalUnit(expr);
     if (expr.getExpression() != null) {
       String message = "Unsupported interval expression operand: " + SqlExceptions.describe(expr);
       throw SqlExceptions.unsupportedFeature(message);

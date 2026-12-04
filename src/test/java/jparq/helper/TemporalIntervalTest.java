@@ -2,6 +2,7 @@ package jparq.helper;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -11,6 +12,7 @@ import java.time.Period;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import se.alipsa.jparq.helper.IntervalQualifier;
 import se.alipsa.jparq.helper.TemporalInterval;
 
 /** Tests for {@link TemporalInterval}. */
@@ -52,12 +54,57 @@ class TemporalIntervalTest {
   @CsvSource({
       "year,1,P1Y,PT0S", "years,1,P1Y,PT0S", "month,1,P1M,PT0S", "months,1,P1M,PT0S", "day,1,P1D,PT0S",
       "days,1,P1D,PT0S", "hour,1,P0D,PT1H", "hours,1,P0D,PT1H", "minute,1,P0D,PT1M", "minutes,1,P0D,PT1M",
-      "second,1,P0D,PT1S", "seconds,1,P0D,PT1S", "day to second,1 00:00:00,P0D,PT24H"
+      "second,1,P0D,PT1S", "seconds,1,P0D,PT1S", "day to second,1 00:00:00,P0D,PT24H", "year to month,1-2,P1Y2M,PT0S",
+      "day to hour,1 02,P0D,PT26H", "day to minute,1 02:30,P0D,PT26H30M", "hour to minute,1:30,P0D,PT1H30M",
+      "hour to second,1:30:45,P0D,PT1H30M45S", "minute to second,30:45,P0D,PT30M45S"
   })
   void registeredUnitParsers(String unit, String amount, String period, String duration) {
     assertTrue(TemporalInterval.supportsUnit(unit));
     assertEquals(TemporalInterval.of(Period.parse(period), Duration.parse(duration)),
         TemporalInterval.parse(amount, unit));
+  }
+
+  /**
+   * Checks compound qualifier signs, fractional seconds, and text round-trips.
+   */
+  @Test
+  void compoundQualifierSignsAndRoundTrips() {
+    TemporalInterval yearToMonth = TemporalInterval.parse("-1-2", "YEAR TO MONTH");
+    assertEquals(Period.of(-1, -2, 0), yearToMonth.period());
+    assertEquals("-1-02", yearToMonth.toString());
+    assertEquals(IntervalQualifier.YEAR_TO_MONTH, yearToMonth.qualifier());
+    assertEquals(Duration.ofDays(1).plusHours(2), TemporalInterval.parse("1 02", "DAY TO HOUR").duration());
+    assertEquals(Duration.ofHours(1).plusMinutes(30).plusSeconds(45).plusNanos(500_000_000),
+        TemporalInterval.parse("1:30:45.5", "HOUR TO SECOND").duration());
+    assertEquals(Duration.ofMinutes(30).plusSeconds(45),
+        TemporalInterval.parse("30:45", "MINUTE TO SECOND").duration());
+    assertEquals("1 02", TemporalInterval.parse("1 02", "DAY TO HOUR").toString());
+    assertEquals("1:30", TemporalInterval.parse("1:30", "HOUR TO MINUTE").toString());
+    assertEquals("30:45", TemporalInterval.parse("30:45", "MINUTE TO SECOND").toString());
+    assertEquals("1:30:45.5", TemporalInterval.parse("1:30:45.5", "HOUR TO SECOND").toString());
+    assertThrows(IllegalArgumentException.class, () -> TemporalInterval.parse("1-2-3", "YEAR TO MONTH"));
+    assertThrows(IllegalArgumentException.class, () -> TemporalInterval.parse("25:30", "HOUR TO MINUTE"));
+    assertThrows(IllegalArgumentException.class, () -> TemporalInterval.parse("1:30.5", "HOUR TO MINUTE"));
+    assertThrows(ArithmeticException.class, () -> TemporalInterval.parse("99999999999999999999 02", "DAY TO HOUR"));
+  }
+
+  /**
+   * Builds intervals of a declared single unit from numeric amounts.
+   */
+  @Test
+  void ofAmountUsesTheDeclaredUnit() {
+    assertEquals(Period.ofYears(2), TemporalInterval.ofAmount(BigDecimal.valueOf(2), IntervalQualifier.YEAR).period());
+    assertEquals(IntervalQualifier.YEAR,
+        TemporalInterval.ofAmount(BigDecimal.valueOf(2), IntervalQualifier.YEAR).qualifier());
+    assertEquals(Duration.ofHours(1).plusMinutes(30),
+        TemporalInterval.ofAmount(new BigDecimal("1.5"), IntervalQualifier.HOUR).duration());
+    assertEquals(Duration.ofSeconds(1, 500_000_000),
+        TemporalInterval.ofAmount(new BigDecimal("1.5"), IntervalQualifier.SECOND).duration());
+    assertEquals(Period.ofDays(-3), TemporalInterval.ofAmount(BigDecimal.valueOf(-3), IntervalQualifier.DAY).period());
+    assertThrows(IllegalArgumentException.class,
+        () -> TemporalInterval.ofAmount(new BigDecimal("1.5"), IntervalQualifier.DAY));
+    assertThrows(IllegalArgumentException.class,
+        () -> TemporalInterval.ofAmount(BigDecimal.ONE, IntervalQualifier.YEAR_TO_MONTH));
   }
 
   @Test
@@ -99,8 +146,14 @@ class TemporalIntervalTest {
     assertTrue(TemporalInterval.supportsUnit("DaY"));
     assertTrue(TemporalInterval.supportsUnit("seconds"));
     assertTrue(TemporalInterval.supportsUnit("DAY TO SECOND"));
+    assertTrue(TemporalInterval.supportsUnit("YEAR TO MONTH"));
+    assertTrue(TemporalInterval.supportsUnit("DAY TO HOUR"));
+    assertTrue(TemporalInterval.supportsUnit("DAY TO MINUTE"));
+    assertTrue(TemporalInterval.supportsUnit("HOUR TO MINUTE"));
+    assertTrue(TemporalInterval.supportsUnit("HOUR TO SECOND"));
+    assertTrue(TemporalInterval.supportsUnit("MINUTE TO SECOND"));
     assertFalse(TemporalInterval.supportsUnit("WEEK"));
-    assertFalse(TemporalInterval.supportsUnit("YEAR TO MONTH"));
+    assertFalse(TemporalInterval.supportsUnit("QUARTER TO YEAR"));
     assertFalse(TemporalInterval.supportsUnit(null));
   }
 

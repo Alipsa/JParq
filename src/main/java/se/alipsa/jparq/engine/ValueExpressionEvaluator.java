@@ -2,11 +2,13 @@ package se.alipsa.jparq.engine;
 
 import static se.alipsa.jparq.engine.SqlExceptions.syntaxFailure;
 
+import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.sql.Date;
 import java.sql.JDBCType;
+import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.Time;
 import java.sql.Timestamp;
@@ -67,6 +69,7 @@ import se.alipsa.jparq.engine.function.FunctionSupport;
 import se.alipsa.jparq.engine.function.JsonFunctions;
 import se.alipsa.jparq.engine.function.StringFunctions;
 import se.alipsa.jparq.engine.window.WindowState;
+import se.alipsa.jparq.helper.IntervalQualifier;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
 import se.alipsa.jparq.helper.LiteralConverter;
 import se.alipsa.jparq.helper.TemporalInterval;
@@ -435,6 +438,60 @@ public final class ValueExpressionEvaluator {
         }, select -> subqueryExecutor == null ? null : subqueryExecutor.projectionSchema(select)))).orElse(null);
   }
 
+  /**
+   * Evaluates an interval value expression: the operand is evaluated against the
+   * current row and interpreted in the declared single-field unit.
+   *
+   * @param interval
+   *          the interval expression with an expression operand
+   * @param record
+   *          the current input row
+   * @return the interval value, or null for a null operand
+   * @throws IllegalArgumentException
+   *           carrying SQLState 0A000 when the declared unit is unsupported or
+   *           compound, SQLState 22018 when the operand is not numeric, SQLState
+   *           22003 when the amount cannot be represented, and SQLState 22007
+   *           when a fractional amount is given for YEAR, MONTH, or DAY
+   */
+  private Object evaluateIntervalExpression(IntervalExpression interval, GenericRecord record) {
+    Expression operand = interval.getExpression();
+    IntervalExpression unitCarrier = interval;
+    while (operand instanceof IntervalExpression nested) {
+      unitCarrier = nested;
+      operand = nested.getExpression();
+    }
+    if (operand instanceof Function function && "INTERVAL".equalsIgnoreCase(function.getName())
+        && function.getParameters() != null && !function.getParameters().isEmpty()) {
+      operand = function.getParameters().getFirst();
+    }
+    String unit = DateTimeFunctions.intervalUnit(unitCarrier);
+    if (unit == null || !TemporalInterval.supportsUnit(unit)) {
+      throw SqlExceptions.unsupportedFeature("Unsupported interval unit: " + unit);
+    }
+    IntervalQualifier qualifier = IntervalQualifier.fromUnit(unit);
+    if (qualifier.leading() != qualifier.trailing()) {
+      String message = "Unsupported interval expression operand: " + SqlExceptions.describe(interval);
+      throw SqlExceptions.unsupportedFeature(message);
+    }
+    Object value = evalInternal(operand, record);
+    if (value == null) {
+      return null;
+    }
+    BigDecimal amount = NumericCasts.toBigDecimal(value);
+    try {
+      TemporalInterval result = TemporalInterval.ofAmount(amount, qualifier);
+      net.sf.jsqlparser.expression.IntervalQualifier declared = unitCarrier.getIntervalQualifier();
+      Integer precision = declared == null ? null : declared.getFractionalSecondsPrecision();
+      return precision == null ? result : result.withFractionalPrecision(precision);
+    } catch (ArithmeticException | IllegalArgumentException failure) {
+      String message = "Invalid INTERVAL value: " + SqlExceptions.diagnosticValue(value) + ": " + failure.getMessage();
+      SQLException classified = failure instanceof ArithmeticException
+          ? new SQLDataException(message, "22003", failure)
+          : new SQLDataException(message, "22007", failure);
+      throw new IllegalArgumentException(message, classified);
+    }
+  }
+
   private Object evalUnconverted(Expression expression, GenericRecord record) {
     if (expression instanceof ParenthesedExpressionList<?> pel) {
       int n = pel.size();
@@ -500,7 +557,10 @@ public final class ValueExpressionEvaluator {
       return numericBranch(extract, DateTimeFunctions.extract(extract.getName(), value), "EXTRACT");
     }
     if (expression instanceof IntervalExpression interval) {
-      return DateTimeFunctions.toInterval(interval);
+      if (interval.getExpression() == null) {
+        return DateTimeFunctions.toInterval(interval);
+      }
+      return evaluateIntervalExpression(interval, record);
     }
     if (expression instanceof TrimFunction trim) {
       return functionSupport.evaluate(trim, record);
@@ -525,6 +585,12 @@ public final class ValueExpressionEvaluator {
       return evaluateConvert(convert, record);
     }
     if (expression instanceof Function func) {
+      if (func.getName() != null && "INTERVAL".equalsIgnoreCase(func.getName())) {
+        // jsqlparser renders INTERVAL (expression) with a non-interval unit as
+        // a bare function, so the unit can never be resolved.
+        String message = "Unsupported interval expression operand: " + SqlExceptions.describe(func);
+        throw SqlExceptions.unsupportedFeature(message);
+      }
       if (ExpressionBranches.isCoalesce(func)) {
         Schema declaration = valueSchema(func);
         if (declaration != null && TemporalOperands.timestampResult(declaration)) {

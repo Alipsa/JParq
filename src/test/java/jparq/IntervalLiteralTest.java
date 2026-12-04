@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -83,6 +84,132 @@ class IntervalLiteralTest {
   }
 
   /**
+   * Supports the standard multi-field qualifiers in literals and temporal
+   * arithmetic, with the sign applying to the whole value.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void multiFieldQualifiers() throws Exception {
+    assertEquals(TemporalInterval.of(Period.of(1, 2, 0), Duration.ZERO), query("INTERVAL '1-2' YEAR TO MONTH"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofDays(1).plusHours(2)),
+        query("INTERVAL '1 02' DAY TO HOUR"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofDays(1).plusHours(2).plusMinutes(30)),
+        query("INTERVAL '1 02:30' DAY TO MINUTE"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofHours(1).plusMinutes(30)),
+        query("INTERVAL '1:30' HOUR TO MINUTE"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofHours(1).plusMinutes(30).plusSeconds(45)),
+        query("INTERVAL '1:30:45' HOUR TO SECOND"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMinutes(30).plusSeconds(45)),
+        query("INTERVAL '30:45' MINUTE TO SECOND"));
+    assertEquals(Timestamp.valueOf("2022-11-30 00:00:00"),
+        query("TIMESTAMP '2024-01-31 00:00:00' + INTERVAL '-1-2' YEAR TO MONTH"));
+    assertEquals(Timestamp.valueOf("2024-01-02 02:00:00"),
+        query("TIMESTAMP '2024-01-01 00:00:00' + INTERVAL '1 02' DAY TO HOUR"));
+    assertEquals(Timestamp.valueOf("2024-01-02 02:30:00"),
+        query("TIMESTAMP '2024-01-01 00:00:00' + INTERVAL '1 02:30' DAY TO MINUTE"));
+    assertEquals(Timestamp.valueOf("2024-01-01 01:30:00"),
+        query("TIMESTAMP '2024-01-01 00:00:00' + INTERVAL '1:30' HOUR TO MINUTE"));
+    assertEquals(Timestamp.valueOf("2024-01-01 01:30:45"),
+        query("TIMESTAMP '2024-01-01 00:00:00' + INTERVAL '1:30:45' HOUR TO SECOND"));
+    assertEquals(Timestamp.valueOf("2024-01-01 00:30:45"),
+        query("TIMESTAMP '2024-01-01 00:00:00' + INTERVAL '30:45' MINUTE TO SECOND"));
+    assertEquals(Timestamp.valueOf("2023-12-30 22:00:00"),
+        query("TIMESTAMP '2024-01-01 00:00:00' - INTERVAL '1 02' DAY TO HOUR"));
+  }
+
+  /**
+   * Classifies malformed multi-field values as data errors.
+   *
+   * @param expression
+   *          the invalid interval
+   * @throws Exception
+   *           if the assertion cannot execute
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "INTERVAL '1-2-3' YEAR TO MONTH", "INTERVAL '1 02:30' DAY TO HOUR", "INTERVAL '1:30:45' HOUR TO MINUTE",
+      "INTERVAL '25:30' HOUR TO MINUTE", "INTERVAL '1:60' HOUR TO MINUTE", "INTERVAL '1:30.5' HOUR TO MINUTE",
+      "INTERVAL '60:45' MINUTE TO SECOND", "INTERVAL '1 02' HOUR TO MINUTE"
+  })
+  void invalidMultiFieldQualifiers(String expression) throws Exception {
+    SQLDataException failure = assertThrows(SQLDataException.class, () -> query(expression));
+    assertEquals("22007", failure.getSQLState());
+    assertNotNull(failure.getCause());
+  }
+
+  /**
+   * Classifies overflowing multi-field day values as range errors.
+   *
+   * @param expression
+   *          the overflowing interval
+   * @throws Exception
+   *           if the assertion cannot execute
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "INTERVAL '99999999999999999999 02' DAY TO HOUR", "INTERVAL '9223372036854775808 00' DAY TO MINUTE"
+  })
+  void overflowMultiFieldQualifiers(String expression) throws Exception {
+    SQLDataException failure = assertThrows(SQLDataException.class, () -> query(expression));
+    assertEquals("22003", failure.getSQLState());
+    assertNotNull(failure.getCause());
+  }
+
+  /**
+   * Supports INTERVAL (expression) unit by evaluating the operand against the row
+   * and interpreting it in the declared unit.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void expressionValuedIntervals() throws Exception {
+    assertEquals(TemporalInterval.of(Period.ofDays(2), Duration.ZERO), query("INTERVAL (1+1) DAY"));
+    assertEquals(TemporalInterval.of(Period.ofYears(3), Duration.ZERO), query("INTERVAL (3) YEAR"));
+    assertEquals(TemporalInterval.of(Period.ofMonths(5), Duration.ZERO), query("INTERVAL (5) MONTH"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMinutes(90)), query("INTERVAL (90) MINUTE"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMillis(1500)), query("INTERVAL (1.5) SECOND"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofHours(1).plusMinutes(30)), query("INTERVAL (1.5) HOUR"));
+    assertEquals("1.5", query("INTERVAL (1.5) SECOND").toString());
+    assertNull(query("CASE WHEN 1 = 1 THEN INTERVAL (NULL) DAY END"));
+    assertEquals(Timestamp.valueOf("2024-01-05 00:00:00"), query("TIMESTAMP '2024-01-01 00:00:00' + INTERVAL (4) DAY"));
+    assertEquals(Timestamp.valueOf("2024-01-05 00:00:00"),
+        query("(SELECT d + INTERVAL (c + 1) DAY FROM (VALUES (TIMESTAMP '2024-01-01 00:00:00', 3)) t(d, c))"));
+    assertEquals(Timestamp.valueOf("2024-01-05 00:00:00"),
+        query("(SELECT d + INTERVAL c DAY FROM (VALUES (TIMESTAMP '2024-01-01 00:00:00', 4)) t(d, c))"));
+    assertEquals(Timestamp.valueOf("2024-01-03 00:00:00"),
+        query("(SELECT d + INTERVAL (1+1) DAY FROM (VALUES (TIMESTAMP '2024-01-01 00:00:00')) t(d))"));
+    assertEquals(Timestamp.valueOf("2024-01-03 00:00:00"),
+        query("(SELECT TIMESTAMP '2024-01-01 00:00:00' + INTERVAL (1+1) DAY)"));
+    SQLDataException fractional = assertThrows(SQLDataException.class, () -> query("INTERVAL (1.5) DAY"));
+    assertEquals("22007", fractional.getSQLState());
+    SQLDataException notNumeric = assertThrows(SQLDataException.class, () -> query("INTERVAL ('abc') DAY"));
+    assertEquals("22018", notNumeric.getSQLState());
+  }
+
+  /**
+   * Retains expression-operand fractional digits through nested boundaries.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void expressionOperandTextRetention() throws Exception {
+    String projection = "SELECT INTERVAL (1.5) SECOND AS x";
+    for (String sql : List.of(projection, "SELECT x FROM (" + projection + ") q",
+        "WITH q AS (" + projection + ") SELECT x FROM q", "SELECT CAST(x AS VARCHAR) FROM (" + projection + ") q")) {
+      try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        assertTrue(result.next(), sql);
+        assertEquals("1.5", result.getString(1), sql);
+      }
+    }
+  }
+
+  /**
    * Checks that qualifier precision does not become part of the unit name.
    *
    * @throws Exception
@@ -132,8 +259,8 @@ class IntervalLiteralTest {
    */
   @ParameterizedTest
   @ValueSource(strings = {
-      "INTERVAL '1-2' YEAR TO MONTH", "INTERVAL '1' WEEK", "INTERVAL (1+1) DAY", "(SELECT INTERVAL '1' WEEK)",
-      "DATE '2024-01-01' + INTERVAL '1' WEEK", "INTERVAL '1 week'", "INTERVAL '1 weeks'", "(SELECT INTERVAL '1 week')"
+      "INTERVAL '1' WEEK", "(SELECT INTERVAL '1' WEEK)", "DATE '2024-01-01' + INTERVAL '1' WEEK", "INTERVAL '1 week'",
+      "INTERVAL '1 weeks'", "(SELECT INTERVAL '1 week')", "INTERVAL (1+1) HOUR TO MINUTE", "INTERVAL (1+1) WEEK"
   })
   void unsupportedIntervalFeatures(String expression) throws Exception {
     SQLFeatureNotSupportedException failure = assertThrows(SQLFeatureNotSupportedException.class,

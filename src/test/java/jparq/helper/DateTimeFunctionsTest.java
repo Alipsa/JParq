@@ -13,6 +13,7 @@ import java.util.Locale;
 import java.util.TimeZone;
 import net.sf.jsqlparser.expression.CastExpression;
 import net.sf.jsqlparser.expression.IntervalExpression;
+import net.sf.jsqlparser.expression.IntervalQualifier;
 import net.sf.jsqlparser.expression.TimeKeyExpression;
 import net.sf.jsqlparser.statement.create.table.ColDataType;
 import org.junit.jupiter.api.AfterEach;
@@ -141,6 +142,23 @@ public class DateTimeFunctionsTest {
     TemporalInterval interval = DateTimeFunctions.toInterval(null);
     assertEquals(Period.ZERO, interval.period());
     assertEquals(Duration.ZERO, interval.duration());
+  }
+
+  @Test
+  void testIntervalUnit() {
+    assertNull(DateTimeFunctions.intervalUnit(null));
+
+    IntervalExpression legacy = new IntervalExpression();
+    legacy.setIntervalType("HOUR");
+    assertEquals("HOUR", DateTimeFunctions.intervalUnit(legacy));
+
+    IntervalExpression single = new IntervalExpression();
+    single.setIntervalQualifier(new IntervalQualifier("MINUTE", null, null, null));
+    assertEquals("MINUTE", DateTimeFunctions.intervalUnit(single));
+
+    IntervalExpression compound = new IntervalExpression();
+    compound.setIntervalQualifier(new IntervalQualifier("DAY", null, "SECOND", 3));
+    assertEquals("DAY TO SECOND", DateTimeFunctions.intervalUnit(compound));
   }
 
   @Test
