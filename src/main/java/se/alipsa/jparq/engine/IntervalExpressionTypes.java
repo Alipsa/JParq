@@ -138,7 +138,7 @@ public final class IntervalExpressionTypes {
     }
     if (value instanceof IntervalExpression literal) {
       if (literal.getExpression() != null) {
-        return expressionOperandSchema(literal);
+        return expressionOperandSchema(literal, columns);
       }
       TemporalInterval interval = DateTimeFunctions.toInterval(literal);
       return IntervalType.schema(interval.qualifier(), interval.fractionalPrecision());
@@ -180,30 +180,25 @@ public final class IntervalExpressionTypes {
    *
    * @param literal
    *          the interval expression with an expression operand
+   * @param columns
+   *          input column resolver
    * @return the declared unit's interval schema
    * @throws IllegalArgumentException
    *           carrying SQLState 0A000 when the declared unit is unsupported or
-   *           compound
+   *           compound, or SQLState 42000 when the operand's declared type is
+   *           known to be non-numeric
    */
-  private static Schema expressionOperandSchema(IntervalExpression literal) {
-    IntervalExpression unitCarrier = literal;
-    Expression operand = literal.getExpression();
-    while (operand instanceof IntervalExpression nested) {
-      unitCarrier = nested;
-      operand = nested.getExpression();
+  private static Schema expressionOperandSchema(IntervalExpression literal, Function<Column, Schema> columns) {
+    DateTimeFunctions.IntervalOperand operand = DateTimeFunctions.intervalOperand(literal);
+    if (operand.operand() instanceof Column column) {
+      Schema columnSchema = columns.apply(column);
+      if (columnSchema != null && NumericExpressionTypes.numeric(columnSchema) == null) {
+        throw SqlExceptions
+            .syntaxFailure("INTERVAL value expression requires a numeric operand: " + SqlExceptions.describe(column));
+      }
     }
-    String unit = DateTimeFunctions.intervalUnit(unitCarrier);
-    if (unit == null || !TemporalInterval.supportsUnit(unit)) {
-      throw SqlExceptions.unsupportedFeature("Unsupported interval unit: " + unit);
-    }
-    IntervalQualifier qualifier = IntervalQualifier.fromUnit(unit);
-    if (qualifier.leading() != qualifier.trailing()) {
-      String message = "Unsupported interval expression operand: " + SqlExceptions.describe(literal);
-      throw SqlExceptions.unsupportedFeature(message);
-    }
-    net.sf.jsqlparser.expression.IntervalQualifier declared = unitCarrier.getIntervalQualifier();
-    Integer precision = declared == null ? null : declared.getFractionalSecondsPrecision();
-    Schema result = IntervalType.schema(qualifier, precision == null ? 0 : precision);
+    Integer precision = operand.declaredPrecision();
+    Schema result = IntervalType.schema(operand.qualifier(), precision == null ? 0 : precision);
     return precision == null ? IntervalType.implicitPrecision(result) : result;
   }
 

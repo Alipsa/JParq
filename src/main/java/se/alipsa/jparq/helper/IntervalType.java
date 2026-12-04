@@ -63,7 +63,7 @@ public final class IntervalType {
       return left;
     }
     Schema result = schema(qualifier(left).common(qualifier(right)), Math.max(precision(left), precision(right)));
-    if (isImplicitPrecision(left) && isImplicitPrecision(right)) {
+    if (isImplicitPrecision(left) || isImplicitPrecision(right)) {
       return implicitPrecision(result);
     }
     return result;

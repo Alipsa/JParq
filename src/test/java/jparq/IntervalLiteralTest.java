@@ -14,6 +14,7 @@ import java.sql.DriverManager;
 import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLSyntaxErrorException;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Period;
@@ -103,6 +104,10 @@ class IntervalLiteralTest {
         query("INTERVAL '1:30:45' HOUR TO SECOND"));
     assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMinutes(30).plusSeconds(45)),
         query("INTERVAL '30:45' MINUTE TO SECOND"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofHours(25).plusMinutes(30)),
+        query("INTERVAL '25:30' HOUR TO MINUTE"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofHours(30)), query("INTERVAL '30:00:00' HOUR TO SECOND"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMinutes(90)), query("INTERVAL '90:00' MINUTE TO SECOND"));
     assertEquals(Timestamp.valueOf("2022-11-30 00:00:00"),
         query("TIMESTAMP '2024-01-31 00:00:00' + INTERVAL '-1-2' YEAR TO MONTH"));
     assertEquals(Timestamp.valueOf("2024-01-02 02:00:00"),
@@ -129,9 +134,10 @@ class IntervalLiteralTest {
    */
   @ParameterizedTest
   @ValueSource(strings = {
-      "INTERVAL '1-2-3' YEAR TO MONTH", "INTERVAL '1 02:30' DAY TO HOUR", "INTERVAL '1:30:45' HOUR TO MINUTE",
-      "INTERVAL '25:30' HOUR TO MINUTE", "INTERVAL '1:60' HOUR TO MINUTE", "INTERVAL '1:30.5' HOUR TO MINUTE",
-      "INTERVAL '60:45' MINUTE TO SECOND", "INTERVAL '1 02' HOUR TO MINUTE"
+      "INTERVAL '1-2-3' YEAR TO MONTH", "INTERVAL '1-12' YEAR TO MONTH", "INTERVAL '1-14' YEAR TO MONTH",
+      "INTERVAL '1 02:30' DAY TO HOUR", "INTERVAL '1:30:45' HOUR TO MINUTE", "INTERVAL '1:60' HOUR TO MINUTE",
+      "INTERVAL '1:30.5' HOUR TO MINUTE", "INTERVAL '1:30:45.1234567891' HOUR TO SECOND",
+      "INTERVAL '1 02' HOUR TO MINUTE"
   })
   void invalidMultiFieldQualifiers(String expression) throws Exception {
     SQLDataException failure = assertThrows(SQLDataException.class, () -> query(expression));
@@ -171,8 +177,12 @@ class IntervalLiteralTest {
     assertEquals(TemporalInterval.of(Period.ofMonths(5), Duration.ZERO), query("INTERVAL (5) MONTH"));
     assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMinutes(90)), query("INTERVAL (90) MINUTE"));
     assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMillis(1500)), query("INTERVAL (1.5) SECOND"));
-    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofHours(1).plusMinutes(30)), query("INTERVAL (1.5) HOUR"));
     assertEquals("1.5", query("INTERVAL (1.5) SECOND").toString());
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMillis(1500)), query("INTERVAL (1.5000000000) SECOND"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMillis(1500)),
+        query("INTERVAL (CAST(1.5 AS DECIMAL(20,10))) SECOND"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMillis(300)),
+        query("INTERVAL (CAST(0.1 AS DOUBLE) + CAST(0.2 AS DOUBLE)) SECOND"));
     assertNull(query("CASE WHEN 1 = 1 THEN INTERVAL (NULL) DAY END"));
     assertEquals(Timestamp.valueOf("2024-01-05 00:00:00"), query("TIMESTAMP '2024-01-01 00:00:00' + INTERVAL (4) DAY"));
     assertEquals(Timestamp.valueOf("2024-01-05 00:00:00"),
@@ -183,10 +193,24 @@ class IntervalLiteralTest {
         query("(SELECT d + INTERVAL (1+1) DAY FROM (VALUES (TIMESTAMP '2024-01-01 00:00:00')) t(d))"));
     assertEquals(Timestamp.valueOf("2024-01-03 00:00:00"),
         query("(SELECT TIMESTAMP '2024-01-01 00:00:00' + INTERVAL (1+1) DAY)"));
-    SQLDataException fractional = assertThrows(SQLDataException.class, () -> query("INTERVAL (1.5) DAY"));
-    assertEquals("22007", fractional.getSQLState());
-    SQLDataException notNumeric = assertThrows(SQLDataException.class, () -> query("INTERVAL ('abc') DAY"));
-    assertEquals("22018", notNumeric.getSQLState());
+    SQLDataException fractionalDay = assertThrows(SQLDataException.class, () -> query("INTERVAL (1.5) DAY"));
+    assertEquals("22007", fractionalDay.getSQLState());
+    SQLDataException fractionalHour = assertThrows(SQLDataException.class, () -> query("INTERVAL (1.5) HOUR"));
+    assertEquals("22007", fractionalHour.getSQLState());
+    SQLDataException fractionalMinute = assertThrows(SQLDataException.class, () -> query("INTERVAL (1.5) MINUTE"));
+    assertEquals("22007", fractionalMinute.getSQLState());
+    SQLSyntaxErrorException notNumeric = assertThrows(SQLSyntaxErrorException.class,
+        () -> query("INTERVAL ('abc') DAY"));
+    assertEquals("42000", notNumeric.getSQLState());
+    SQLSyntaxErrorException booleanOperand = assertThrows(SQLSyntaxErrorException.class,
+        () -> query("INTERVAL (TRUE) DAY"));
+    assertEquals("42000", booleanOperand.getSQLState());
+    SQLSyntaxErrorException intervalOperand = assertThrows(SQLSyntaxErrorException.class,
+        () -> query("INTERVAL (INTERVAL '2' YEAR) DAY"));
+    assertEquals("42000", intervalOperand.getSQLState());
+    SQLSyntaxErrorException multipleOperands = assertThrows(SQLSyntaxErrorException.class,
+        () -> query("INTERVAL (1, 2) DAY"));
+    assertEquals("42000", multipleOperands.getSQLState());
   }
 
   /**
@@ -205,6 +229,36 @@ class IntervalLiteralTest {
           var result = statement.executeQuery(sql)) {
         assertTrue(result.next(), sql);
         assertEquals("1.5", result.getString(1), sql);
+      }
+    }
+  }
+
+  /**
+   * Retains implicit-precision text of expression-operand intervals through
+   * arithmetic, null handling, conditional branches, and result set boundaries.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void expressionOperandPrecisionSurvivesCombinations() throws Exception {
+    String[][] combinations = new String[][]{
+        {
+            "SELECT INTERVAL (1.5) SECOND + INTERVAL '1' SECOND", "2.5"
+        }, {
+            "SELECT COALESCE(INTERVAL (1.5) SECOND, INTERVAL '0' SECOND)", "1.5"
+        }, {
+            "SELECT CASE WHEN 1 = 1 THEN INTERVAL (1.5) SECOND ELSE INTERVAL '0' SECOND END", "1.5"
+        }, {
+            "SELECT x FROM (SELECT INTERVAL (1.5) SECOND x UNION ALL SELECT INTERVAL '0' SECOND) q", "1.5"
+        }
+    };
+    for (String[] combination : combinations) {
+      try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(combination[0])) {
+        assertTrue(result.next(), combination[0]);
+        assertEquals(combination[1], result.getString(1), combination[0]);
       }
     }
   }

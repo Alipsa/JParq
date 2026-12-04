@@ -69,7 +69,6 @@ import se.alipsa.jparq.engine.function.FunctionSupport;
 import se.alipsa.jparq.engine.function.JsonFunctions;
 import se.alipsa.jparq.engine.function.StringFunctions;
 import se.alipsa.jparq.engine.window.WindowState;
-import se.alipsa.jparq.helper.IntervalQualifier;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
 import se.alipsa.jparq.helper.LiteralConverter;
 import se.alipsa.jparq.helper.TemporalInterval;
@@ -449,39 +448,22 @@ public final class ValueExpressionEvaluator {
    * @return the interval value, or null for a null operand
    * @throws IllegalArgumentException
    *           carrying SQLState 0A000 when the declared unit is unsupported or
-   *           compound, SQLState 22018 when the operand is not numeric, SQLState
-   *           22003 when the amount cannot be represented, and SQLState 22007
-   *           when a fractional amount is given for YEAR, MONTH, or DAY
+   *           compound, SQLState 42000 when the operand is a known nonnumeric
+   *           expression, SQLState 22018 when the evaluated operand is not
+   *           numeric, SQLState 22003 when the amount cannot be represented or an
+   *           approximate operand is not finite, and SQLState 22007 when a
+   *           fractional amount is given for a whole-number field
    */
   private Object evaluateIntervalExpression(IntervalExpression interval, GenericRecord record) {
-    Expression operand = interval.getExpression();
-    IntervalExpression unitCarrier = interval;
-    while (operand instanceof IntervalExpression nested) {
-      unitCarrier = nested;
-      operand = nested.getExpression();
-    }
-    if (operand instanceof Function function && "INTERVAL".equalsIgnoreCase(function.getName())
-        && function.getParameters() != null && !function.getParameters().isEmpty()) {
-      operand = function.getParameters().getFirst();
-    }
-    String unit = DateTimeFunctions.intervalUnit(unitCarrier);
-    if (unit == null || !TemporalInterval.supportsUnit(unit)) {
-      throw SqlExceptions.unsupportedFeature("Unsupported interval unit: " + unit);
-    }
-    IntervalQualifier qualifier = IntervalQualifier.fromUnit(unit);
-    if (qualifier.leading() != qualifier.trailing()) {
-      String message = "Unsupported interval expression operand: " + SqlExceptions.describe(interval);
-      throw SqlExceptions.unsupportedFeature(message);
-    }
-    Object value = evalInternal(operand, record);
+    DateTimeFunctions.IntervalOperand operand = DateTimeFunctions.intervalOperand(interval);
+    Object value = evalInternal(operand.operand(), record);
     if (value == null) {
       return null;
     }
-    BigDecimal amount = NumericCasts.toBigDecimal(value);
+    BigDecimal amount = operandAmount(value);
     try {
-      TemporalInterval result = TemporalInterval.ofAmount(amount, qualifier);
-      net.sf.jsqlparser.expression.IntervalQualifier declared = unitCarrier.getIntervalQualifier();
-      Integer precision = declared == null ? null : declared.getFractionalSecondsPrecision();
+      TemporalInterval result = TemporalInterval.ofAmount(amount, operand.qualifier());
+      Integer precision = operand.declaredPrecision();
       return precision == null ? result : result.withFractionalPrecision(precision);
     } catch (ArithmeticException | IllegalArgumentException failure) {
       String message = "Invalid INTERVAL value: " + SqlExceptions.diagnosticValue(value) + ": " + failure.getMessage();
@@ -490,6 +472,36 @@ public final class ValueExpressionEvaluator {
           : new SQLDataException(message, "22007", failure);
       throw new IllegalArgumentException(message, classified);
     }
+  }
+
+  /**
+   * Converts the evaluated operand to a numeric amount. Approximate values are
+   * rounded to nanosecond precision, since binary noise in a double must not make
+   * an otherwise representable amount fail; other non-numeric values are
+   * rejected.
+   *
+   * @param value
+   *          the evaluated operand, not null
+   * @return the numeric amount
+   * @throws IllegalArgumentException
+   *           carrying SQLState 22003 when a double or float is not finite, or
+   *           SQLState 22018 when the value is not numeric
+   */
+  private static BigDecimal operandAmount(Object value) {
+    if (value instanceof Double doubleValue && !Double.isFinite(doubleValue)
+        || value instanceof Float floatValue && !Float.isFinite(floatValue)) {
+      String message = "Invalid INTERVAL value: " + SqlExceptions.diagnosticValue(value) + ": value is not finite";
+      throw new IllegalArgumentException(message, new SQLDataException(message, "22003", null));
+    }
+    if (!(value instanceof Number)) {
+      String message = "Invalid INTERVAL value: " + SqlExceptions.diagnosticValue(value) + ": operand is not numeric";
+      throw new IllegalArgumentException(message, new SQLDataException(message, "22018", null));
+    }
+    BigDecimal amount = NumericCasts.toBigDecimal(value);
+    if (value instanceof Double || value instanceof Float) {
+      amount = amount.setScale(9, RoundingMode.HALF_UP);
+    }
+    return amount;
   }
 
   private Object evalUnconverted(Expression expression, GenericRecord record) {

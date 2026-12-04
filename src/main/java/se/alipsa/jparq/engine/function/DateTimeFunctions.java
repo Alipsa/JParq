@@ -34,10 +34,18 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TimeZone;
+import net.sf.jsqlparser.expression.BooleanValue;
 import net.sf.jsqlparser.expression.CastExpression;
+import net.sf.jsqlparser.expression.DateTimeLiteralExpression;
+import net.sf.jsqlparser.expression.DateValue;
+import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.expression.Function;
 import net.sf.jsqlparser.expression.IntervalExpression;
 import net.sf.jsqlparser.expression.IntervalQualifier;
+import net.sf.jsqlparser.expression.StringValue;
 import net.sf.jsqlparser.expression.TimeKeyExpression;
+import net.sf.jsqlparser.expression.TimeValue;
+import net.sf.jsqlparser.expression.TimestampValue;
 import net.sf.jsqlparser.statement.create.table.ColDataType;
 import se.alipsa.jparq.engine.BooleanCasts;
 import se.alipsa.jparq.engine.DecimalCasts;
@@ -425,6 +433,67 @@ public final class DateTimeFunctions {
         : qualifier.getTrailingField() == null
             ? qualifier.getLeadingField()
             : qualifier.getLeadingField() + " TO " + qualifier.getTrailingField();
+  }
+
+  /**
+   * The declared unit and real operand of an interval value expression.
+   *
+   * @param qualifier
+   *          the declared single-field unit
+   * @param declaredPrecision
+   *          explicitly declared fractional-second digits, or null when absent
+   * @param operand
+   *          the expression evaluated against the row to produce the amount
+   */
+  public record IntervalOperand(se.alipsa.jparq.helper.IntervalQualifier qualifier, Integer declaredPrecision,
+      Expression operand) {
+  }
+
+  /**
+   * Resolves the real operand of an interval value expression: nested interval
+   * expressions carry the declared unit, a wrapper function carries the
+   * parenthesized operand, and the declared unit must be a supported single
+   * field.
+   *
+   * @param expr
+   *          the interval expression with an expression operand
+   * @return the declared unit, its explicit precision, and the real operand
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when the operand is not a single numeric
+   *           expression, or SQLState 0A000 when the declared unit is unsupported
+   *           or compound
+   */
+  public static IntervalOperand intervalOperand(IntervalExpression expr) {
+    Expression operand = expr.getExpression();
+    IntervalExpression unitCarrier = expr;
+    while (operand instanceof IntervalExpression nested) {
+      unitCarrier = nested;
+      operand = nested.getExpression();
+    }
+    if (operand instanceof Function function && "INTERVAL".equalsIgnoreCase(function.getName())) {
+      if (function.getParameters() == null || function.getParameters().size() != 1) {
+        throw SqlExceptions
+            .syntaxFailure("INTERVAL value expression requires exactly one operand: " + SqlExceptions.describe(expr));
+      }
+      operand = function.getParameters().getFirst();
+    }
+    if (operand instanceof BooleanValue || operand instanceof StringValue || operand instanceof DateValue
+        || operand instanceof TimeValue || operand instanceof TimestampValue
+        || operand instanceof DateTimeLiteralExpression || operand instanceof IntervalExpression) {
+      throw SqlExceptions
+          .syntaxFailure("INTERVAL value expression requires a numeric operand: " + SqlExceptions.describe(operand));
+    }
+    String unit = intervalUnit(unitCarrier);
+    if (unit == null || !TemporalInterval.supportsUnit(unit)) {
+      throw SqlExceptions.unsupportedFeature("Unsupported interval unit: " + unit);
+    }
+    se.alipsa.jparq.helper.IntervalQualifier qualifier = se.alipsa.jparq.helper.IntervalQualifier.fromUnit(unit);
+    if (qualifier.leading() != qualifier.trailing()) {
+      String message = "Unsupported interval expression operand: " + SqlExceptions.describe(expr);
+      throw SqlExceptions.unsupportedFeature(message);
+    }
+    IntervalQualifier declared = unitCarrier.getIntervalQualifier();
+    return new IntervalOperand(qualifier, declared == null ? null : declared.getFractionalSecondsPrecision(), operand);
   }
 
   /**

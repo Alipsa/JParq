@@ -82,9 +82,14 @@ class TemporalIntervalTest {
     assertEquals("1:30", TemporalInterval.parse("1:30", "HOUR TO MINUTE").toString());
     assertEquals("30:45", TemporalInterval.parse("30:45", "MINUTE TO SECOND").toString());
     assertEquals("1:30:45.5", TemporalInterval.parse("1:30:45.5", "HOUR TO SECOND").toString());
+    assertEquals(Duration.ofHours(25).plusMinutes(30), TemporalInterval.parse("25:30", "HOUR TO MINUTE").duration());
+    assertEquals("25:30", TemporalInterval.parse("25:30", "HOUR TO MINUTE").toString());
+    assertEquals(Duration.ofHours(30), TemporalInterval.parse("30:00:00", "HOUR TO SECOND").duration());
+    assertEquals(Duration.ofMinutes(90), TemporalInterval.parse("90:00", "MINUTE TO SECOND").duration());
     assertThrows(IllegalArgumentException.class, () -> TemporalInterval.parse("1-2-3", "YEAR TO MONTH"));
-    assertThrows(IllegalArgumentException.class, () -> TemporalInterval.parse("25:30", "HOUR TO MINUTE"));
+    assertThrows(IllegalArgumentException.class, () -> TemporalInterval.parse("1-14", "YEAR TO MONTH"));
     assertThrows(IllegalArgumentException.class, () -> TemporalInterval.parse("1:30.5", "HOUR TO MINUTE"));
+    assertThrows(IllegalArgumentException.class, () -> TemporalInterval.parse("1:30:45.1234567891", "HOUR TO SECOND"));
     assertThrows(ArithmeticException.class, () -> TemporalInterval.parse("99999999999999999999 02", "DAY TO HOUR"));
   }
 
@@ -96,13 +101,21 @@ class TemporalIntervalTest {
     assertEquals(Period.ofYears(2), TemporalInterval.ofAmount(BigDecimal.valueOf(2), IntervalQualifier.YEAR).period());
     assertEquals(IntervalQualifier.YEAR,
         TemporalInterval.ofAmount(BigDecimal.valueOf(2), IntervalQualifier.YEAR).qualifier());
-    assertEquals(Duration.ofHours(1).plusMinutes(30),
-        TemporalInterval.ofAmount(new BigDecimal("1.5"), IntervalQualifier.HOUR).duration());
+    assertEquals(Duration.ofHours(3),
+        TemporalInterval.ofAmount(BigDecimal.valueOf(3), IntervalQualifier.HOUR).duration());
     assertEquals(Duration.ofSeconds(1, 500_000_000),
         TemporalInterval.ofAmount(new BigDecimal("1.5"), IntervalQualifier.SECOND).duration());
+    assertEquals(Duration.ofSeconds(1, 500_000_000),
+        TemporalInterval.ofAmount(new BigDecimal("1.5000000000"), IntervalQualifier.SECOND).duration());
+    assertEquals(1, TemporalInterval.ofAmount(new BigDecimal("1.5"), IntervalQualifier.SECOND).fractionalPrecision());
+    assertEquals(0, TemporalInterval.ofAmount(new BigDecimal("3"), IntervalQualifier.HOUR).fractionalPrecision());
     assertEquals(Period.ofDays(-3), TemporalInterval.ofAmount(BigDecimal.valueOf(-3), IntervalQualifier.DAY).period());
     assertThrows(IllegalArgumentException.class,
         () -> TemporalInterval.ofAmount(new BigDecimal("1.5"), IntervalQualifier.DAY));
+    assertThrows(IllegalArgumentException.class,
+        () -> TemporalInterval.ofAmount(new BigDecimal("1.5"), IntervalQualifier.HOUR));
+    assertThrows(IllegalArgumentException.class,
+        () -> TemporalInterval.ofAmount(new BigDecimal("1.5"), IntervalQualifier.MINUTE));
     assertThrows(IllegalArgumentException.class,
         () -> TemporalInterval.ofAmount(BigDecimal.ONE, IntervalQualifier.YEAR_TO_MONTH));
   }

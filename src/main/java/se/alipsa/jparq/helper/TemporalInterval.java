@@ -59,7 +59,7 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
         period.toTotalMonths() == 0
             ? IntervalQualifier.DAY_TO_SECOND
             : period.getDays() == 0 && duration.isZero() ? IntervalQualifier.YEAR_TO_MONTH : IntervalQualifier.MIXED,
-        Math.max(0, BigDecimal.valueOf(duration.getNano(), 9).stripTrailingZeros().scale()));
+        durationPrecision(duration));
   }
 
   /**
@@ -103,8 +103,9 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
 
   /**
    * Creates an interval of a declared single unit from a numeric amount, as
-   * {@code INTERVAL (expression) unit} requires. YEAR, MONTH, and DAY amounts
-   * must be whole; HOUR, MINUTE, and SECOND amounts may be fractional.
+   * {@code INTERVAL (expression) unit} requires. Only a SECOND amount may be
+   * fractional, since the text of the other single units cannot show a smaller
+   * field; the text precision follows the digits the value itself carries.
    *
    * @param amount
    *          the numeric amount, not {@code null}
@@ -112,15 +113,12 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
    *          the declared unit, a single field
    * @return the interval bound to the declared unit
    * @throws IllegalArgumentException
-   *           if the unit is compound or a fractional amount is given for YEAR,
-   *           MONTH, or DAY
+   *           if the unit is not a supported single field or a fractional amount
+   *           is given for a whole-number field
    * @throws ArithmeticException
    *           if the amount cannot be represented
    */
   public static TemporalInterval ofAmount(BigDecimal amount, IntervalQualifier qualifier) {
-    if (qualifier.leading() != qualifier.trailing()) {
-      throw new IllegalArgumentException("Compound interval units require a character string value");
-    }
     switch (qualifier) {
       case YEAR:
         return new TemporalInterval(Period.ofYears(wholeAmount(amount, "YEAR").intValueExact()), Duration.ZERO, false,
@@ -132,28 +130,29 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
         return new TemporalInterval(Period.ofDays(wholeAmount(amount, "DAY").intValueExact()), Duration.ZERO, false,
             qualifier, 0);
       case HOUR:
-        return new TemporalInterval(Period.ZERO, secondsDuration(amount.multiply(BigDecimal.valueOf(3600))), false,
-            qualifier, amountPrecision(amount));
+        return new TemporalInterval(Period.ZERO, Duration.ofHours(wholeAmount(amount, "HOUR").longValueExact()), false,
+            qualifier, 0);
       case MINUTE:
-        return new TemporalInterval(Period.ZERO, secondsDuration(amount.multiply(BigDecimal.valueOf(60))), false,
-            qualifier, amountPrecision(amount));
+        return new TemporalInterval(Period.ZERO, Duration.ofMinutes(wholeAmount(amount, "MINUTE").longValueExact()),
+            false, qualifier, 0);
       case SECOND:
-        return new TemporalInterval(Period.ZERO, secondsDuration(amount), false, qualifier, amountPrecision(amount));
+        Duration duration = secondsDuration(amount);
+        return new TemporalInterval(Period.ZERO, duration, false, qualifier, durationPrecision(duration));
       default:
         throw new IllegalArgumentException("Unsupported interval unit: " + qualifier);
     }
   }
 
   /**
-   * Reports the fractional digit count of a numeric amount, mirroring the digit
-   * count retained for literal text.
+   * Reports the fractional digit count carried by a duration's sub-second
+   * component.
    *
-   * @param amount
-   *          the numeric amount
-   * @return the amount's non-negative scale
+   * @param duration
+   *          the time component
+   * @return the non-negative digit count of the nanosecond component
    */
-  private static int amountPrecision(BigDecimal amount) {
-    return Math.max(0, amount.scale());
+  private static int durationPrecision(Duration duration) {
+    return Math.max(0, BigDecimal.valueOf(duration.getNano(), 9).stripTrailingZeros().scale());
   }
 
   /**
@@ -333,11 +332,19 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
    * @param seconds
    *          the seconds amount
    * @return the time interval
+   * @throws IllegalArgumentException
+   *           if the amount carries more than nine fractional digits
    * @throws ArithmeticException
-   *           if the amount exceeds nanosecond precision or cannot be represented
+   *           if the amount cannot be represented
    */
   private static Duration secondsDuration(BigDecimal seconds) {
-    long nanosTotal = seconds.movePointRight(9).setScale(0, RoundingMode.UNNECESSARY).longValueExact();
+    BigDecimal nanosValue = seconds.movePointRight(9);
+    BigDecimal integral = nanosValue.setScale(0, RoundingMode.DOWN);
+    if (integral.compareTo(nanosValue) != 0) {
+      throw new IllegalArgumentException(
+          "Interval seconds value has more than nine fractional digits: " + seconds.toPlainString());
+    }
+    long nanosTotal = integral.longValueExact();
     long whole = Math.floorDiv(nanosTotal, 1_000_000_000L);
     long nanos = Math.floorMod(nanosTotal, 1_000_000_000L);
     return Duration.ofSeconds(whole, nanos);
@@ -371,6 +378,9 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
       ArithmeticException failure = new ArithmeticException("YEAR TO MONTH field out of range");
       failure.initCause(overflow);
       throw failure;
+    }
+    if (months > 11) {
+      throw new IllegalArgumentException("Invalid YEAR TO MONTH interval literal: " + amount);
     }
     Period period = Period.of(negative ? -years : years, negative ? -months : months, 0);
     return of(period, Duration.ZERO);
@@ -445,9 +455,13 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
           overflow.initCause(failure);
           throw overflow;
         }
-        long maximum = fieldIndex == 3 ? 23 : 59;
-        if (value > maximum) {
-          throw new IllegalArgumentException("Invalid " + label + " interval literal: " + amount);
+        // The field range only applies to non-leading fields; the leading
+        // field may exceed it, e.g. '25:30' HOUR TO MINUTE.
+        if (dayLeading || i > 0) {
+          long maximum = fieldIndex == 3 ? 23 : 59;
+          if (value > maximum) {
+            throw new IllegalArgumentException("Invalid " + label + " interval literal: " + amount);
+          }
         }
         if (fieldIndex == 3) {
           hours = value;
