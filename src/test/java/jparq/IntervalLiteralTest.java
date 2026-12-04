@@ -453,6 +453,62 @@ class IntervalLiteralTest {
   }
 
   /**
+   * Truncates fractional seconds to a declared seconds precision rather than
+   * failing, matching the standard's interval literal and numeric-to-interval
+   * conversion rules.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void declaredPrecisionTruncatesFractionalSeconds() throws Exception {
+    // Literal path: the value is truncated toward zero, not rounded or rejected.
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMillis(1123)), query("INTERVAL '1.123456' SECOND(2,3)"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMillis(1999)), query("INTERVAL '1.9999' SECOND(2,3)"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMillis(-1123)), query("INTERVAL '-1.123456' SECOND(2,3)"));
+    assertEquals(
+        TemporalInterval.of(Period.ZERO, Duration.ofHours(1).plusMinutes(30).plusSeconds(45).plusNanos(100_000_000)),
+        query("INTERVAL '1:30:45.123' HOUR TO SECOND(1)"));
+    assertEquals(
+        TemporalInterval.of(Period.ZERO,
+            Duration.ofHours(1).plusMinutes(30).plusSeconds(45).plusNanos(100_000_000).negated()),
+        query("INTERVAL '-1:30:45.123' HOUR TO SECOND(1)"));
+    assertEquals(
+        TemporalInterval.of(Period.ZERO,
+            Duration.ofDays(1).plusHours(2).plusMinutes(3).plusSeconds(4).plusNanos(120_000_000)),
+        query("INTERVAL '1 02:03:04.123456789' DAY TO SECOND(2)"));
+    // A declared precision of zero drops the whole fraction.
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofHours(1).plusMinutes(30).plusSeconds(45)),
+        query("INTERVAL '1:30:45.999' HOUR TO SECOND(0)"));
+    // Expression path: the numeric operand is truncated to the declared precision.
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMillis(1123)), query("INTERVAL (1.123456) SECOND(2,3)"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMillis(1999)), query("INTERVAL (1.9999) SECOND(2,3)"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMillis(1123)),
+        query("INTERVAL (CAST(1.123456 AS DECIMAL(10,6))) SECOND(2,3)"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMillis(-1123)),
+        query("INTERVAL (CAST(-1.123456 AS DECIMAL(10,6))) SECOND(2,3)"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMillis(1999)),
+        query("INTERVAL (CAST(1.9999 AS DOUBLE)) SECOND(2,3)"));
+    // More than nine fractional digits are truncated to the declared precision.
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMillis(1123)),
+        query("INTERVAL (1.12345678901) SECOND(2,3)"));
+  }
+
+  /**
+   * Guards that a single-value qualifier precision sets the leading field width
+   * and leaves the fractional seconds untouched, so it does not truncate.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void singleValuePrecisionDoesNotTruncateFraction() throws Exception {
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofNanos(1_123_456_000L)),
+        query("INTERVAL '1.123456' SECOND(3)"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMillis(1500)), query("INTERVAL '1.5' SECOND(2)"));
+  }
+
+  /**
    * Preserves the whole compound interval's sign and fractional seconds.
    *
    * @throws Exception

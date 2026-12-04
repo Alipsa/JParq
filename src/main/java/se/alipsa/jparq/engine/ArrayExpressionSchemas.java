@@ -4,6 +4,7 @@ import java.sql.JDBCType;
 import java.sql.Types;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import net.sf.jsqlparser.expression.AnalyticExpression;
 import net.sf.jsqlparser.expression.ArrayConstructor;
 import net.sf.jsqlparser.expression.BinaryExpression;
@@ -38,6 +39,16 @@ public final class ArrayExpressionSchemas {
   /** Prevents utility class construction. */
   private ArrayExpressionSchemas() {
   }
+
+  /**
+   * String functions with standard binary variants whose result follows a binary
+   * first argument: SUBSTRING, TRIM, and OVERLAY, plus the LEFT and RIGHT
+   * extensions of substring. Binary operands to these functions are still
+   * rejected at evaluation (see issue #461), so this only makes the
+   * preparation-time declaration correct for when that changes.
+   */
+  private static final Set<String> BINARY_RESULT_STRING_FUNCTIONS = Set.of("SUBSTRING", "TRIM", "OVERLAY", "LEFT",
+      "RIGHT");
 
   /**
    * Identifies a plain {@code ARRAY(...)} constructor call, excluding
@@ -136,8 +147,9 @@ public final class ArrayExpressionSchemas {
     if (expression instanceof Select select) {
       return scalarSchemas.apply(select);
     }
-    if (expression instanceof TrimFunction) {
-      return Schema.create(Schema.Type.STRING);
+    if (expression instanceof TrimFunction trim) {
+      return stringFunctionResult("TRIM", trim.isUsingFromKeyword() ? trim.getFromExpression() : trim.getExpression(),
+          columns, scalarSchemas);
     }
     if (expression instanceof JsonFunction json) {
       // Only the four JSON producers without a RETURNING clause yield a
@@ -169,7 +181,7 @@ public final class ArrayExpressionSchemas {
     }
     if (expression instanceof Function function && function.getName() != null
         && FunctionSupport.returnsCharacter(function.getName())) {
-      return Schema.create(Schema.Type.STRING);
+      return stringFunctionResult(function.getName(), firstArgument(function), columns, scalarSchemas);
     }
     if (expression instanceof Function function && function.getParameters() != null) {
       if ("ARRAY".equalsIgnoreCase(function.getName())) {
@@ -273,6 +285,51 @@ public final class ArrayExpressionSchemas {
    */
   private static boolean isCharacter(Schema schema) {
     return schema != null && JdbcTypeMapper.isCharacterType(JdbcTypeMapper.mapSchemaToJdbcType(schema));
+  }
+
+  /**
+   * Derives a string function's result declaration: a standard binary variant
+   * returns the binary declaration of its first argument, and every other
+   * character-result function returns a character declaration.
+   *
+   * @param name
+   *          SQL function name
+   * @param first
+   *          the function's first (target) argument, possibly null
+   * @param columns
+   *          source column schema resolver
+   * @param scalarSchemas
+   *          scalar projection schema resolver
+   * @return the result declaration
+   */
+  private static Schema stringFunctionResult(String name, Expression first,
+      java.util.function.Function<Column, Schema> columns, java.util.function.Function<Select, Schema> scalarSchemas) {
+    if (first != null && name != null && BINARY_RESULT_STRING_FUNCTIONS.contains(name.toUpperCase(Locale.ROOT))) {
+      Schema argument = resolve(first, columns, scalarSchemas);
+      if (argument != null && JdbcTypeMapper.isBinaryType(JdbcTypeMapper.mapSchemaToJdbcType(argument))) {
+        return argument;
+      }
+    }
+    return Schema.create(Schema.Type.STRING);
+  }
+
+  /**
+   * Returns a function call's first (target) argument, whether the arguments are
+   * positional or, as OVERLAY does, a named parameter list whose leading entry is
+   * the target.
+   *
+   * @param function
+   *          the function call
+   * @return the target argument, or null when the call carries no arguments
+   */
+  private static Expression firstArgument(Function function) {
+    if (function.getParameters() != null && !function.getParameters().isEmpty()) {
+      return function.getParameters().getFirst();
+    }
+    if (function.getNamedParameters() != null && !function.getNamedParameters().isEmpty()) {
+      return function.getNamedParameters().getFirst();
+    }
+    return null;
   }
 
   /**

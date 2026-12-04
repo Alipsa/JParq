@@ -440,7 +440,9 @@ public final class ValueExpressionEvaluator {
 
   /**
    * Evaluates an interval value expression: the operand is evaluated against the
-   * current row and interpreted in the declared single-field unit.
+   * current row and interpreted in the declared single-field unit. A declared
+   * fractional-second precision truncates the amount to the declared digits,
+   * matching the standard's numeric-to-interval conversion.
    *
    * @param interval
    *          the interval expression with an expression operand
@@ -462,9 +464,12 @@ public final class ValueExpressionEvaluator {
       return null;
     }
     BigDecimal amount = operandAmount(value, operand.qualifier());
+    Integer precision = operand.declaredPrecision();
+    if (precision != null && amount.scale() > precision) {
+      amount = amount.setScale(precision, RoundingMode.DOWN);
+    }
     try {
       TemporalInterval result = TemporalInterval.ofAmount(amount, operand.qualifier());
-      Integer precision = operand.declaredPrecision();
       return precision == null ? result : result.withFractionalPrecision(precision);
     } catch (ArithmeticException | IllegalArgumentException failure) {
       String message = "Invalid INTERVAL value: " + SqlExceptions.diagnosticValue(value) + ": " + failure.getMessage();
