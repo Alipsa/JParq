@@ -11,11 +11,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.nio.file.Path;
 import java.sql.Date;
 import java.sql.DriverManager;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLSyntaxErrorException;
 import java.sql.Timestamp;
+import java.sql.Types;
 import java.time.Duration;
 import java.time.Period;
 import java.util.List;
@@ -136,7 +138,8 @@ class IntervalLiteralTest {
   @ValueSource(strings = {
       "INTERVAL '1-2-3' YEAR TO MONTH", "INTERVAL '1-12' YEAR TO MONTH", "INTERVAL '1-14' YEAR TO MONTH",
       "INTERVAL '1 02:30' DAY TO HOUR", "INTERVAL '1:30:45' HOUR TO MINUTE", "INTERVAL '1:60' HOUR TO MINUTE",
-      "INTERVAL '1:30.5' HOUR TO MINUTE", "INTERVAL '1:30:45.1234567891' HOUR TO SECOND",
+      "INTERVAL '1:30.5' HOUR TO MINUTE", "INTERVAL '1:30.' HOUR TO MINUTE",
+      "INTERVAL '1:30:45.1234567891' HOUR TO SECOND", "INTERVAL '30..45' MINUTE TO SECOND",
       "INTERVAL '1 02' HOUR TO MINUTE"
   })
   void invalidMultiFieldQualifiers(String expression) throws Exception {
@@ -161,6 +164,22 @@ class IntervalLiteralTest {
     SQLDataException failure = assertThrows(SQLDataException.class, () -> query(expression));
     assertEquals("22003", failure.getSQLState());
     assertNotNull(failure.getCause());
+  }
+
+  /**
+   * Accepts a trailing period with no fractional digits in the seconds field,
+   * matching the single-unit seconds parser.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void trailingPeriodSecondsFieldIsAccepted() throws Exception {
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofSeconds(45)), query("INTERVAL '45.' SECOND"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofHours(1).plusMinutes(30).plusSeconds(45)),
+        query("INTERVAL '1:30:45.' HOUR TO SECOND"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMinutes(30).plusSeconds(45)),
+        query("INTERVAL '30:45.' MINUTE TO SECOND"));
   }
 
   /**
@@ -272,6 +291,53 @@ class IntervalLiteralTest {
         var statement = connection.createStatement();
         var result = statement.executeQuery("SELECT INTERVAL (LENGTH(model)) DAY FROM mtcars WHERE 1 = 0")) {
       assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Keeps unsupported JSON function results untyped so their own feature
+   * diagnostic surfaces at execution instead of a mistaken nonnumeric-operand
+   * rejection at preparation time.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void unsupportedJsonOperandsKeepTheirOwnDiagnosis() throws Exception {
+    SQLSyntaxErrorException failure = assertThrows(SQLSyntaxErrorException.class, () -> {
+      try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery("SELECT INTERVAL (JSON_EXISTS('{\"a\":1}', '$.a')) DAY")) {
+        while (result.next()) {
+          result.getObject(1);
+        }
+      }
+    });
+    assertEquals("42000", failure.getSQLState());
+    assertTrue(failure.getMessage().contains("Unsupported JSON function"));
+  }
+
+  /**
+   * Pins the NULL-typed metadata of untyped NULL value-table columns, which
+   * matches the derived-table form instead of the inferred VARCHAR default.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void nullOnlyValuesColumnRetainsNullType() throws Exception {
+    for (String sql : new String[]{
+        "SELECT c FROM (VALUES (NULL)) t(c)", "SELECT c FROM (SELECT NULL AS c) t"
+    }) {
+      try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        ResultSetMetaData metadata = result.getMetaData();
+        assertEquals(Types.OTHER, metadata.getColumnType(1), sql);
+        assertEquals(ResultSetMetaData.columnNullable, metadata.isNullable(1), sql);
+        assertTrue(result.next(), sql);
+        assertNull(result.getObject(1), sql);
+      }
     }
   }
 

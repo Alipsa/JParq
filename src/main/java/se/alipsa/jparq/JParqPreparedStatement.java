@@ -653,7 +653,7 @@ public class JParqPreparedStatement implements PreparedStatement {
       return executeReplannedQuery();
     }
     if (reusablePlan == null) {
-      executionPlans = new SubqueryExecutor.ExecutionPlans(validatedTables);
+      executionPlans = new SubqueryExecutor.ExecutionPlans(validatedTables, operandsPreValidated);
     }
     Connection conn = getConnection();
     JParqDatabaseMetaData metaData = (JParqDatabaseMetaData) conn.getMetaData();
@@ -1250,7 +1250,9 @@ public class JParqPreparedStatement implements PreparedStatement {
    */
   private Schema derivedColumnSchema(SqlParser.TableReference input, String name, Function<Column, Schema> outer,
       List<SqlParser.CommonTableExpression> ctes, CteMemo memo) throws SQLException {
-    SqlParser.Query query = input.subquery() == null ? SqlParser.parseQuery(input.subquerySql()) : input.subquery();
+    SqlParser.Query query = input.subquery() == null
+        ? SqlParser.parseQuery(input.subquerySql(), true, operandsPreValidated)
+        : input.subquery();
     return queryColumnSchema(query, name, input.columnAliases(), outer, ctes, memo == null ? CteMemo.fresh() : memo);
   }
 
@@ -1303,7 +1305,9 @@ public class JParqPreparedStatement implements PreparedStatement {
         if (ExpressionEvaluator.unwrapParenthesis(expression) instanceof NullValue) {
           return Schema.create(Schema.Type.NULL);
         }
-        var plans = executionPlans == null ? new SubqueryExecutor.ExecutionPlans(validatedTables) : executionPlans;
+        var plans = executionPlans == null
+            ? new SubqueryExecutor.ExecutionPlans(validatedTables, operandsPreValidated)
+            : executionPlans;
         try (var executor = new SubqueryExecutor(stmt.getConn(),
             sql -> prepareSubqueryStatement(sql, cteResults, inheritedCancellation, plans), this::subqueryTableColumns,
             plans, reference -> columns.apply(correlatedColumn(reference)))) {
@@ -1551,7 +1555,7 @@ public class JParqPreparedStatement implements PreparedStatement {
       // It never executes rows, so it does not retain the statements it
       // prepares for metadata.
       declarationExecutor = createSubqueryExecutor(inheritedCancellation,
-          new SubqueryExecutor.ExecutionPlans(validatedTables), false);
+          new SubqueryExecutor.ExecutionPlans(validatedTables, operandsPreValidated), false);
     }
     return declarationExecutor;
   }
@@ -1740,7 +1744,9 @@ public class JParqPreparedStatement implements PreparedStatement {
     try (var execution = stmt.beginExecution(cancellation)) {
       execution.cancellation().checkCanceled();
       var shape = plans == null ? null : plans.child(sql);
-      var prepared = new JParqPreparedStatement(stmt, sql, inherited, false, shape, true, false);
+      // The nested SQL is a fragment of this statement's SQL, so it inherits
+      // this statement's interval operand validation state.
+      var prepared = new JParqPreparedStatement(stmt, sql, inherited, false, shape, true, operandsPreValidated);
       prepared.inheritedCancellation = execution.cancellation();
       return prepared;
     }

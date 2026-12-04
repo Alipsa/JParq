@@ -35,7 +35,9 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
   private static final Set<String> UNSUPPORTED_UNITS = Set.of("week", "weeks", "quarter", "quarters", "millisecond",
       "milliseconds", "microsecond", "microseconds");
   private static final Pattern DAY_FIELD = Pattern.compile("[0-9]+");
-  private static final Pattern FRACTIONAL_FIELD = Pattern.compile("[0-9]+(\\.[0-9]+)?");
+  // The seconds value grammar accepts a trailing period with no fractional
+  // digits, e.g. '45.'; BigDecimal parses that form directly.
+  private static final Pattern FRACTIONAL_FIELD = Pattern.compile("[0-9]+(\\.[0-9]*)?");
 
   private final Period period;
   private final Duration duration;
@@ -169,7 +171,7 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
   private static BigDecimal wholeAmount(BigDecimal amount, String unit) {
     if (amount.stripTrailingZeros().scale() > 0) {
       throw new IllegalArgumentException(
-          "Fractional " + unit + " fields are not supported in an interval value" + " expression: " + amount);
+          "Fractional " + unit + " fields are not supported in an interval value expression: " + amount);
     }
     return amount;
   }

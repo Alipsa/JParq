@@ -143,6 +143,22 @@ class TemporalIntervalTest {
   }
 
   /**
+   * Accepts a trailing period with no fractional digits in the seconds field
+   * only; non-seconds fields still reject any period.
+   */
+  @Test
+  void trailingPeriodSecondsField() {
+    assertEquals(Duration.ofSeconds(45), TemporalInterval.parse("45.", "SECOND").duration());
+    assertEquals(Duration.ofHours(1).plusMinutes(30).plusSeconds(45),
+        TemporalInterval.parse("1:30:45.", "HOUR TO SECOND").duration());
+    assertEquals(Duration.ofMinutes(30).plusSeconds(45),
+        TemporalInterval.parse("30:45.", "MINUTE TO SECOND").duration());
+    assertEquals("1:30:45", TemporalInterval.parse("1:30:45.", "HOUR TO SECOND").toString());
+    assertThrows(IllegalArgumentException.class, () -> TemporalInterval.parse("1:30.", "HOUR TO MINUTE"));
+    assertThrows(IllegalArgumentException.class, () -> TemporalInterval.parse("30..45", "MINUTE TO SECOND"));
+  }
+
+  /**
    * Checks compound signs and fractional seconds independently of SQL parsing.
    */
   @Test

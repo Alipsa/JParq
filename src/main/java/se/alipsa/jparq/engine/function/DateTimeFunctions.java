@@ -465,7 +465,9 @@ public final class DateTimeFunctions {
   public static IntervalOperand intervalOperand(IntervalExpression expr) {
     Expression operand = expr.getExpression();
     IntervalExpression unitCarrier = expr;
-    while (operand instanceof IntervalExpression nested) {
+    // A nested interval literal carries no further operand, so it is the
+    // operand itself rather than another unit carrier to descend into.
+    while (operand instanceof IntervalExpression nested && nested.getExpression() != null) {
       unitCarrier = nested;
       operand = nested.getExpression();
     }

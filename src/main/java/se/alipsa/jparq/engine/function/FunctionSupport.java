@@ -74,6 +74,16 @@ public final class FunctionSupport {
   }
 
   /**
+   * Exposes the character-result function names so tests can verify every entry
+   * is actually dispatched by {@link #evaluate(Function, GenericRecord)}.
+   *
+   * @return uppercase function names, unmodifiable
+   */
+  public static Set<String> characterResultFunctionNames() {
+    return CHARACTER_RESULT_FUNCTIONS;
+  }
+
+  /**
    * Create a new function support instance.
    *
    * @param subqueryExecutor

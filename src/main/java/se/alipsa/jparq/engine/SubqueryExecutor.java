@@ -1175,10 +1175,12 @@ public final class SubqueryExecutor implements AutoCloseable {
     private final Map<JParqConnection.TableLocation, ParquetTable> tables = new LinkedHashMap<>();
     private final Map<Select, BoundQuery> correlations = new IdentityHashMap<>();
     private final Map<SqlParser.TableReference, LateralQuery> laterals = new IdentityHashMap<>();
+    private final boolean skipIntervalOperands;
     private SqlParser.Query query;
 
     /** Creates an empty execution-local shape cache. */
     public ExecutionPlans() {
+      this(null, false);
     }
 
     /**
@@ -1188,7 +1190,25 @@ public final class SubqueryExecutor implements AutoCloseable {
      *          prepared-plan table declarations
      */
     public ExecutionPlans(Map<JParqConnection.TableLocation, ParquetTable> validatedTables) {
-      tables.putAll(validatedTables);
+      this(validatedTables, false);
+    }
+
+    /**
+     * Reuses immutable physical schemas already validated during preparation and
+     * carries the interval operand validation state of the owning execution.
+     *
+     * @param validatedTables
+     *          prepared-plan table declarations, or null
+     * @param skipIntervalOperands
+     *          whether interval operand validation already ran on the
+     *          pre-parameter-substitution SQL of every shape in this tree
+     */
+    public ExecutionPlans(Map<JParqConnection.TableLocation, ParquetTable> validatedTables,
+        boolean skipIntervalOperands) {
+      if (validatedTables != null) {
+        tables.putAll(validatedTables);
+      }
+      this.skipIntervalOperands = skipIntervalOperands;
     }
 
     /**
@@ -1199,7 +1219,7 @@ public final class SubqueryExecutor implements AutoCloseable {
      * @return the child cache
      */
     public ExecutionPlans child(String sql) {
-      return children.computeIfAbsent(sql, ignored -> new ExecutionPlans(tables));
+      return children.computeIfAbsent(sql, ignored -> new ExecutionPlans(tables, skipIntervalOperands));
     }
 
     /**
@@ -1266,7 +1286,7 @@ public final class SubqueryExecutor implements AutoCloseable {
      */
     public SqlParser.Query query(String sql) {
       if (query == null) {
-        query = SqlParser.parseQuery(sql);
+        query = SqlParser.parseQuery(sql, true, skipIntervalOperands);
       }
       return query;
     }

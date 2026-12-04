@@ -14,6 +14,7 @@ import net.sf.jsqlparser.expression.DateTimeLiteralExpression;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.Function;
 import net.sf.jsqlparser.expression.JsonFunction;
+import net.sf.jsqlparser.expression.JsonFunctionType;
 import net.sf.jsqlparser.expression.NullValue;
 import net.sf.jsqlparser.expression.SignedExpression;
 import net.sf.jsqlparser.expression.StringValue;
@@ -135,8 +136,19 @@ public final class ArrayExpressionSchemas {
     if (expression instanceof Select select) {
       return scalarSchemas.apply(select);
     }
-    if (expression instanceof TrimFunction || expression instanceof JsonFunction) {
+    if (expression instanceof TrimFunction) {
       return Schema.create(Schema.Type.STRING);
+    }
+    if (expression instanceof JsonFunction json) {
+      // Only the four JSON producers without a RETURNING clause yield a
+      // character value; JSON_EXISTS is boolean and RETURNING declares
+      // another type, both still unsupported here, so they stay unknown.
+      if (json.getReturningType() == null
+          && (json.getType() == JsonFunctionType.VALUE || json.getType() == JsonFunctionType.QUERY
+              || json.getType() == JsonFunctionType.OBJECT || json.getType() == JsonFunctionType.ARRAY)) {
+        return Schema.create(Schema.Type.STRING);
+      }
+      return null;
     }
     if (expression instanceof AnalyticExpression analytic && analytic.getName() != null) {
       Schema argumentSchema = switch (analytic.getName().toUpperCase(Locale.ROOT)) {

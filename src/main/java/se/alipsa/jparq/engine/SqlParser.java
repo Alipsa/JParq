@@ -713,6 +713,24 @@ public final class SqlParser {
     return parseQuery(sql, true);
   }
 
+  /**
+   * Parse a SQL query, optionally skipping interval operand validation for bound
+   * parameter re-plans whose pre-substitution SQL was already validated.
+   *
+   * @param sql
+   *          the SQL string, optionally containing {@code --} line comments or
+   *          block comments
+   * @param allowQualifiedWildcards
+   *          whether qualified wildcard projections are accepted
+   * @param skipIntervalOperands
+   *          whether interval operand validation already ran on the
+   *          pre-parameter-substitution SQL
+   * @return a parsed {@link Query} representation
+   */
+  public static Query parseQuery(String sql, boolean allowQualifiedWildcards, boolean skipIntervalOperands) {
+    return parseQuery(sql, allowQualifiedWildcards, null, skipIntervalOperands);
+  }
+
   private static Query parseQuery(String sql, boolean allowQualifiedWildcards) {
     return parseQuery(sql, allowQualifiedWildcards, null);
   }
