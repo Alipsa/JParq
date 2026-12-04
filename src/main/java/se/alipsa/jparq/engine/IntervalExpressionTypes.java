@@ -29,6 +29,7 @@ import org.apache.avro.LogicalType;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
 import se.alipsa.jparq.engine.function.DateTimeFunctions;
+import se.alipsa.jparq.engine.function.FunctionSupport;
 import se.alipsa.jparq.engine.function.StructArrayTypes;
 import se.alipsa.jparq.helper.IntervalQualifier;
 import se.alipsa.jparq.helper.IntervalType;
@@ -138,7 +139,7 @@ public final class IntervalExpressionTypes {
     }
     if (value instanceof IntervalExpression literal) {
       if (literal.getExpression() != null) {
-        return expressionOperandSchema(literal, columns);
+        return expressionOperandSchema(literal, columns, subqueries);
       }
       TemporalInterval interval = DateTimeFunctions.toInterval(literal);
       return IntervalType.schema(interval.qualifier(), interval.fractionalPrecision());
@@ -188,18 +189,39 @@ public final class IntervalExpressionTypes {
    *           compound, or SQLState 42000 when the operand's declared type is
    *           known to be non-numeric
    */
-  private static Schema expressionOperandSchema(IntervalExpression literal, Function<Column, Schema> columns) {
+  private static Schema expressionOperandSchema(IntervalExpression literal, Function<Column, Schema> columns,
+      Function<Select, Schema> subqueries) {
     DateTimeFunctions.IntervalOperand operand = DateTimeFunctions.intervalOperand(literal);
-    if (operand.operand() instanceof Column column) {
-      Schema columnSchema = columns.apply(column);
-      if (columnSchema != null && NumericExpressionTypes.numeric(columnSchema) == null) {
-        throw SqlExceptions
-            .syntaxFailure("INTERVAL value expression requires a numeric operand: " + SqlExceptions.describe(column));
-      }
-    }
+    rejectNonNumericOperand(operand.operand(),
+        operand.operand() == null ? null : ArrayExpressionSchemas.resolve(operand.operand(), columns, subqueries));
     Integer precision = operand.declaredPrecision();
     Schema result = IntervalType.schema(operand.qualifier(), precision == null ? 0 : precision);
     return precision == null ? IntervalType.implicitPrecision(result) : result;
+  }
+
+  /**
+   * Rejects interval value expression operands whose declared type is known to be
+   * non-numeric, independently of the rows that would evaluate them. Unknown
+   * declarations defer to the runtime numeric check.
+   *
+   * @param operand
+   *          the operand expression, possibly null in literal positions
+   * @param declared
+   *          the operand's declared schema, or null when unknown
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when the declared type is known to be
+   *           non-numeric
+   */
+  public static void rejectNonNumericOperand(Expression operand, Schema declared) {
+    boolean nonNumeric = declared != null && NumericExpressionTypes.numeric(declared) == null;
+    if (!nonNumeric && operand instanceof net.sf.jsqlparser.expression.Function function
+        && FunctionSupport.returnsCharacter(function.getName())) {
+      nonNumeric = true;
+    }
+    if (nonNumeric) {
+      throw SqlExceptions
+          .syntaxFailure("INTERVAL value expression requires a numeric operand: " + SqlExceptions.describe(operand));
+    }
   }
 
   /**

@@ -31,6 +31,11 @@ import se.alipsa.jparq.engine.window.WindowFunctions;
  */
 public final class FunctionSupport {
 
+  private static final Set<String> CHARACTER_RESULT_FUNCTIONS = Set.of("UPPER", "UCASE", "LOWER", "LCASE", "CONCAT",
+      "SUBSTRING", "LEFT", "RIGHT", "LTRIM", "RTRIM", "LPAD", "RPAD", "OVERLAY", "REPLACE", "INSERT", "REPEAT", "SPACE",
+      "CHAR", "NORMALIZE", "SOUNDEX", "JSON_VALUE", "JSON_QUERY", "JSON_OBJECT", "JSON_ARRAY", "DATABASE", "USER",
+      "SYSTEM_USER");
+
   private final SubqueryExecutor subqueryExecutor;
   private final List<String> correlationQualifiers;
   private final Set<String> correlationColumns;
@@ -52,6 +57,19 @@ public final class FunctionSupport {
       case "RAND", "RANDOM" -> true;
       default -> false;
     };
+  }
+
+  /**
+   * Identifies functions whose result is always a character string (or NULL), so
+   * their result type is known without evaluating rows. Function result types are
+   * owned here alongside the central function dispatch.
+   *
+   * @param name
+   *          SQL function name, matched without regard to case
+   * @return true for character-result functions; false for other or unknown names
+   */
+  public static boolean returnsCharacter(String name) {
+    return name != null && CHARACTER_RESULT_FUNCTIONS.contains(name.toUpperCase(Locale.ROOT));
   }
 
   /**

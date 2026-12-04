@@ -15,6 +15,7 @@ import net.sf.jsqlparser.expression.CaseExpression;
 import net.sf.jsqlparser.expression.CastExpression;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.HexValue;
+import net.sf.jsqlparser.expression.IntervalExpression;
 import net.sf.jsqlparser.expression.TranscodingFunction;
 import net.sf.jsqlparser.expression.operators.relational.Between;
 import net.sf.jsqlparser.expression.operators.relational.ComparisonOperator;
@@ -36,6 +37,7 @@ import net.sf.jsqlparser.statement.select.TableFunction;
 import net.sf.jsqlparser.statement.select.Values;
 import net.sf.jsqlparser.statement.select.WithItem;
 import org.apache.avro.Schema;
+import se.alipsa.jparq.engine.function.DateTimeFunctions;
 import se.alipsa.jparq.engine.window.WindowFunctions;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
 
@@ -166,6 +168,17 @@ public final class ArrayQueryValidation {
       public <S> Void visit(ArrayConstructor array, S context) {
         resolve(array, scope);
         return super.visit(array, context);
+      }
+
+      @Override
+      public <S> Void visit(IntervalExpression interval, S context) {
+        if (interval.getExpression() != null) {
+          DateTimeFunctions.IntervalOperand operand = DateTimeFunctions.intervalOperand(interval);
+          Expression expression = operand.operand();
+          IntervalExpressionTypes.rejectNonNumericOperand(expression,
+              expression == null ? null : resolve(expression, scope));
+        }
+        return super.visit(interval, context);
       }
 
       @Override

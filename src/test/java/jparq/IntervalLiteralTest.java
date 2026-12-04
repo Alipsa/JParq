@@ -211,6 +211,71 @@ class IntervalLiteralTest {
     SQLSyntaxErrorException multipleOperands = assertThrows(SQLSyntaxErrorException.class,
         () -> query("INTERVAL (1, 2) DAY"));
     assertEquals("42000", multipleOperands.getSQLState());
+    SQLSyntaxErrorException castOperand = assertThrows(SQLSyntaxErrorException.class,
+        () -> query("INTERVAL (CAST('3' AS VARCHAR)) DAY"));
+    assertEquals("42000", castOperand.getSQLState());
+    SQLSyntaxErrorException predicateOperand = assertThrows(SQLSyntaxErrorException.class,
+        () -> query("INTERVAL (1=1) DAY"));
+    assertEquals("42000", predicateOperand.getSQLState());
+    SQLDataException nearIntegerDay = assertThrows(SQLDataException.class,
+        () -> query("INTERVAL (CAST(2.0000000001 AS DOUBLE)) DAY"));
+    assertEquals("22007", nearIntegerDay.getSQLState());
+    SQLDataException fractionalDoubleDay = assertThrows(SQLDataException.class,
+        () -> query("INTERVAL (CAST(2.000000001 AS DOUBLE)) DAY"));
+    assertEquals("22007", fractionalDoubleDay.getSQLState());
+    assertEquals(TemporalInterval.of(Period.ofDays(2), Duration.ZERO), query("INTERVAL (CAST(2 AS DOUBLE)) DAY"));
+    assertEquals(TemporalInterval.of(Period.ZERO, Duration.ofMillis(1500)),
+        query("INTERVAL (CAST(1.5 AS DOUBLE)) SECOND"));
+  }
+
+  /**
+   * Rejects known nonnumeric interval operands from real table columns when the
+   * statement is prepared, independently of whether rows match.
+   *
+   * @param sql
+   *          the invalid interval projection
+   * @throws Exception
+   *           if the assertion cannot execute
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT INTERVAL (model) DAY FROM mtcars", "SELECT INTERVAL (model) DAY FROM mtcars WHERE 1 = 0",
+      "SELECT INTERVAL (UPPER(model)) DAY FROM mtcars", "SELECT INTERVAL (UPPER(model)) DAY FROM mtcars WHERE 1 = 0",
+      "SELECT INTERVAL (LOWER(model)) DAY FROM mtcars WHERE 1 = 0"
+  })
+  void nonnumericColumnOperandsFailPreparation(String sql) throws Exception {
+    Path tableDirectory = Path.of(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + tableDirectory);
+        var statement = connection.createStatement()) {
+      SQLSyntaxErrorException failure = assertThrows(SQLSyntaxErrorException.class, () -> statement.executeQuery(sql));
+      assertEquals("42000", failure.getSQLState());
+      assertTrue(failure.getMessage().contains("requires a numeric operand"), sql);
+    }
+  }
+
+  /**
+   * Evaluates interval operands against real table columns, including
+   * empty-result filters.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void columnOperandsFromTableColumns() throws Exception {
+    Path tableDirectory = Path.of(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + tableDirectory);
+        var statement = connection.createStatement();
+        var result = statement
+            .executeQuery("SELECT model, INTERVAL (cyl + 1) DAY FROM mtcars WHERE model = 'Datsun 710'")) {
+      assertTrue(result.next());
+      assertEquals("Datsun 710", result.getString(1));
+      assertEquals(TemporalInterval.of(Period.ofDays(5), Duration.ZERO), result.getObject(2));
+    }
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + tableDirectory);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT INTERVAL (cyl + 1) DAY FROM mtcars WHERE 1 = 0")) {
+      assertFalse(result.next());
+    }
   }
 
   /**
