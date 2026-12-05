@@ -140,7 +140,8 @@ class IntervalLiteralTest {
       "INTERVAL '1 02:30' DAY TO HOUR", "INTERVAL '1:30:45' HOUR TO MINUTE", "INTERVAL '1:60' HOUR TO MINUTE",
       "INTERVAL '1:30.5' HOUR TO MINUTE", "INTERVAL '1:30.' HOUR TO MINUTE",
       "INTERVAL '1:30:45.1234567891' HOUR TO SECOND", "INTERVAL '30..45' MINUTE TO SECOND",
-      "INTERVAL '1 02' HOUR TO MINUTE"
+      "INTERVAL '1 02' HOUR TO MINUTE", "INTERVAL '1 02:03:04.12abc' DAY TO SECOND(2)",
+      "INTERVAL '1 02:03:04.1x' DAY TO SECOND(1)"
   })
   void invalidMultiFieldQualifiers(String expression) throws Exception {
     SQLDataException failure = assertThrows(SQLDataException.class, () -> query(expression));
@@ -686,6 +687,48 @@ class IntervalLiteralTest {
     for (String unit : List.of("YEAR", "MONTH", "DAY", "HOUR", "MINUTE")) {
       SQLException failure = assertThrows(SQLException.class, () -> query("INTERVAL '0.5' " + unit));
       assertEquals("42000", failure.getSQLState());
+    }
+  }
+
+  /**
+   * Rejects a declared fractional-seconds precision on a field other than SECOND,
+   * which the standard only allows on a SECOND field.
+   *
+   * @throws Exception
+   *           if opening the connection fails
+   */
+  @Test
+  void fractionalPrecisionOnNonsecondFieldIsSyntaxError() throws Exception {
+    for (String expression : List.of("INTERVAL (1.5) DAY(2,0)", "INTERVAL (1.5) HOUR(2,0)",
+        "INTERVAL (1.99) MINUTE(2,1)", "INTERVAL '1' DAY(2,3)", "INTERVAL '1 02:03' DAY TO MINUTE(3)",
+        "INTERVAL '1-2' YEAR TO MONTH(3)", "INTERVAL '1:30' HOUR TO MINUTE(2)")) {
+      SQLException failure = assertThrows(SQLException.class, () -> query(expression));
+      assertEquals("42000", failure.getSQLState());
+      assertTrue(failure.getMessage().contains("only allowed on a SECOND field"), expression);
+    }
+  }
+
+  /**
+   * Rejects a declared fractional-seconds precision outside the supported 0 to 9
+   * range as an invalid declaration, before any row is read.
+   *
+   * @throws Exception
+   *           if opening the connection fails
+   */
+  @Test
+  void fractionalPrecisionOutOfRangeIsSyntaxError() throws Exception {
+    for (String expression : List.of("INTERVAL '1.234' SECOND(2,12)", "INTERVAL (1.234) SECOND(2,12)")) {
+      SQLException failure = assertThrows(SQLException.class, () -> query(expression));
+      assertEquals("42000", failure.getSQLState());
+      assertTrue(failure.getMessage().contains("between 0 and 9"), expression);
+    }
+    Path tableDirectory = Path.of(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + tableDirectory);
+        var statement = connection.createStatement()) {
+      SQLSyntaxErrorException failure = assertThrows(SQLSyntaxErrorException.class,
+          () -> statement.executeQuery("SELECT INTERVAL (cyl) SECOND(2,12) FROM mtcars WHERE 1 = 0"));
+      assertEquals("42000", failure.getSQLState());
+      assertTrue(failure.getMessage().contains("between 0 and 9"));
     }
   }
 

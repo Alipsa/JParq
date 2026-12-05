@@ -465,7 +465,7 @@ public final class ValueExpressionEvaluator {
     }
     BigDecimal amount = operandAmount(value, operand.qualifier());
     Integer precision = operand.declaredPrecision();
-    if (precision != null && amount.scale() > precision) {
+    if (precision != null && operand.qualifier() == IntervalQualifier.SECOND && amount.scale() > precision) {
       amount = amount.setScale(precision, RoundingMode.DOWN);
     }
     try {

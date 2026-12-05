@@ -224,6 +224,10 @@ public final class ArrayQueryValidation {
             IntervalExpressionTypes.rejectNonNumericOperand(expression,
                 DateTimeFunctions.isStaticLiteral(expression) ? null : resolve(expression, scope));
           }
+        } else {
+          // A literal carries no operand, so its qualifier precision is checked
+          // here at preparation; the evaluation path re-checks through toInterval.
+          DateTimeFunctions.rejectFractionalQualifier(interval.getIntervalQualifier(), interval);
         }
         return super.visit(interval, context);
       }

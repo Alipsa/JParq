@@ -47,8 +47,8 @@ class StringFunctionSchemasTest {
    */
   @ParameterizedTest
   @ValueSource(strings = {
-      "SUBSTRING(b, 1, 2)", "LEFT(b, 2)", "RIGHT(b, 2)", "OVERLAY(b PLACING 'x' FROM 1)", "TRIM(TRAILING 'x' FROM b)",
-      "TRIM(b)"
+      "SUBSTRING(b, 1, 2)", "SUBSTRING(b FROM 1 FOR 2)", "LEFT(b, 2)", "RIGHT(b, 2)", "OVERLAY(b PLACING 'x' FROM 1)",
+      "TRIM(TRAILING 'x' FROM b)", "TRIM(b)"
   })
   void binaryFirstArgumentYieldsBinaryResult(String sql) {
     assertEquals(Types.BINARY, JdbcTypeMapper.mapSchemaToJdbcType(resolve(sql, BINARY)));
@@ -62,8 +62,8 @@ class StringFunctionSchemasTest {
    */
   @ParameterizedTest
   @ValueSource(strings = {
-      "SUBSTRING(s, 1, 2)", "LEFT(s, 2)", "RIGHT(s, 2)", "OVERLAY(s PLACING 'x' FROM 1)", "TRIM(TRAILING 'x' FROM s)",
-      "TRIM(s)"
+      "SUBSTRING(s, 1, 2)", "SUBSTRING(s FROM 1 FOR 2)", "LEFT(s, 2)", "RIGHT(s, 2)", "OVERLAY(s PLACING 'x' FROM 1)",
+      "TRIM(TRAILING 'x' FROM s)", "TRIM(s)"
   })
   void characterFirstArgumentYieldsCharacterResult(String sql) {
     assertEquals(Types.VARCHAR, JdbcTypeMapper.mapSchemaToJdbcType(resolve(sql, STRING)));

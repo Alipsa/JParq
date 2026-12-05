@@ -559,7 +559,10 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
     String clock = parts[1];
     if (fractionalPrecision != null) {
       int decimal = clock.lastIndexOf('.');
-      if (decimal >= 0 && clock.length() - decimal - 1 > fractionalPrecision) {
+      String fraction = decimal >= 0 ? clock.substring(decimal + 1) : "";
+      // Truncate only an all-digit fraction: any non-digit after the kept digits
+      // must still fail the clock parse instead of being silently dropped.
+      if (decimal >= 0 && fraction.chars().allMatch(Character::isDigit) && fraction.length() > fractionalPrecision) {
         clock = fractionalPrecision == 0
             ? clock.substring(0, decimal)
             : clock.substring(0, decimal + 1 + fractionalPrecision);

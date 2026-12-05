@@ -459,8 +459,9 @@ public final class DateTimeFunctions {
    * @return the declared unit, its explicit precision, and the real operand
    * @throws IllegalArgumentException
    *           carrying SQLState 42000 when the expression does not carry exactly
-   *           one operand, or SQLState 0A000 when the declared unit is
-   *           unsupported or compound
+   *           one operand, or when a fractional-seconds precision is declared on
+   *           a non-SECOND field or exceeds nine digits, or SQLState 0A000 when
+   *           the declared unit is unsupported or compound
    */
   public static IntervalOperand intervalOperand(IntervalExpression expr) {
     Expression operand = expr.getExpression();
@@ -488,7 +489,38 @@ public final class DateTimeFunctions {
       throw SqlExceptions.unsupportedFeature(message);
     }
     IntervalQualifier declared = unitCarrier.getIntervalQualifier();
+    rejectFractionalQualifier(declared, expr);
     return new IntervalOperand(qualifier, declared == null ? null : declared.getFractionalSecondsPrecision(), operand);
+  }
+
+  /**
+   * Rejects a declared interval qualifier whose fractional-seconds precision is
+   * invalid: the standard only allows that precision on a SECOND field, and the
+   * implementation supports at most nine fractional digits. Both are invalid
+   * declarations, reported before any row is read.
+   *
+   * @param qualifier
+   *          the declared interval qualifier, possibly {@code null}
+   * @param expression
+   *          the interval expression, for diagnostics
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a fractional-seconds precision is
+   *           declared on a non-SECOND field or exceeds nine digits
+   */
+  public static void rejectFractionalQualifier(IntervalQualifier qualifier, Expression expression) {
+    Integer precision = qualifier == null ? null : qualifier.getFractionalSecondsPrecision();
+    if (precision == null) {
+      return;
+    }
+    String field = qualifier.getTrailingField() != null ? qualifier.getTrailingField() : qualifier.getLeadingField();
+    if (!"SECOND".equalsIgnoreCase(field)) {
+      throw SqlExceptions.syntaxFailure(
+          "Fractional seconds precision is only allowed on a SECOND field: " + SqlExceptions.describe(expression));
+    }
+    if (precision < 0 || precision > 9) {
+      throw SqlExceptions.syntaxFailure(
+          "Interval fractional seconds precision must be between 0 and 9: " + SqlExceptions.describe(expression));
+    }
   }
 
   /**
@@ -540,8 +572,10 @@ public final class DateTimeFunctions {
    * @throws IllegalArgumentException
    *           if parsing fails, carrying SQLState 22007 for invalid interval text
    *           or 22003 for numeric values that cannot be represented; unsupported
-   *           qualifiers and expression operands carry SQLState 0A000, and
-   *           fractional non-SECOND fields carry syntax SQLState 42000
+   *           qualifiers and expression operands carry SQLState 0A000, and a
+   *           fractional amount on a non-SECOND field, or a fractional-seconds
+   *           precision on a non-SECOND field or above nine digits, carry syntax
+   *           SQLState 42000
    */
   @SuppressWarnings("deprecation") // Preserve legacy non-standard interval units.
   public static TemporalInterval toInterval(IntervalExpression expr) {
@@ -562,10 +596,10 @@ public final class DateTimeFunctions {
         && expr.getParameter() != null && expr.getParameter().replace("'", "").matches("[+-]?\\d*\\.\\d+")) {
       throw SqlExceptions.syntaxFailure("Fractional fields require SECOND in an INTERVAL literal: " + expr);
     }
+    rejectFractionalQualifier(qualifier, expr);
     Integer precision = qualifier == null ? null : qualifier.getFractionalSecondsPrecision();
     try {
-      TemporalInterval interval = TemporalInterval.parse(expr.getParameter(), unit, precision);
-      return precision == null ? interval : interval.withFractionalPrecision(precision);
+      return TemporalInterval.parse(expr.getParameter(), unit, precision);
     } catch (UnsupportedOperationException failure) {
       String message = failure.getMessage();
       throw SqlExceptions.unsupportedFeature(message, failure);
