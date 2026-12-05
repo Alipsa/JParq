@@ -308,7 +308,7 @@ public class JParqResultSet extends ResultSetAdapter {
       labels = new ArrayList<>(aggregatePlan.labels());
       physical = null;
       canonicalLookup = null;
-      List<String> correlationColumns = buildCorrelationColumns(canonicalLookup, labels, labels);
+      List<String> correlationColumns = buildCorrelationColumns(canonicalLookup, labels);
       List<String> correlationCanonical = new ArrayList<>(labels.size());
       for (int i = 0; i < labels.size(); i++) {
         String canonical = null;
@@ -471,7 +471,7 @@ public class JParqResultSet extends ResultSetAdapter {
           }
         }
       }
-      List<String> correlationColumns = buildCorrelationColumns(this.canonicalColumnNames, correlationLabels, proj);
+      List<String> correlationColumns = buildCorrelationColumns(this.canonicalColumnNames, correlationLabels);
       this.unqualifiedColumnMapping = enrichUnqualifiedMapping(normalizedUnqualifiedMapping, correlationColumns,
           schema);
       this.qualifierColumnMapping = CorrelationContextBuilder.build(queryQualifiers, correlationLabels,
@@ -1042,23 +1042,26 @@ public class JParqResultSet extends ResultSetAdapter {
    * available canonical names with projection labels to ensure aliases remain
    * addressable.
    *
+   * <p>
+   * Positions without a canonical name fall back to the label at the same
+   * position: the labels list already carries the physical names appended for
+   * residual evaluation, so the positional zip keeps every appended name bound to
+   * itself. Deriving the fallback from a separately built physical column list
+   * would misalign labels and canonical names whenever repeated projection labels
+   * collapse in that list, corrupting source WHERE name binding (#353).
+   * </p>
+   *
    * @param canonicalColumns
    *          canonical column names if available, otherwise {@code null}
    * @param labels
    *          projection labels in display order
-   * @param fallback
-   *          fallback column identifiers to use when no canonical names exist
    * @return ordered list of correlation columns aligned with the projection
    */
-  private static List<String> buildCorrelationColumns(List<String> canonicalColumns, List<String> labels,
-      List<String> fallback) {
+  private static List<String> buildCorrelationColumns(List<String> canonicalColumns, List<String> labels) {
     if (labels != null && !labels.isEmpty()) {
       List<String> correlation = new ArrayList<>(labels.size());
       for (int i = 0; i < labels.size(); i++) {
         String canonical = canonicalColumns != null && i < canonicalColumns.size() ? canonicalColumns.get(i) : null;
-        if ((canonical == null || canonical.isBlank()) && fallback != null && i < fallback.size()) {
-          canonical = fallback.get(i);
-        }
         if (canonical == null || canonical.isBlank()) {
           canonical = labels.get(i);
         }
@@ -1066,10 +1069,7 @@ public class JParqResultSet extends ResultSetAdapter {
       }
       return correlation;
     }
-    if (canonicalColumns != null) {
-      return new ArrayList<>(canonicalColumns);
-    }
-    return fallback == null ? new ArrayList<>() : new ArrayList<>(fallback);
+    return canonicalColumns == null ? new ArrayList<>() : new ArrayList<>(canonicalColumns);
   }
 
   /**
