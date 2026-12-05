@@ -560,9 +560,11 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
     if (fractionalPrecision != null) {
       int decimal = clock.lastIndexOf('.');
       String fraction = decimal >= 0 ? clock.substring(decimal + 1) : "";
-      // Truncate only an all-digit fraction: any non-digit after the kept digits
-      // must still fail the clock parse instead of being silently dropped.
-      if (decimal >= 0 && fraction.chars().allMatch(Character::isDigit) && fraction.length() > fractionalPrecision) {
+      // Truncate only an all-ASCII-digit fraction: any other character (including
+      // non-ASCII Unicode digits) after the kept digits must still fail the clock
+      // parse instead of being silently dropped.
+      if (decimal >= 0 && fraction.chars().allMatch(c -> c >= '0' && c <= '9')
+          && fraction.length() > fractionalPrecision) {
         clock = fractionalPrecision == 0
             ? clock.substring(0, decimal)
             : clock.substring(0, decimal + 1 + fractionalPrecision);

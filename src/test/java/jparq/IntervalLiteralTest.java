@@ -141,7 +141,8 @@ class IntervalLiteralTest {
       "INTERVAL '1:30.5' HOUR TO MINUTE", "INTERVAL '1:30.' HOUR TO MINUTE",
       "INTERVAL '1:30:45.1234567891' HOUR TO SECOND", "INTERVAL '30..45' MINUTE TO SECOND",
       "INTERVAL '1 02' HOUR TO MINUTE", "INTERVAL '1 02:03:04.12abc' DAY TO SECOND(2)",
-      "INTERVAL '1 02:03:04.1x' DAY TO SECOND(1)"
+      "INTERVAL '1 02:03:04.1x' DAY TO SECOND(1)", "INTERVAL '1 02:03:04.12\u0663' DAY TO SECOND(2)",
+      "INTERVAL '1 02:03:04.12\uFF134' DAY TO SECOND(2)"
   })
   void invalidMultiFieldQualifiers(String expression) throws Exception {
     SQLDataException failure = assertThrows(SQLDataException.class, () -> query(expression));
