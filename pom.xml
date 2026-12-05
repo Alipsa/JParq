@@ -55,9 +55,9 @@
            jackson-annotations) on the same major.minor version, as Jackson
            requires; patch versions may differ (micro-patch BOMs pair, for
            example, core 2.12.7 with databind 2.12.7.1). Without this import
-           a transitive jackson-core from Avro, Hadoop or Parquet can win
-           Maven's conflict resolution and leave databind running against an
-           older core. The BOM also controls the versions of the Jackson
+           a transitive jackson-core from Avro or Hadoop can win Maven's
+           conflict resolution and leave databind running against an older
+           core. The BOM also controls the versions of the Jackson
            dependencies declared below. -->
       <dependency>
         <groupId>com.fasterxml.jackson</groupId>
@@ -332,6 +332,9 @@
         <version>2.25.3</version>
         <configuration>
           <rulesUri>file://${basedir}/version-plugin-rules.xml</rulesUri>
+          <!-- Avoids listing every jackson-bom module in update reports;
+               only the Jackson dependencies actually used are reported. -->
+          <processDependencyManagementTransitive>false</processDependencyManagementTransitive>
         </configuration>
       </plugin>
       <plugin>

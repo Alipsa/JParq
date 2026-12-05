@@ -14,9 +14,9 @@ import org.junit.jupiter.api.Test;
  * Jackson requires jackson-core and jackson-databind to share the same
  * major.minor version; patch versions may differ, since the official BOMs can
  * pair, for example, core 2.12.7 with databind 2.12.7.1. The pom imports
- * jackson-bom to align the components, but a transitive jackson-core from Avro,
- * Hadoop or Parquet can still win Maven's conflict resolution if the BOM is
- * ever removed, silently leaving databind running against an older core.
+ * jackson-bom to align the components, but a transitive jackson-core from Avro
+ * or Hadoop can still win Maven's conflict resolution if the BOM is ever
+ * removed, silently leaving databind running against an older core.
  * </p>
  */
 class JacksonVersionAlignmentTest {
