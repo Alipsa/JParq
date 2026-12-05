@@ -52,10 +52,13 @@
   <dependencyManagement>
     <dependencies>
       <!-- Aligns all Jackson core components (jackson-core, jackson-databind,
-           jackson-annotations) on ${jackson.version}. Jackson requires them to
-           share the same version, but without this import a transitive
-           jackson-core from Avro, Hadoop or Parquet can win Maven's conflict
-           resolution and leave databind running against an older core. -->
+           jackson-annotations) on the same major.minor version, as Jackson
+           requires; patch versions may differ (micro-patch BOMs pair, for
+           example, core 2.12.7 with databind 2.12.7.1). Without this import
+           a transitive jackson-core from Avro, Hadoop or Parquet can win
+           Maven's conflict resolution and leave databind running against an
+           older core. The BOM also controls the versions of the Jackson
+           dependencies declared below. -->
       <dependency>
         <groupId>com.fasterxml.jackson</groupId>
         <artifactId>jackson-bom</artifactId>
@@ -87,10 +90,14 @@
       <artifactId>avro</artifactId>
       <version>${avro.version}</version>
     </dependency>
+    <!-- Versions managed by the jackson-bom import above -->
+    <dependency> <!-- direct use: JsonProcessingException in JsonFunctions -->
+      <groupId>com.fasterxml.jackson.core</groupId>
+      <artifactId>jackson-core</artifactId>
+    </dependency>
     <dependency>
       <groupId>com.fasterxml.jackson.core</groupId>
       <artifactId>jackson-databind</artifactId>
-      <version>${jackson.version}</version>
     </dependency>
     <!-- Minimal Hadoop bits needed by parquet-hadoop -->
     <dependency>
