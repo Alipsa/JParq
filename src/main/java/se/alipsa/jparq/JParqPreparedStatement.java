@@ -222,6 +222,13 @@ public class JParqPreparedStatement implements PreparedStatement {
   private final Map<String, List<Integer>> namedParameterIndexes;
   private final boolean hasParameters;
   /**
+   * Set for bound parameter re-plans, whose SQL renders substituted parameter
+   * literals: the pre-substitution SQL already passed interval operand
+   * validation, and substituted values classify by their evaluated type at
+   * execution.
+   */
+  private final boolean operandsPreValidated;
+  /**
    * Defers full planning for datetime-dependent statements until execution.
    * Preparation validates syntax only; table and column validation and detailed
    * pushdown information are deferred, as for parameterized statements. Issue
@@ -276,7 +283,7 @@ public class JParqPreparedStatement implements PreparedStatement {
 
   JParqPreparedStatement(JParqStatement stmt, String sql, Map<Identifier, CteResult> inheritedCtes,
       boolean ownsStatement) throws SQLException {
-    this(stmt, sql, inheritedCtes, ownsStatement, null, false);
+    this(stmt, sql, inheritedCtes, ownsStatement, null, false, false);
   }
 
   /**
@@ -295,11 +302,15 @@ public class JParqPreparedStatement implements PreparedStatement {
    * @param nested
    *          whether this is a generated nested shape whose SQL may carry private
    *          correlated bindings
+   * @param operandsPreValidated
+   *          whether interval operand validation already ran on the
+   *          pre-parameter-substitution SQL of this shape
    * @throws SQLException
    *           if planning or materialization fails
    */
   private JParqPreparedStatement(JParqStatement stmt, String sql, Map<Identifier, CteResult> inheritedCtes,
-      boolean ownsStatement, SubqueryExecutor.ExecutionPlans reusablePlan, boolean nested) throws SQLException {
+      boolean ownsStatement, SubqueryExecutor.ExecutionPlans reusablePlan, boolean nested, boolean operandsPreValidated)
+      throws SQLException {
     this.stmt = stmt;
     this.reusablePlan = reusablePlan;
     this.executionPlans = reusablePlan;
@@ -310,6 +321,7 @@ public class JParqPreparedStatement implements PreparedStatement {
     this.parameterCount = parseResult.parameterCount();
     this.namedParameterIndexes = parseResult.namedParameterIndexes();
     this.hasParameters = parameterCount > 0;
+    this.operandsPreValidated = operandsPreValidated;
     // Preparation validates the statement's clause scopes, including the
     // rejection of window functions the SQL standard does not permit. A
     // reusable plan is only passed for the parameterless nested shapes, so
@@ -319,7 +331,9 @@ public class JParqPreparedStatement implements PreparedStatement {
     // came from.
     SqlParser.PreparedQuery preparation;
     try {
-      preparation = reusablePlan != null && !hasParameters ? null : SqlParser.prepareQuery(originalSql);
+      preparation = reusablePlan != null && !hasParameters
+          ? null
+          : SqlParser.prepareQuery(originalSql, operandsPreValidated);
     } catch (RuntimeException exception) {
       throw SqlExceptions.wrap("Failed to prepare query: " + sql, exception, preparationDiagnostics());
     }
@@ -639,7 +653,7 @@ public class JParqPreparedStatement implements PreparedStatement {
       return executeReplannedQuery();
     }
     if (reusablePlan == null) {
-      executionPlans = new SubqueryExecutor.ExecutionPlans(validatedTables);
+      executionPlans = new SubqueryExecutor.ExecutionPlans(validatedTables, operandsPreValidated);
     }
     Connection conn = getConnection();
     JParqDatabaseMetaData metaData = (JParqDatabaseMetaData) conn.getMetaData();
@@ -720,7 +734,7 @@ public class JParqPreparedStatement implements PreparedStatement {
       JParqResultSet rs;
       try {
         rs = new JParqResultSet(reader, parsedSelect, resultTableName, resultSchema, tableCatalog, residualExpression,
-            labels, physical, subqueryExecutor);
+            labels, physical, subqueryExecutor, operandsPreValidated);
         rs.setMetadataSchema(resultMetadata);
       } catch (SQLException | RuntimeException exception) {
         try {
@@ -1236,7 +1250,9 @@ public class JParqPreparedStatement implements PreparedStatement {
    */
   private Schema derivedColumnSchema(SqlParser.TableReference input, String name, Function<Column, Schema> outer,
       List<SqlParser.CommonTableExpression> ctes, CteMemo memo) throws SQLException {
-    SqlParser.Query query = input.subquery() == null ? SqlParser.parseQuery(input.subquerySql()) : input.subquery();
+    SqlParser.Query query = input.subquery() == null
+        ? SqlParser.parseQuery(input.subquerySql(), true, operandsPreValidated)
+        : input.subquery();
     return queryColumnSchema(query, name, input.columnAliases(), outer, ctes, memo == null ? CteMemo.fresh() : memo);
   }
 
@@ -1289,7 +1305,9 @@ public class JParqPreparedStatement implements PreparedStatement {
         if (ExpressionEvaluator.unwrapParenthesis(expression) instanceof NullValue) {
           return Schema.create(Schema.Type.NULL);
         }
-        var plans = executionPlans == null ? new SubqueryExecutor.ExecutionPlans(validatedTables) : executionPlans;
+        var plans = executionPlans == null
+            ? new SubqueryExecutor.ExecutionPlans(validatedTables, operandsPreValidated)
+            : executionPlans;
         try (var executor = new SubqueryExecutor(stmt.getConn(),
             sql -> prepareSubqueryStatement(sql, cteResults, inheritedCancellation, plans), this::subqueryTableColumns,
             plans, reference -> columns.apply(correlatedColumn(reference)))) {
@@ -1537,7 +1555,7 @@ public class JParqPreparedStatement implements PreparedStatement {
       // It never executes rows, so it does not retain the statements it
       // prepares for metadata.
       declarationExecutor = createSubqueryExecutor(inheritedCancellation,
-          new SubqueryExecutor.ExecutionPlans(validatedTables), false);
+          new SubqueryExecutor.ExecutionPlans(validatedTables, operandsPreValidated), false);
     }
     return declarationExecutor;
   }
@@ -1726,7 +1744,9 @@ public class JParqPreparedStatement implements PreparedStatement {
     try (var execution = stmt.beginExecution(cancellation)) {
       execution.cancellation().checkCanceled();
       var shape = plans == null ? null : plans.child(sql);
-      var prepared = new JParqPreparedStatement(stmt, sql, inherited, false, shape, true);
+      // The nested SQL is a fragment of this statement's SQL, so it inherits
+      // this statement's interval operand validation state.
+      var prepared = new JParqPreparedStatement(stmt, sql, inherited, false, shape, true, operandsPreValidated);
       prepared.inheritedCancellation = execution.cancellation();
       return prepared;
     }
@@ -3951,7 +3971,12 @@ public class JParqPreparedStatement implements PreparedStatement {
           : intervalDeclaration;
       if (columnValues.stream().allMatch(Objects::isNull)) {
         Schema declared = valueColumnSchema(valueTable, columnNames.get(i), column -> null);
-        if (declared != null && declared.getType() != Schema.Type.NULL) {
+        // An untyped NULL literal declares no value type, so the column stays
+        // NULL-typed instead of inheriting the inferred default: a NULL value
+        // is compatible with any type.
+        if (declared == null || declared.getType() == Schema.Type.NULL) {
+          valueSchema = Schema.create(Schema.Type.NULL);
+        } else {
           valueSchema = declared;
         }
       }
@@ -3962,7 +3987,9 @@ public class JParqPreparedStatement implements PreparedStatement {
     Set<String> usedNames = new LinkedHashSet<>();
     for (int i = 0; i < columnNames.size(); i++) {
       Schema valueSchema = valueSchemas.get(i);
-      Schema union = Schema.createUnion(List.of(Schema.create(Schema.Type.NULL), valueSchema));
+      Schema union = valueSchema.getType() == Schema.Type.NULL
+          ? valueSchema
+          : Schema.createUnion(List.of(Schema.create(Schema.Type.NULL), valueSchema));
       String label = columnNames.get(i);
       Field field = new Field(MaterializedNames.allocate(label, usedNames), union, null, Field.NULL_DEFAULT_VALUE);
       field.addProp(MaterializedNames.SQL_LABEL, label);
@@ -5069,7 +5096,8 @@ public class JParqPreparedStatement implements PreparedStatement {
   private void validateArrayDeclarations(SqlParser.Select query, Schema schema, String schemaName,
       Map<Identifier, CteResult> ctes, Configuration configuration) {
     new JParqResultSetMetaData(schema, query.labels(), query.columnNames(), null, null, schemaName, null,
-        query.expressions()).validateArrayDeclarations(query, table -> subqueryTableSchema(table, ctes, configuration));
+        query.expressions()).validateArrayDeclarations(query, table -> subqueryTableSchema(table, ctes, configuration),
+            operandsPreValidated);
   }
 
   private Schema schemaForTableReference(SqlParser.TableReference ref) throws SQLException {
@@ -6482,7 +6510,7 @@ public class JParqPreparedStatement implements PreparedStatement {
       boundStatement.close();
       boundStatement = null;
     }
-    boundStatement = new JParqPreparedStatement(stmt, boundSql, inheritedCteContext, false, null, nested);
+    boundStatement = new JParqPreparedStatement(stmt, boundSql, inheritedCteContext, false, null, nested, true);
     boundStatement.inheritedCancellation = inheritedCancellation;
     JParqResultSet resultSet = boundStatement.executeQuery();
     boundStatementStale = false;

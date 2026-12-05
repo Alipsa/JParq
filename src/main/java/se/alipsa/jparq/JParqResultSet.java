@@ -223,6 +223,42 @@ public class JParqResultSet extends ResultSetAdapter {
       String tableCatalog, Expression residual, List<String> columnOrder, // projection labels (aliases) or null
       List<String> physicalColumnOrder, SubqueryExecutor subqueryExecutor) // physical names (may be null)
       throws SQLException {
+    this(reader, select, tableName, tableSchema, tableCatalog, residual, columnOrder, physicalColumnOrder,
+        subqueryExecutor, false);
+  }
+
+  /**
+   * Creates a result set, optionally deferring interval operand validation that
+   * already ran on the pre-parameter-substitution SQL.
+   *
+   * @param reader
+   *          the source of rows
+   * @param select
+   *          the parsed SELECT plan
+   * @param tableName
+   *          the name of the table
+   * @param tableSchema
+   *          schema that owns the table or {@code null} for derived results
+   * @param tableCatalog
+   *          catalog reported for the result set, typically the base directory
+   * @param residual
+   *          the residual WHERE expression (may be null)
+   * @param columnOrder
+   *          the projection column labels (aliases) or null
+   * @param physicalColumnOrder
+   *          the physical column names (may be null)
+   * @param subqueryExecutor
+   *          executor used to evaluate subqueries during row materialization
+   * @param operandsPreValidated
+   *          whether interval operand validation already ran on the
+   *          pre-parameter-substitution SQL
+   * @throws SQLException
+   *           if reading fails
+   */
+  public JParqResultSet(RecordReader reader, SqlParser.Select select, String tableName, String tableSchema,
+      String tableCatalog, Expression residual, List<String> columnOrder, // projection labels (aliases) or null
+      List<String> physicalColumnOrder, SubqueryExecutor subqueryExecutor, // physical names (may be null)
+      boolean operandsPreValidated) throws SQLException {
     this.tableName = tableName;
     this.tableSchema = tableSchema;
     this.tableCatalog = tableCatalog;
@@ -260,7 +296,8 @@ public class JParqResultSet extends ResultSetAdapter {
 
     try {
       new JParqResultSetMetaData(reader.schema(), labels, physical, canonicalLookup, tableName, tableSchema,
-          tableCatalog, selectExpressions, metadataSourceMappings).validateArrayDeclarations(select, table -> null);
+          tableCatalog, selectExpressions, metadataSourceMappings)
+          .validateArrayDeclarations(select, table -> null, operandsPreValidated);
     } catch (RuntimeException failure) {
       throw SqlExceptions.wrap("Invalid projection declaration", failure);
     }

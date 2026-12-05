@@ -34,10 +34,18 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TimeZone;
+import net.sf.jsqlparser.expression.BooleanValue;
 import net.sf.jsqlparser.expression.CastExpression;
+import net.sf.jsqlparser.expression.DateTimeLiteralExpression;
+import net.sf.jsqlparser.expression.DateValue;
+import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.expression.Function;
 import net.sf.jsqlparser.expression.IntervalExpression;
 import net.sf.jsqlparser.expression.IntervalQualifier;
+import net.sf.jsqlparser.expression.StringValue;
 import net.sf.jsqlparser.expression.TimeKeyExpression;
+import net.sf.jsqlparser.expression.TimeValue;
+import net.sf.jsqlparser.expression.TimestampValue;
 import net.sf.jsqlparser.statement.create.table.ColDataType;
 import se.alipsa.jparq.engine.BooleanCasts;
 import se.alipsa.jparq.engine.DecimalCasts;
@@ -407,9 +415,156 @@ public final class DateTimeFunctions {
   }
 
   /**
-   * Parses an interval using its structured SQL qualifier, or the legacy unit
-   * field when no qualifier is present. Unqualified literals contain value/unit
-   * pairs in a single string.
+   * Reports the unit declared by an interval expression: the structured SQL
+   * qualifier when present, otherwise the legacy unit field.
+   *
+   * @param expr
+   *          the interval expression, or null
+   * @return the unit text such as {@code DAY} or {@code DAY TO SECOND}, or null
+   *         when no unit is declared
+   */
+  public static String intervalUnit(IntervalExpression expr) {
+    if (expr == null) {
+      return null;
+    }
+    IntervalQualifier qualifier = expr.getIntervalQualifier();
+    return qualifier == null
+        ? expr.getIntervalType()
+        : qualifier.getTrailingField() == null
+            ? qualifier.getLeadingField()
+            : qualifier.getLeadingField() + " TO " + qualifier.getTrailingField();
+  }
+
+  /**
+   * The declared unit and real operand of an interval value expression.
+   *
+   * @param qualifier
+   *          the declared single-field unit
+   * @param declaredPrecision
+   *          explicitly declared fractional-second digits, or null when absent
+   * @param operand
+   *          the expression evaluated against the row to produce the amount
+   */
+  public record IntervalOperand(se.alipsa.jparq.helper.IntervalQualifier qualifier, Integer declaredPrecision,
+      Expression operand) {
+  }
+
+  /**
+   * Resolves the real operand of an interval value expression: nested interval
+   * expressions carry the declared unit, and a wrapper function carries the
+   * parenthesized operand. The declared unit must be a supported single field.
+   *
+   * @param expr
+   *          the interval expression with an expression operand
+   * @return the declared unit, its explicit precision, and the real operand
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when the expression does not carry exactly
+   *           one operand, or when a fractional-seconds precision is declared on
+   *           a non-SECOND field or exceeds nine digits, or SQLState 0A000 when
+   *           the declared unit is unsupported or compound
+   */
+  public static IntervalOperand intervalOperand(IntervalExpression expr) {
+    Expression operand = expr.getExpression();
+    IntervalExpression unitCarrier = expr;
+    // A nested interval literal carries no further operand, so it is the
+    // operand itself rather than another unit carrier to descend into.
+    while (operand instanceof IntervalExpression nested && nested.getExpression() != null) {
+      unitCarrier = nested;
+      operand = nested.getExpression();
+    }
+    if (operand instanceof Function function && "INTERVAL".equalsIgnoreCase(function.getName())) {
+      if (function.getParameters() == null || function.getParameters().size() != 1) {
+        throw SqlExceptions
+            .syntaxFailure("INTERVAL value expression requires exactly one operand: " + SqlExceptions.describe(expr));
+      }
+      operand = function.getParameters().getFirst();
+    }
+    String unit = intervalUnit(unitCarrier);
+    if (unit == null || !TemporalInterval.supportsUnit(unit)) {
+      throw SqlExceptions.unsupportedFeature("Unsupported interval unit: " + unit);
+    }
+    se.alipsa.jparq.helper.IntervalQualifier qualifier = se.alipsa.jparq.helper.IntervalQualifier.fromUnit(unit);
+    if (qualifier.leading() != qualifier.trailing()) {
+      String message = "Unsupported interval expression operand: " + SqlExceptions.describe(expr);
+      throw SqlExceptions.unsupportedFeature(message);
+    }
+    IntervalQualifier declared = unitCarrier.getIntervalQualifier();
+    rejectFractionalQualifier(declared, expr);
+    return new IntervalOperand(qualifier, declared == null ? null : declared.getFractionalSecondsPrecision(), operand);
+  }
+
+  /**
+   * Rejects a declared interval qualifier whose fractional-seconds precision is
+   * invalid: the standard only allows that precision on a SECOND field, and the
+   * implementation supports at most nine fractional digits. Both are invalid
+   * declarations, reported before any row is read.
+   *
+   * @param qualifier
+   *          the declared interval qualifier, possibly {@code null}
+   * @param expression
+   *          the interval expression, for diagnostics
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a fractional-seconds precision is
+   *           declared on a non-SECOND field or exceeds nine digits
+   */
+  public static void rejectFractionalQualifier(IntervalQualifier qualifier, Expression expression) {
+    Integer precision = qualifier == null ? null : qualifier.getFractionalSecondsPrecision();
+    if (precision == null) {
+      return;
+    }
+    String field = qualifier.getTrailingField() != null ? qualifier.getTrailingField() : qualifier.getLeadingField();
+    if (!"SECOND".equalsIgnoreCase(field)) {
+      throw SqlExceptions.syntaxFailure(
+          "Fractional seconds precision is only allowed on a SECOND field: " + SqlExceptions.describe(expression));
+    }
+    if (precision < 0 || precision > 9) {
+      throw SqlExceptions.syntaxFailure(
+          "Interval fractional seconds precision must be between 0 and 9: " + SqlExceptions.describe(expression));
+    }
+  }
+
+  /**
+   * Identifies interval value expression operands that are static non-numeric
+   * literals, whose type is known without evaluating rows.
+   *
+   * @param operand
+   *          the real operand of an interval value expression, possibly null
+   * @return whether the operand is a boolean, string, date, time, or timestamp
+   *         literal or a nested interval literal
+   */
+  public static boolean isStaticLiteral(Expression operand) {
+    return operand instanceof BooleanValue || operand instanceof StringValue || operand instanceof DateValue
+        || operand instanceof TimeValue || operand instanceof TimestampValue
+        || operand instanceof DateTimeLiteralExpression || operand instanceof IntervalExpression;
+  }
+
+  /**
+   * Rejects interval value expression operands that are static non-numeric
+   * literals. Preparation-time validation calls this before rows exist; values
+   * that are only known at evaluation time are classified by the numeric check on
+   * the evaluated value instead.
+   *
+   * @param operand
+   *          the real operand of an interval value expression, possibly null
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when the operand is a boolean, string,
+   *           date, time, or timestamp literal or a nested interval literal
+   */
+  public static void rejectNonNumericLiteral(Expression operand) {
+    if (isStaticLiteral(operand)) {
+      throw SqlExceptions
+          .syntaxFailure("INTERVAL value expression requires a numeric operand: " + SqlExceptions.describe(operand));
+    }
+  }
+
+  /**
+   * Parses an interval literal using its structured SQL qualifier, or the legacy
+   * unit field when no qualifier is present. Unqualified literals contain
+   * value/unit pairs in a single string. Expression operands are evaluated with
+   * row context by the value evaluator and are rejected here.
+   *
+   * Fractional seconds beyond a declared seconds precision are truncated to the
+   * declared digits, matching the standard's interval literal rules.
    *
    * @param expr
    *          the interval expression
@@ -417,8 +572,10 @@ public final class DateTimeFunctions {
    * @throws IllegalArgumentException
    *           if parsing fails, carrying SQLState 22007 for invalid interval text
    *           or 22003 for numeric values that cannot be represented; unsupported
-   *           qualifiers and expression operands carry SQLState 0A000, and
-   *           fractional non-SECOND fields carry syntax SQLState 42000
+   *           qualifiers and expression operands carry SQLState 0A000, and a
+   *           fractional amount on a non-SECOND field, or a fractional-seconds
+   *           precision on a non-SECOND field or above nine digits, carry syntax
+   *           SQLState 42000
    */
   @SuppressWarnings("deprecation") // Preserve legacy non-standard interval units.
   public static TemporalInterval toInterval(IntervalExpression expr) {
@@ -426,11 +583,7 @@ public final class DateTimeFunctions {
       return TemporalInterval.of(Period.ZERO, Duration.ZERO);
     }
     IntervalQualifier qualifier = expr.getIntervalQualifier();
-    String unit = qualifier == null
-        ? expr.getIntervalType()
-        : qualifier.getTrailingField() == null
-            ? qualifier.getLeadingField()
-            : qualifier.getLeadingField() + " TO " + qualifier.getTrailingField();
+    String unit = intervalUnit(expr);
     if (expr.getExpression() != null) {
       String message = "Unsupported interval expression operand: " + SqlExceptions.describe(expr);
       throw SqlExceptions.unsupportedFeature(message);
@@ -443,10 +596,10 @@ public final class DateTimeFunctions {
         && expr.getParameter() != null && expr.getParameter().replace("'", "").matches("[+-]?\\d*\\.\\d+")) {
       throw SqlExceptions.syntaxFailure("Fractional fields require SECOND in an INTERVAL literal: " + expr);
     }
+    rejectFractionalQualifier(qualifier, expr);
+    Integer precision = qualifier == null ? null : qualifier.getFractionalSecondsPrecision();
     try {
-      TemporalInterval interval = TemporalInterval.parse(expr.getParameter(), unit);
-      Integer precision = qualifier == null ? null : qualifier.getFractionalSecondsPrecision();
-      return precision == null ? interval : interval.withFractionalPrecision(precision);
+      return TemporalInterval.parse(expr.getParameter(), unit, precision);
     } catch (UnsupportedOperationException failure) {
       String message = failure.getMessage();
       throw SqlExceptions.unsupportedFeature(message, failure);

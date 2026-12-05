@@ -4,6 +4,7 @@ import java.sql.JDBCType;
 import java.sql.Types;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import net.sf.jsqlparser.expression.AnalyticExpression;
 import net.sf.jsqlparser.expression.ArrayConstructor;
 import net.sf.jsqlparser.expression.BinaryExpression;
@@ -13,16 +14,21 @@ import net.sf.jsqlparser.expression.CastExpression;
 import net.sf.jsqlparser.expression.DateTimeLiteralExpression;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.Function;
+import net.sf.jsqlparser.expression.JsonFunction;
+import net.sf.jsqlparser.expression.JsonFunctionType;
 import net.sf.jsqlparser.expression.NullValue;
 import net.sf.jsqlparser.expression.SignedExpression;
 import net.sf.jsqlparser.expression.StringValue;
 import net.sf.jsqlparser.expression.TimeKeyExpression;
 import net.sf.jsqlparser.expression.TranscodingFunction;
+import net.sf.jsqlparser.expression.TrimFunction;
+import net.sf.jsqlparser.expression.operators.arithmetic.Concat;
 import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.statement.select.Select;
 import org.apache.avro.Schema;
 import se.alipsa.jparq.NumericType;
+import se.alipsa.jparq.engine.function.FunctionSupport;
 import se.alipsa.jparq.engine.function.StructArrayTypes;
 import se.alipsa.jparq.helper.IntervalType;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
@@ -33,6 +39,16 @@ public final class ArrayExpressionSchemas {
   /** Prevents utility class construction. */
   private ArrayExpressionSchemas() {
   }
+
+  /**
+   * String functions with standard binary variants whose result follows a binary
+   * first argument: SUBSTRING, TRIM, and OVERLAY, plus the LEFT and RIGHT
+   * extensions of substring. Binary operands to these functions are still
+   * rejected at evaluation (see issue #461), so this only makes the
+   * preparation-time declaration correct for when that changes.
+   */
+  private static final Set<String> BINARY_RESULT_STRING_FUNCTIONS = Set.of("SUBSTRING", "TRIM", "OVERLAY", "LEFT",
+      "RIGHT");
 
   /**
    * Identifies a plain {@code ARRAY(...)} constructor call, excluding
@@ -131,6 +147,21 @@ public final class ArrayExpressionSchemas {
     if (expression instanceof Select select) {
       return scalarSchemas.apply(select);
     }
+    if (expression instanceof TrimFunction trim) {
+      return stringFunctionResult("TRIM", trim.isUsingFromKeyword() ? trim.getFromExpression() : trim.getExpression(),
+          columns, scalarSchemas);
+    }
+    if (expression instanceof JsonFunction json) {
+      // Only the four JSON producers without a RETURNING clause yield a
+      // character value; JSON_EXISTS is boolean and RETURNING declares
+      // another type, both still unsupported here, so they stay unknown.
+      if (json.getReturningType() == null
+          && (json.getType() == JsonFunctionType.VALUE || json.getType() == JsonFunctionType.QUERY
+              || json.getType() == JsonFunctionType.OBJECT || json.getType() == JsonFunctionType.ARRAY)) {
+        return Schema.create(Schema.Type.STRING);
+      }
+      return null;
+    }
     if (expression instanceof AnalyticExpression analytic && analytic.getName() != null) {
       Schema argumentSchema = switch (analytic.getName().toUpperCase(Locale.ROOT)) {
         case "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "LAG", "LEAD", "MIN", "MAX" ->
@@ -148,10 +179,18 @@ public final class ArrayExpressionSchemas {
       Schema element = common(array.getExpressions(), columns, scalarSchemas);
       return element == null ? null : Schema.createArray(element);
     }
+    if (expression instanceof Function function && function.getName() != null
+        && FunctionSupport.returnsCharacter(function.getName())) {
+      return stringFunctionResult(function.getName(), firstArgument(function), columns, scalarSchemas);
+    }
     if (expression instanceof Function function && function.getParameters() != null) {
       if ("ARRAY".equalsIgnoreCase(function.getName())) {
         Schema element = common(function.getParameters(), columns, scalarSchemas);
         return element == null ? null : Schema.createArray(element);
+      }
+      if (("MIN".equalsIgnoreCase(function.getName()) || "MAX".equalsIgnoreCase(function.getName()))
+          && !function.getParameters().isEmpty()) {
+        return resolve(function.getParameters().getFirst(), columns, scalarSchemas);
       }
       if ("NULLIF".equalsIgnoreCase(function.getName()) && !function.getParameters().isEmpty()) {
         return resolve(function.getParameters().getFirst(), columns, scalarSchemas);
@@ -162,6 +201,11 @@ public final class ArrayExpressionSchemas {
     }
     if (expression instanceof CaseExpression choice) {
       return common(ExpressionBranches.caseResults(choice), columns, scalarSchemas);
+    }
+    if (expression instanceof Concat concat) {
+      Schema left = resolve(concat.getLeftExpression(), columns, scalarSchemas);
+      Schema right = resolve(concat.getRightExpression(), columns, scalarSchemas);
+      return isCharacter(left) || isCharacter(right) ? Schema.create(Schema.Type.STRING) : null;
     }
     if (expression instanceof BinaryExpression binary && NumericExpressionTypes.operation(expression) != null) {
       Schema first = resolve(binary.getLeftExpression(), columns, scalarSchemas);
@@ -230,6 +274,62 @@ public final class ArrayExpressionSchemas {
     Schema schema = nonnumericSchema("TIME");
     schema.addProp("jparq.temporal.nativePrecision", "true");
     return schema;
+  }
+
+  /**
+   * Identifies character value declarations.
+   *
+   * @param schema
+   *          value schema, possibly null
+   * @return whether the schema describes a character value
+   */
+  private static boolean isCharacter(Schema schema) {
+    return schema != null && JdbcTypeMapper.isCharacterType(JdbcTypeMapper.mapSchemaToJdbcType(schema));
+  }
+
+  /**
+   * Derives a string function's result declaration: a standard binary variant
+   * returns the binary declaration of its first argument, and every other
+   * character-result function returns a character declaration.
+   *
+   * @param name
+   *          SQL function name
+   * @param first
+   *          the function's first (target) argument, possibly null
+   * @param columns
+   *          source column schema resolver
+   * @param scalarSchemas
+   *          scalar projection schema resolver
+   * @return the result declaration
+   */
+  private static Schema stringFunctionResult(String name, Expression first,
+      java.util.function.Function<Column, Schema> columns, java.util.function.Function<Select, Schema> scalarSchemas) {
+    if (first != null && name != null && BINARY_RESULT_STRING_FUNCTIONS.contains(name.toUpperCase(Locale.ROOT))) {
+      Schema argument = resolve(first, columns, scalarSchemas);
+      if (argument != null && JdbcTypeMapper.isBinaryType(JdbcTypeMapper.mapSchemaToJdbcType(argument))) {
+        return argument;
+      }
+    }
+    return Schema.create(Schema.Type.STRING);
+  }
+
+  /**
+   * Returns a function call's first (target) argument, whether the arguments are
+   * positional or, as OVERLAY does, a named parameter list whose leading entry is
+   * the target.
+   *
+   * @param function
+   *          the function call
+   * @return the target argument, or null when the call carries no arguments
+   */
+  private static Expression firstArgument(Function function) {
+    if (function.getParameters() != null && !function.getParameters().isEmpty()) {
+      return function.getParameters().getFirst();
+    }
+    if (function.getNamedParameters() != null && !function.getNamedParameters().isEmpty()) {
+      return function.getNamedParameters().getFirst();
+    }
+    return null;
   }
 
   /**

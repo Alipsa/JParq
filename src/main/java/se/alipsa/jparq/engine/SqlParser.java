@@ -713,6 +713,24 @@ public final class SqlParser {
     return parseQuery(sql, true);
   }
 
+  /**
+   * Parse a SQL query, optionally skipping interval operand validation for bound
+   * parameter re-plans whose pre-substitution SQL was already validated.
+   *
+   * @param sql
+   *          the SQL string, optionally containing {@code --} line comments or
+   *          block comments
+   * @param allowQualifiedWildcards
+   *          whether qualified wildcard projections are accepted
+   * @param skipIntervalOperands
+   *          whether interval operand validation already ran on the
+   *          pre-parameter-substitution SQL
+   * @return a parsed {@link Query} representation
+   */
+  public static Query parseQuery(String sql, boolean allowQualifiedWildcards, boolean skipIntervalOperands) {
+    return parseQuery(sql, allowQualifiedWildcards, null, skipIntervalOperands);
+  }
+
   private static Query parseQuery(String sql, boolean allowQualifiedWildcards) {
     return parseQuery(sql, allowQualifiedWildcards, null);
   }
@@ -732,13 +750,35 @@ public final class SqlParser {
    *           if parsing or validation fails
    */
   private static Query parseQuery(String sql, boolean allowQualifiedWildcards, PreparationContext preparation) {
+    return parseQuery(sql, allowQualifiedWildcards, preparation, false);
+  }
+
+  /**
+   * Parses a query, optionally skipping interval operand validation for bound
+   * parameter re-plans whose pre-substitution SQL was already validated.
+   *
+   * @param sql
+   *          the SQL text
+   * @param allowQualifiedWildcards
+   *          whether qualified wildcard projections are accepted
+   * @param preparation
+   *          optional preparation analysis destination
+   * @param skipIntervalOperands
+   *          whether interval operand validation already ran on the
+   *          pre-parameter-substitution SQL
+   * @return the normalized query
+   * @throws IllegalArgumentException
+   *           if parsing or validation fails
+   */
+  private static Query parseQuery(String sql, boolean allowQualifiedWildcards, PreparationContext preparation,
+      boolean skipIntervalOperands) {
     String normalizedSql = normalizeSql(sql);
     try {
-      return parseWithJsqlParser(normalizedSql, allowQualifiedWildcards, preparation);
+      return parseWithJsqlParser(normalizedSql, allowQualifiedWildcards, preparation, skipIntervalOperands);
     } catch (JSQLParserException e) {
       String compactedSql = compactWhitespace(normalizedSql);
       try {
-        return parseWithJsqlParser(compactedSql, allowQualifiedWildcards, preparation);
+        return parseWithJsqlParser(compactedSql, allowQualifiedWildcards, preparation, skipIntervalOperands);
       } catch (JSQLParserException ignored) {
         // Report the original syntax error after the compacted retry also fails.
       }
@@ -783,17 +823,20 @@ public final class SqlParser {
    *          whether qualified wildcard projections are accepted
    * @param preparation
    *          optional preparation analysis destination
+   * @param skipIntervalOperands
+   *          whether interval operand validation already ran on the
+   *          pre-parameter-substitution SQL
    * @return the normalized query
    * @throws JSQLParserException
    *           if parsing fails
    */
-  private static Query parseWithJsqlParser(String sql, boolean allowQualifiedWildcards, PreparationContext preparation)
-      throws JSQLParserException {
+  private static Query parseWithJsqlParser(String sql, boolean allowQualifiedWildcards, PreparationContext preparation,
+      boolean skipIntervalOperands) throws JSQLParserException {
     var stmt = (net.sf.jsqlparser.statement.select.Select) JSqlParserSupport.parseStatement(sql);
     validateExpressions(stmt, preparation);
     SqlExpressionNormalizer.normalize(stmt);
     RelationQualifierValidation.validate(stmt);
-    ArrayQueryValidation.validate(stmt, table -> null);
+    ArrayQueryValidation.validate(stmt, table -> null, skipIntervalOperands);
     if (preparation != null) {
       preparation.statement = stmt;
     }
@@ -983,8 +1026,27 @@ public final class SqlParser {
    *           a disallowed clause; the cause carries SQLState 42000
    */
   public static PreparedQuery prepareQuery(String sql) {
+    return prepareQuery(sql, false);
+  }
+
+  /**
+   * Validates a parameterized query and collects direct row-count parameters
+   * during the same parse, optionally skipping interval operand validation for
+   * bound parameter re-plans.
+   *
+   * @param sql
+   *          SQL text after named parameters have been rewritten
+   * @param skipIntervalOperands
+   *          whether interval operand validation already ran on the
+   *          pre-parameter-substitution SQL
+   * @return parsed query, row-count bindings, and datetime dependency
+   * @throws IllegalArgumentException
+   *           if SQL parsing or validation fails, or a window function appears in
+   *           a disallowed clause; the cause carries SQLState 42000
+   */
+  public static PreparedQuery prepareQuery(String sql, boolean skipIntervalOperands) {
     PreparationContext preparation = new PreparationContext();
-    Query query = parseQuery(sql, true, preparation);
+    Query query = parseQuery(sql, true, preparation, skipIntervalOperands);
     WindowFunctions.rejectDisallowedWindowClauses(preparation.statement);
     return new PreparedQuery(query, Map.copyOf(preparation.rowCountParameters), preparation.timeDependent);
   }

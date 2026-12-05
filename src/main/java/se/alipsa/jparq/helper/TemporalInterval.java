@@ -15,7 +15,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.function.Function;
+import java.util.function.BiFunction;
 import java.util.regex.Pattern;
 
 /**
@@ -31,10 +31,13 @@ import java.util.regex.Pattern;
 public final class TemporalInterval implements Comparable<TemporalInterval> {
 
   private static final ZoneId UTC = ZoneId.of("UTC");
-  private static final Map<String, Function<String, TemporalInterval>> UNIT_PARSERS = createUnitParsers();
+  private static final Map<String, BiFunction<String, Integer, TemporalInterval>> UNIT_PARSERS = createUnitParsers();
   private static final Set<String> UNSUPPORTED_UNITS = Set.of("week", "weeks", "quarter", "quarters", "millisecond",
       "milliseconds", "microsecond", "microseconds");
   private static final Pattern DAY_FIELD = Pattern.compile("[0-9]+");
+  // The seconds value grammar accepts a trailing period with no fractional
+  // digits, e.g. '45.'; BigDecimal parses that form directly.
+  private static final Pattern FRACTIONAL_FIELD = Pattern.compile("[0-9]+(\\.[0-9]*)?");
 
   private final Period period;
   private final Duration duration;
@@ -58,7 +61,7 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
         period.toTotalMonths() == 0
             ? IntervalQualifier.DAY_TO_SECOND
             : period.getDays() == 0 && duration.isZero() ? IntervalQualifier.YEAR_TO_MONTH : IntervalQualifier.MIXED,
-        Math.max(0, BigDecimal.valueOf(duration.getNano(), 9).stripTrailingZeros().scale()));
+        durationPrecision(duration));
   }
 
   /**
@@ -101,6 +104,79 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
   }
 
   /**
+   * Creates an interval of a declared single unit from a numeric amount, as
+   * {@code INTERVAL (expression) unit} requires. Only a SECOND amount may be
+   * fractional, since the text of the other single units cannot show a smaller
+   * field; the text precision follows the digits the value itself carries.
+   *
+   * @param amount
+   *          the numeric amount, not {@code null}
+   * @param qualifier
+   *          the declared unit, a single field
+   * @return the interval bound to the declared unit
+   * @throws IllegalArgumentException
+   *           if the unit is not a supported single field or a fractional amount
+   *           is given for a whole-number field
+   * @throws ArithmeticException
+   *           if the amount cannot be represented
+   */
+  public static TemporalInterval ofAmount(BigDecimal amount, IntervalQualifier qualifier) {
+    switch (qualifier) {
+      case YEAR:
+        return new TemporalInterval(Period.ofYears(wholeAmount(amount, "YEAR").intValueExact()), Duration.ZERO, false,
+            qualifier, 0);
+      case MONTH:
+        return new TemporalInterval(Period.ofMonths(wholeAmount(amount, "MONTH").intValueExact()), Duration.ZERO, false,
+            qualifier, 0);
+      case DAY:
+        return new TemporalInterval(Period.ofDays(wholeAmount(amount, "DAY").intValueExact()), Duration.ZERO, false,
+            qualifier, 0);
+      case HOUR:
+        return new TemporalInterval(Period.ZERO, Duration.ofHours(wholeAmount(amount, "HOUR").longValueExact()), false,
+            qualifier, 0);
+      case MINUTE:
+        return new TemporalInterval(Period.ZERO, Duration.ofMinutes(wholeAmount(amount, "MINUTE").longValueExact()),
+            false, qualifier, 0);
+      case SECOND:
+        Duration duration = secondsDuration(amount);
+        return new TemporalInterval(Period.ZERO, duration, false, qualifier, durationPrecision(duration));
+      default:
+        throw new IllegalArgumentException("Unsupported interval unit: " + qualifier);
+    }
+  }
+
+  /**
+   * Reports the fractional digit count carried by a duration's sub-second
+   * component.
+   *
+   * @param duration
+   *          the time component
+   * @return the non-negative digit count of the nanosecond component
+   */
+  private static int durationPrecision(Duration duration) {
+    return Math.max(0, BigDecimal.valueOf(duration.getNano(), 9).stripTrailingZeros().scale());
+  }
+
+  /**
+   * Reports a whole-number calendar or day amount unchanged.
+   *
+   * @param amount
+   *          the numeric amount
+   * @param unit
+   *          the declared unit for diagnostics
+   * @return the amount
+   * @throws IllegalArgumentException
+   *           if the amount is fractional
+   */
+  private static BigDecimal wholeAmount(BigDecimal amount, String unit) {
+    if (amount.stripTrailingZeros().scale() > 0) {
+      throw new IllegalArgumentException(
+          "Fractional " + unit + " fields are not supported in an interval value expression: " + amount);
+    }
+    return amount;
+  }
+
+  /**
    * Reports whether temporal subtraction contributed to this interval. This
    * provenance does not affect interval equality or ordering.
    *
@@ -140,6 +216,30 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
    *           if a known unit such as WEEK is not implemented
    */
   public static TemporalInterval parse(String literal, String explicitUnit) {
+    return parse(literal, explicitUnit, null);
+  }
+
+  /**
+   * Parses an interval literal, truncating fractional seconds to the declared
+   * precision when one is given, as the standard's literal rules require.
+   *
+   * @param literal
+   *          the literal text (possibly quoted), may be {@code null}
+   * @param explicitUnit
+   *          optional explicit unit (e.g. {@code DAY}) or {@code null}
+   * @param fractionalPrecision
+   *          declared fractional-second digits, or {@code null} when absent
+   * @return the parsed interval (never {@code null})
+   * @throws IllegalArgumentException
+   *           if the text or unit is invalid
+   * @throws ArithmeticException
+   *           if an amount cannot be represented
+   * @throws java.time.DateTimeException
+   *           if a compound time component is invalid
+   * @throws UnsupportedOperationException
+   *           if a known unit such as WEEK is not implemented
+   */
+  public static TemporalInterval parse(String literal, String explicitUnit, Integer fractionalPrecision) {
     if ((literal == null || literal.isBlank()) && (explicitUnit == null || explicitUnit.isBlank())) {
       return of(Period.ZERO, Duration.ZERO);
     }
@@ -150,7 +250,7 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
     }
 
     if (explicitUnit != null && !explicitUnit.isBlank()) {
-      return fromUnit(explicitUnit, value);
+      return fromUnit(explicitUnit, value, fractionalPrecision);
     }
 
     if (value.isBlank()) {
@@ -166,7 +266,7 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
     for (int i = 0; i < tokens.length; i += 2) {
       String amount = tokens[i];
       String unit = tokens[i + 1];
-      TemporalInterval next = fromUnit(unit, amount);
+      TemporalInterval next = fromUnit(unit, amount, fractionalPrecision);
       result = result == null ? next : result.plus(next);
     }
     return result;
@@ -179,6 +279,8 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
    *          the unit name
    * @param amountLiteral
    *          the possibly quoted amount
+   * @param declaredPrecision
+   *          declared fractional-second digits, or {@code null} when absent
    * @return the parsed interval
    * @throws IllegalArgumentException
    *           if the amount is malformed or the unit is unknown
@@ -189,7 +291,7 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
    * @throws UnsupportedOperationException
    *           if the unit is known but not implemented
    */
-  private static TemporalInterval fromUnit(String unitRaw, String amountLiteral) {
+  private static TemporalInterval fromUnit(String unitRaw, String amountLiteral, Integer declaredPrecision) {
     String unit = unitRaw.toLowerCase(Locale.ROOT);
     String amt = amountLiteral.trim();
     if (amt.startsWith("'") && amt.endsWith("'")) {
@@ -199,11 +301,11 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
       throw new IllegalArgumentException("Empty interval value for unit " + unitRaw);
     }
 
-    Function<String, TemporalInterval> parser = UNIT_PARSERS.get(unit);
+    BiFunction<String, Integer, TemporalInterval> parser = UNIT_PARSERS.get(unit);
     if (parser != null) {
-      TemporalInterval parsed = parser.apply(amt);
+      TemporalInterval parsed = parser.apply(amt, declaredPrecision);
       int decimal = amt.lastIndexOf('.');
-      int precision = decimal < 0 ? 0 : amt.length() - decimal - 1;
+      int precision = declaredPrecision != null ? declaredPrecision : decimal < 0 ? 0 : amt.length() - decimal - 1;
       return new TemporalInterval(parsed.period, parsed.duration, false, IntervalQualifier.fromUnit(unit), precision);
     }
     if (UNSUPPORTED_UNITS.contains(unit)) {
@@ -213,46 +315,224 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
   }
 
   /**
-   * Builds the shared unit registry, including plural aliases for single fields.
+   * Builds the shared unit registry, including plural aliases for single fields
+   * and every standard compound qualifier.
    *
    * @return immutable unit-to-parser mappings
    */
-  private static Map<String, Function<String, TemporalInterval>> createUnitParsers() {
-    Map<String, Function<String, TemporalInterval>> parsers = new HashMap<>();
-    parsers.put("year", amount -> of(Period.ofYears(new BigDecimal(amount).intValueExact()), Duration.ZERO));
-    parsers.put("month", amount -> of(Period.ofMonths(new BigDecimal(amount).intValueExact()), Duration.ZERO));
-    parsers.put("day", amount -> of(Period.ofDays(new BigDecimal(amount).intValueExact()), Duration.ZERO));
-    parsers.put("hour", amount -> of(Period.ZERO, Duration.ofHours(new BigDecimal(amount).longValueExact())));
-    parsers.put("minute", amount -> of(Period.ZERO, Duration.ofMinutes(new BigDecimal(amount).longValueExact())));
-    parsers.put("second", TemporalInterval::parseSeconds);
+  private static Map<String, BiFunction<String, Integer, TemporalInterval>> createUnitParsers() {
+    Map<String, BiFunction<String, Integer, TemporalInterval>> parsers = new HashMap<>();
+    parsers.put("year",
+        (amount, precision) -> of(Period.ofYears(new BigDecimal(amount).intValueExact()), Duration.ZERO));
+    parsers.put("month",
+        (amount, precision) -> of(Period.ofMonths(new BigDecimal(amount).intValueExact()), Duration.ZERO));
+    parsers.put("day", (amount, precision) -> of(Period.ofDays(new BigDecimal(amount).intValueExact()), Duration.ZERO));
+    parsers.put("hour",
+        (amount, precision) -> of(Period.ZERO, Duration.ofHours(new BigDecimal(amount).longValueExact())));
+    parsers.put("minute",
+        (amount, precision) -> of(Period.ZERO, Duration.ofMinutes(new BigDecimal(amount).longValueExact())));
+    parsers.put("second", (amount, precision) -> of(Period.ZERO, secondsDuration(new BigDecimal(amount), precision)));
     Map.copyOf(parsers).forEach((unit, parser) -> parsers.put(unit + "s", parser));
-    parsers.put("day to second", TemporalInterval::parseDayToSecond);
+    parsers.put("year to month", (amount, precision) -> parseYearToMonth(amount));
+    parsers.put("day to hour",
+        (amount, precision) -> parseCompoundClock(amount, true, 1, false, "DAY TO HOUR", precision));
+    parsers.put("day to minute",
+        (amount, precision) -> parseCompoundClock(amount, true, 2, false, "DAY TO MINUTE", precision));
+    parsers.put("hour to minute",
+        (amount, precision) -> parseCompoundClock(amount, false, 2, false, "HOUR TO MINUTE", precision));
+    parsers.put("hour to second",
+        (amount, precision) -> parseCompoundClock(amount, false, 3, false, "HOUR TO SECOND", precision));
+    parsers.put("minute to second",
+        (amount, precision) -> parseCompoundClock(amount, false, 2, true, "MINUTE TO SECOND", precision));
+    parsers.put("day to second", (amount, precision) -> parseDayToSecond(amount, precision));
     return Map.copyOf(parsers);
   }
 
   /**
-   * Parses a seconds amount with nanosecond precision.
+   * Converts a signed seconds amount to a duration at nanosecond precision.
    *
-   * @param amount
-   *          the numeric amount
+   * @param seconds
+   *          the seconds amount
    * @return the time interval
    * @throws IllegalArgumentException
-   *           if the amount is malformed
+   *           if the amount carries more than nine fractional digits
    * @throws ArithmeticException
    *           if the amount cannot be represented
    */
-  private static TemporalInterval parseSeconds(String amount) {
-    long nanosTotal = new BigDecimal(amount).movePointRight(9).setScale(0, RoundingMode.UNNECESSARY).longValueExact();
-    long seconds = Math.floorDiv(nanosTotal, 1_000_000_000L);
+  private static Duration secondsDuration(BigDecimal seconds) {
+    return secondsDuration(seconds, null);
+  }
+
+  /**
+   * Converts a signed seconds amount to a duration at nanosecond precision,
+   * dropping fractional digits beyond the declared precision first, as the
+   * standard's literal rules require.
+   *
+   * @param seconds
+   *          the seconds amount
+   * @param fractionalPrecision
+   *          declared fractional-second digits, or {@code null} when absent
+   * @return the time interval
+   * @throws IllegalArgumentException
+   *           if the amount carries more than nine fractional digits
+   * @throws ArithmeticException
+   *           if the amount cannot be represented
+   */
+  private static Duration secondsDuration(BigDecimal seconds, Integer fractionalPrecision) {
+    BigDecimal effective = seconds;
+    if (fractionalPrecision != null && effective.scale() > fractionalPrecision) {
+      effective = effective.setScale(fractionalPrecision, RoundingMode.DOWN);
+    }
+    BigDecimal nanosValue = effective.movePointRight(9);
+    BigDecimal integral = nanosValue.setScale(0, RoundingMode.DOWN);
+    if (integral.compareTo(nanosValue) != 0) {
+      throw new IllegalArgumentException(
+          "Interval seconds value has more than nine fractional digits: " + effective.toPlainString());
+    }
+    long nanosTotal = integral.longValueExact();
+    long whole = Math.floorDiv(nanosTotal, 1_000_000_000L);
     long nanos = Math.floorMod(nanosTotal, 1_000_000_000L);
-    return of(Period.ZERO, Duration.ofSeconds(seconds, nanos));
+    return Duration.ofSeconds(whole, nanos);
+  }
+
+  /**
+   * Parses a [sign] year-month value such as {@code 1-2}. The sign applies to the
+   * whole value.
+   *
+   * @param amount
+   *          the compound amount
+   * @return the signed period interval
+   * @throws IllegalArgumentException
+   *           if the year or month field is malformed
+   * @throws ArithmeticException
+   *           if a field cannot be represented
+   */
+  private static TemporalInterval parseYearToMonth(String amount) {
+    boolean negative = amount.startsWith("-");
+    String magnitude = negative || amount.startsWith("+") ? amount.substring(1) : amount;
+    String[] fields = magnitude.split("-", -1);
+    if (fields.length != 2 || !DAY_FIELD.matcher(fields[0]).matches() || !DAY_FIELD.matcher(fields[1]).matches()) {
+      throw new IllegalArgumentException("Invalid YEAR TO MONTH interval literal: " + amount);
+    }
+    int years;
+    int months;
+    try {
+      years = new BigDecimal(fields[0]).intValueExact();
+      months = new BigDecimal(fields[1]).intValueExact();
+    } catch (ArithmeticException overflow) {
+      ArithmeticException failure = new ArithmeticException("YEAR TO MONTH field out of range");
+      failure.initCause(overflow);
+      throw failure;
+    }
+    if (months > 11) {
+      throw new IllegalArgumentException("Invalid YEAR TO MONTH interval literal: " + amount);
+    }
+    Period period = Period.of(negative ? -years : years, negative ? -months : months, 0);
+    return of(period, Duration.ZERO);
+  }
+
+  /**
+   * Parses a [sign] day-and-clock or clock-only compound value such as
+   * {@code 1 02:30} or {@code 1:30:45.5}. The sign applies to the whole value;
+   * only a trailing SECOND field may carry a fraction.
+   *
+   * @param amount
+   *          the compound amount
+   * @param dayLeading
+   *          whether a space-separated day field precedes the clock
+   * @param clockFields
+   *          the number of colon-separated clock fields
+   * @param minuteLeading
+   *          whether the clock starts at minutes rather than hours
+   * @param label
+   *          the qualifier name for diagnostics
+   * @param fractionalPrecision
+   *          declared fractional-second digits, or {@code null} when absent
+   * @return the signed duration interval
+   * @throws IllegalArgumentException
+   *           if a field or format is invalid
+   * @throws ArithmeticException
+   *           if the day field cannot be represented
+   */
+  private static TemporalInterval parseCompoundClock(String amount, boolean dayLeading, int clockFields,
+      boolean minuteLeading, String label, Integer fractionalPrecision) {
+    boolean negative = amount.startsWith("-");
+    String magnitude = negative || amount.startsWith("+") ? amount.substring(1) : amount;
+    long days = 0;
+    String clock = magnitude;
+    if (dayLeading) {
+      String[] parts = magnitude.split("\\s+");
+      if (parts.length != 2 || !DAY_FIELD.matcher(parts[0]).matches()) {
+        throw new IllegalArgumentException("Invalid " + label + " interval literal: " + amount);
+      }
+      try {
+        days = Long.parseLong(parts[0]);
+      } catch (NumberFormatException failure) {
+        ArithmeticException overflow = new ArithmeticException(label + " day value out of range");
+        overflow.initCause(failure);
+        throw overflow;
+      }
+      clock = parts[1];
+    }
+    String[] fields = clock.split(":", -1);
+    if (fields.length != clockFields) {
+      throw new IllegalArgumentException("Invalid " + label + " interval literal: " + amount);
+    }
+    long hours = 0;
+    long minutes = 0;
+    BigDecimal seconds = null;
+    for (int i = 0; i < fields.length; i++) {
+      int fieldIndex = (minuteLeading ? 4 : 3) + i;
+      String field = fields[i];
+      boolean fractional = field.indexOf('.') >= 0;
+      if (!FRACTIONAL_FIELD.matcher(field).matches() || (fractional && fieldIndex != 5)) {
+        throw new IllegalArgumentException("Invalid " + label + " interval literal: " + amount);
+      }
+      if (fieldIndex == 5) {
+        seconds = new BigDecimal(field);
+        if (seconds.compareTo(BigDecimal.valueOf(60)) >= 0) {
+          throw new IllegalArgumentException("Invalid " + label + " interval literal: " + amount);
+        }
+      } else {
+        long value;
+        try {
+          value = Long.parseLong(field);
+        } catch (NumberFormatException failure) {
+          ArithmeticException overflow = new ArithmeticException(label + " field value out of range");
+          overflow.initCause(failure);
+          throw overflow;
+        }
+        // The field range only applies to non-leading fields; the leading
+        // field may exceed it, e.g. '25:30' HOUR TO MINUTE.
+        if (dayLeading || i > 0) {
+          long maximum = fieldIndex == 3 ? 23 : 59;
+          if (value > maximum) {
+            throw new IllegalArgumentException("Invalid " + label + " interval literal: " + amount);
+          }
+        }
+        if (fieldIndex == 3) {
+          hours = value;
+        } else {
+          minutes = value;
+        }
+      }
+    }
+    Duration duration = Duration.ofDays(days).plusHours(hours).plusMinutes(minutes);
+    if (seconds != null) {
+      duration = duration.plus(secondsDuration(seconds, fractionalPrecision));
+    }
+    return of(Period.ZERO, negative ? duration.negated() : duration);
   }
 
   /**
    * Parses an optional sign, digit-only day field, and clock component.
+   * Fractional seconds beyond a declared precision are dropped before the clock
+   * is parsed, since the clock parser only accepts nine digits.
    *
    * @param amount
    *          the compound amount
+   * @param fractionalPrecision
+   *          declared fractional-second digits, or {@code null} when absent
    * @return the signed duration interval
    * @throws IllegalArgumentException
    *           if the day field or format is invalid
@@ -261,7 +541,7 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
    * @throws java.time.DateTimeException
    *           if the clock component is invalid
    */
-  private static TemporalInterval parseDayToSecond(String amount) {
+  private static TemporalInterval parseDayToSecond(String amount, Integer fractionalPrecision) {
     boolean negative = amount.startsWith("-");
     String magnitude = negative || amount.startsWith("+") ? amount.substring(1) : amount;
     String[] parts = magnitude.split("\\s+");
@@ -276,7 +556,21 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
       overflow.initCause(failure);
       throw overflow;
     }
-    LocalTime timePart = LocalTime.parse(parts[1]);
+    String clock = parts[1];
+    if (fractionalPrecision != null) {
+      int decimal = clock.lastIndexOf('.');
+      String fraction = decimal >= 0 ? clock.substring(decimal + 1) : "";
+      // Truncate only an all-ASCII-digit fraction: any other character (including
+      // non-ASCII Unicode digits) after the kept digits must still fail the clock
+      // parse instead of being silently dropped.
+      if (decimal >= 0 && fraction.chars().allMatch(c -> c >= '0' && c <= '9')
+          && fraction.length() > fractionalPrecision) {
+        clock = fractionalPrecision == 0
+            ? clock.substring(0, decimal)
+            : clock.substring(0, decimal + 1 + fractionalPrecision);
+      }
+    }
+    LocalTime timePart = LocalTime.parse(clock);
     Duration duration = Duration.ofDays(days).plusHours(timePart.getHour()).plusMinutes(timePart.getMinute())
         .plusSeconds(timePart.getSecond()).plusNanos(timePart.getNano());
     return of(Period.ZERO, negative ? duration.negated() : duration);
@@ -453,19 +747,43 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
   }
 
   /**
-   * Retains an explicitly declared fractional-second precision without rounding.
+   * Applies an explicitly declared fractional-second precision, truncating the
+   * sub-second value toward zero to the declared digits, as the standard's
+   * interval literal and numeric conversion rules require.
    *
    * @param precision
    *          fractional digits from zero through nine
-   * @return an interval with the declared precision
+   * @return an interval whose value is truncated to the declared precision
    * @throws IllegalArgumentException
    *           if precision is invalid
-   * @throws ArithmeticException
-   *           if the precision would discard significant digits
    */
   public TemporalInterval withFractionalPrecision(int precision) {
-    BigDecimal.valueOf(duration.getNano(), 9).setScale(precision, RoundingMode.UNNECESSARY);
-    return new TemporalInterval(period, duration, temporalDifference, qualifier, precision);
+    return new TemporalInterval(period, truncateFractionalSeconds(duration, precision), temporalDifference, qualifier,
+        precision);
+  }
+
+  /**
+   * Truncates the sub-second component of a duration toward zero to the given
+   * fractional digit count, preserving the whole-second component and sign.
+   *
+   * @param duration
+   *          the time component
+   * @param precision
+   *          fractional digits from zero through nine
+   * @return the duration with excess sub-second digits dropped
+   */
+  private static Duration truncateFractionalSeconds(Duration duration, int precision) {
+    if (precision >= 9) {
+      return duration;
+    }
+    Duration magnitude = duration.abs();
+    long divisor = 1;
+    for (int digits = precision; digits < 9; digits++) {
+      divisor *= 10;
+    }
+    long truncated = (magnitude.getNano() / divisor) * divisor;
+    Duration result = magnitude.withNanos((int) truncated);
+    return duration.isNegative() ? result.negated() : result;
   }
 
   /**

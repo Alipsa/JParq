@@ -137,6 +137,9 @@ public final class IntervalExpressionTypes {
       }
     }
     if (value instanceof IntervalExpression literal) {
+      if (literal.getExpression() != null) {
+        return expressionOperandSchema(literal);
+      }
       TemporalInterval interval = DateTimeFunctions.toInterval(literal);
       return IntervalType.schema(interval.qualifier(), interval.fractionalPrecision());
     }
@@ -167,6 +170,64 @@ public final class IntervalExpressionTypes {
       return arithmetic(addition.getLeftExpression(), addition.getRightExpression(), columns, subqueries);
     }
     return null;
+  }
+
+  /**
+   * Resolves an interval value expression whose operand is evaluated at
+   * execution: the declaration is the declared unit, whose value is unknown
+   * before rows are read. Compound units cannot be filled by a single numeric
+   * operand.
+   *
+   * @param literal
+   *          the interval expression with an expression operand
+   * @return the declared unit's interval schema
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when the expression does not carry exactly
+   *           one operand, or SQLState 0A000 when the declared unit is
+   *           unsupported or compound
+   */
+  private static Schema expressionOperandSchema(IntervalExpression literal) {
+    DateTimeFunctions.IntervalOperand operand = DateTimeFunctions.intervalOperand(literal);
+    Integer precision = operand.declaredPrecision();
+    Schema result = IntervalType.schema(operand.qualifier(), precision == null ? 0 : precision);
+    return precision == null ? IntervalType.implicitPrecision(result) : result;
+  }
+
+  /**
+   * Rejects interval value expression operands whose declared type is known to be
+   * non-numeric, independently of the rows that would evaluate them. Unknown
+   * declarations — including NULL-only declarations, which are compatible with
+   * any type — defer to the runtime numeric check.
+   *
+   * @param operand
+   *          the operand expression, possibly null in literal positions
+   * @param declared
+   *          the operand's declared schema, or null when unknown
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when the declared type is known to be
+   *           non-numeric
+   */
+  public static void rejectNonNumericOperand(Expression operand, Schema declared) {
+    if (declared == null || isNullOnly(declared) || NumericExpressionTypes.numeric(declared) != null) {
+      return;
+    }
+    throw SqlExceptions
+        .syntaxFailure("INTERVAL value expression requires a numeric operand: " + SqlExceptions.describe(operand));
+  }
+
+  /**
+   * Identifies declarations that carry no value information at all.
+   *
+   * @param schema
+   *          declared schema, not null
+   * @return whether every possible value of the declaration is NULL
+   */
+  private static boolean isNullOnly(Schema schema) {
+    if (schema.getType() == Schema.Type.NULL) {
+      return true;
+    }
+    return schema.getType() == Schema.Type.UNION
+        && schema.getTypes().stream().allMatch(s -> s.getType() == Schema.Type.NULL);
   }
 
   /**
