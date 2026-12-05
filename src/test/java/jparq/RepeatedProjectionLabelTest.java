@@ -22,8 +22,8 @@ import org.junit.jupiter.params.provider.CsvSource;
 import se.alipsa.jparq.JParqConnection;
 
 /**
- * Verifies that repeated computed projection labels do not hide rows from
- * residual WHERE filtering (#353).
+ * Verifies that repeated projection labels do not hide rows from residual WHERE
+ * filtering (#353).
  */
 class RepeatedProjectionLabelTest {
   @TempDir
@@ -172,6 +172,117 @@ class RepeatedProjectionLabelTest {
       assertEquals("X", result.getObject(2));
       assertEquals(1, ((Number) result.getObject(3)).intValue());
       assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Repeated physical columns in the projection keep the residual filter on a
+   * binary column working (#353).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if the query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void repeatedPhysicalColumnKeepsRow(boolean predicate, boolean projection) throws Exception {
+    String sql = "SELECT id, id FROM typed WHERE b = X'0041FF'";
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(sql)) {
+      assertTrue(result.next(), "row 1 must survive the residual WHERE filter on b");
+      assertEquals(1, ((Number) result.getObject(1)).intValue());
+      assertEquals(1, ((Number) result.getObject(2)).intValue());
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Repeated non-literal expression labels keep the residual filter on a time
+   * column working (#353).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if the query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void repeatedExpressionLabelsKeepRow(boolean predicate, boolean projection) throws Exception {
+    String sql = "SELECT id + 0, id + 0, id FROM typed WHERE t = TIME '10:20:31'";
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(sql)) {
+      assertTrue(result.next(), "row 2 must survive the residual WHERE filter on t");
+      for (int i = 1; i <= 3; i++) {
+        assertEquals(2, ((Number) result.getObject(i)).intValue(), "column " + i);
+      }
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * DISTINCT over repeated labels keeps the matching row (#353).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if the query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void repeatedLabelsDistinctKeepsRow(boolean predicate, boolean projection) throws Exception {
+    String sql = "SELECT DISTINCT 'X', 'X' FROM typed WHERE id = 1";
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(sql)) {
+      assertTrue(result.next(), "row 1 must survive the residual WHERE filter");
+      assertEquals("X", result.getObject(1));
+      assertEquals("X", result.getObject(2));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * A correlated EXISTS subquery keeps repeated labels in the outer projection
+   * while every outer row still matches (#353).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if the query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void repeatedLabelsCorrelatedExistsKeepsRows(boolean predicate, boolean projection) throws Exception {
+    String sql = "SELECT 'X', 'X' FROM typed o WHERE EXISTS (SELECT 1 FROM typed i WHERE i.id = o.id)";
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(sql)) {
+      int rows = 0;
+      while (result.next()) {
+        rows++;
+        assertEquals("X", result.getObject(1));
+        assertEquals("X", result.getObject(2));
+      }
+      assertEquals(3, rows, "every row has a matching id in the subquery table");
     }
   }
 
