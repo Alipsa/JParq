@@ -1571,9 +1571,9 @@ public final class DateTimeFunctions {
    * Fractions retain milliseconds; sub-millisecond digits are truncated. JDBC
    * times use the local date 1970-01-01, including conversions from timestamps,
    * epoch milliseconds, and Time instances carrying a different date. Offset
-   * times carry no date, so an OffsetTime converts at the same instant to the
-   * current SQL session displacement before its clock fields are read; an
-   * OffsetDateTime and a LocalDateTime contribute their own clock fields (#357).
+   * times carry no date, so an OffsetTime and an OffsetDateTime convert at the
+   * same instant to the current SQL session displacement before their clock
+   * fields are read; a LocalDateTime contributes its own clock fields (#357).
    *
    * @param value
    *          the temporal, numeric, or string value
@@ -1599,7 +1599,7 @@ public final class DateTimeFunctions {
       return toTime(offsetTime.withOffsetSameInstant(sessionOffset()).toLocalTime());
     }
     if (value instanceof OffsetDateTime offsetDateTime) {
-      return toTime(offsetDateTime.toLocalTime());
+      return toTime(offsetDateTime.withOffsetSameInstant(sessionOffset()).toLocalTime());
     }
     if (value instanceof LocalDateTime localDateTime) {
       return toTime(localDateTime.toLocalTime());

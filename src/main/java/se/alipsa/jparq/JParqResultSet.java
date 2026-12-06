@@ -1952,7 +1952,10 @@ public class JParqResultSet extends ResultSetAdapter {
 
   /**
    * Returns JVM-local clock fields for offset timestamps. Offset TIME values use
-   * the current SQL session displacement before conversion to JDBC TIME.
+   * the current SQL session displacement before conversion to JDBC TIME. The
+   * conversion runs under the owning execution's datetime snapshot, so changing
+   * the JVM default zone after execution cannot shift the displacement used for
+   * the conversion (#357).
    *
    * @param columnIndex
    *          one-based column index
@@ -1964,7 +1967,10 @@ public class JParqResultSet extends ResultSetAdapter {
    */
   @Override
   public Time getTime(int columnIndex) throws SQLException {
-    return convertTime(value(columnIndex), columnIndex);
+    StatementTime.Scope timeScope = cancellation == null ? null : cancellation.statementTime().open();
+    try (timeScope) {
+      return convertTime(value(columnIndex), columnIndex);
+    }
   }
 
   /**
@@ -2006,14 +2012,17 @@ public class JParqResultSet extends ResultSetAdapter {
    */
   @Override
   public Time getTime(int columnIndex, Calendar cal) throws SQLException {
-    Object v = value(columnIndex);
-    if (v == null) {
-      return null;
+    StatementTime.Scope timeScope = cancellation == null ? null : cancellation.statementTime().open();
+    try (timeScope) {
+      Object v = value(columnIndex);
+      if (v == null) {
+        return null;
+      }
+      if (carriesTimeZone(v)) {
+        return convertTime(v, columnIndex);
+      }
+      return new Time(reanchor(convertTime(v, columnIndex), cal, REANCHOR_TEMPORAL_FIELDS));
     }
-    if (carriesTimeZone(v)) {
-      return convertTime(v, columnIndex);
-    }
-    return new Time(reanchor(convertTime(v, columnIndex), cal, REANCHOR_TEMPORAL_FIELDS));
   }
 
   /**
