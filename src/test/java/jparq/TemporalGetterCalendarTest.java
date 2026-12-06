@@ -127,6 +127,12 @@ class TemporalGetterCalendarTest {
       assertEquals(expectedDate, storedDate.toLocalDate());
       assertEquals(expectedDate, Instant.ofEpochMilli(adjustedStoredDate.getTime()).atZone(zone).toLocalDate());
 
+      Calendar lens = Calendar.getInstance(TimeZone.getTimeZone(zoneId));
+      lens.setTime(adjustedLiteralDate);
+      assertEquals(2024, lens.get(Calendar.YEAR));
+      assertEquals(Calendar.JANUARY, lens.get(Calendar.MONTH));
+      assertEquals(1, lens.get(Calendar.DAY_OF_MONTH));
+
       Time literalTime = result.getTime(3);
       Time adjustedLiteralTime = result.getTime("the_time", cal);
       assertNotNull(adjustedLiteralTime, "getTime(String, Calendar) must not return null for a non-NULL value");
@@ -134,6 +140,8 @@ class TemporalGetterCalendarTest {
       assertEquals(expectedLiteralTime,
           Instant.ofEpochMilli(literalTime.getTime()).atZone(ZoneId.systemDefault()).toLocalTime());
       assertEquals(expectedLiteralTime, Instant.ofEpochMilli(adjustedLiteralTime.getTime()).atZone(zone).toLocalTime());
+      assertEquals(LocalDate.EPOCH, Instant.ofEpochMilli(adjustedLiteralTime.getTime()).atZone(zone).toLocalDate(),
+          "adjusted times keep the 1970-01-01 anchor in the calendar's zone");
 
       Time storedTime = result.getTime(4);
       Time adjustedStoredTime = result.getTime(4, cal);
@@ -142,6 +150,8 @@ class TemporalGetterCalendarTest {
       assertEquals(expectedStoredTime,
           Instant.ofEpochMilli(storedTime.getTime()).atZone(ZoneId.systemDefault()).toLocalTime());
       assertEquals(expectedStoredTime, Instant.ofEpochMilli(adjustedStoredTime.getTime()).atZone(zone).toLocalTime());
+      assertEquals(LocalDate.EPOCH, Instant.ofEpochMilli(adjustedStoredTime.getTime()).atZone(zone).toLocalDate(),
+          "adjusted times keep the 1970-01-01 anchor in the calendar's zone");
 
       Timestamp literalTs = result.getTimestamp(5);
       Timestamp adjustedLiteralTs = result.getTimestamp("the_ts", cal);
@@ -155,6 +165,97 @@ class TemporalGetterCalendarTest {
       assertNotNull(adjustedStoredTs, "getTimestamp(int, Calendar) must not return null for a non-NULL value");
       assertEquals(expectedTs, storedTs.toLocalDateTime());
       assertEquals(expectedTs, adjustedStoredTs.toInstant().atZone(zone).toLocalDateTime());
+
+      lens.setTime(adjustedLiteralTs);
+      assertEquals(2024, lens.get(Calendar.YEAR));
+      assertEquals(10, lens.get(Calendar.HOUR_OF_DAY));
+      assertEquals(20, lens.get(Calendar.MINUTE));
+      assertEquals(30, lens.get(Calendar.SECOND));
+    }
+  }
+
+  /**
+   * TIMESTAMP WITH TIME ZONE and TIME WITH TIME ZONE values already carry a time
+   * zone, so the Calendar overloads return them unchanged instead of shifting the
+   * point in time: the JDBC specification applies the calendar only when the
+   * underlying value stores no time zone information (#356).
+   *
+   * @throws Exception
+   *           if the query fails
+   */
+  @Test
+  void offsetTemporalValuesIgnoreCalendar() throws Exception {
+    Calendar utc = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+    Calendar tokyo = Calendar.getInstance(TimeZone.getTimeZone("Asia/Tokyo"));
+    String sql = "SELECT CAST(TIMESTAMP '2024-01-01 10:20:30.123456' AS TIMESTAMP WITH TIME ZONE) AS the_tstz,"
+        + " CAST(TIME '10:20:30.500' AS TIME WITH TIME ZONE) AS the_timetz";
+    try (var connection = connection();
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(sql)) {
+      assertTrue(result.next());
+      Timestamp plainTs = result.getTimestamp(1);
+      assertNotNull(plainTs);
+      assertEquals(plainTs, result.getTimestamp("the_tstz", utc),
+          "the calendar must not shift a TIMESTAMP WITH TIME ZONE value");
+      assertEquals(plainTs, result.getTimestamp(1, tokyo));
+      Date plainDate = result.getDate(1);
+      assertNotNull(plainDate);
+      assertEquals(plainDate, result.getDate(1, utc));
+      assertEquals(plainDate, result.getDate("the_tstz", tokyo));
+      Time plainTime = result.getTime(2);
+      assertNotNull(plainTime);
+      assertEquals(plainTime, result.getTime("the_timetz", utc),
+          "the calendar must not shift a TIME WITH TIME ZONE value");
+      assertEquals(plainTime, result.getTime(2, tokyo));
+    }
+  }
+
+  /**
+   * Dates before the Gregorian cutover and before standardized zone offsets still
+   * match the plain getters with a null or default-time-zone calendar, because
+   * the adjusted values are built through the legacy calendar classes rather than
+   * java.time (#356).
+   *
+   * @throws Exception
+   *           if the query fails
+   */
+  @Test
+  void historicalValuesMatchPlainGetters() throws Exception {
+    String sql = "SELECT DATE '1500-01-01' AS d1500, DATE '1800-06-01' AS d1800,"
+        + " TIMESTAMP '1500-01-01 10:00:00' AS ts1500, TIMESTAMP '1800-06-01 10:00:00' AS ts1800";
+    Calendar defaultCal = Calendar.getInstance();
+    try (var connection = connection();
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(sql)) {
+      assertTrue(result.next());
+      Date plain1500 = result.getDate(1);
+      Date plain1800 = result.getDate(2);
+      assertEquals(plain1500, result.getDate("d1500", null));
+      assertEquals(plain1500, result.getDate(1, defaultCal));
+      assertEquals(plain1800, result.getDate(2, null));
+      assertEquals(plain1800, result.getDate("d1800", defaultCal));
+      Timestamp plainTs1500 = result.getTimestamp(3);
+      assertEquals(plainTs1500, result.getTimestamp(3, null));
+      assertEquals(plainTs1500, result.getTimestamp("ts1500", defaultCal));
+      Timestamp plainTs1800 = result.getTimestamp(4);
+      assertEquals(plainTs1800, result.getTimestamp(4, null));
+      assertEquals(plainTs1800, result.getTimestamp("ts1800", defaultCal));
+
+      Calendar lens = Calendar.getInstance();
+      lens.setTime(result.getDate(1, null));
+      assertEquals(1500, lens.get(Calendar.YEAR));
+      assertEquals(Calendar.JANUARY, lens.get(Calendar.MONTH));
+      assertEquals(1, lens.get(Calendar.DAY_OF_MONTH));
+      lens.setTime(result.getTimestamp(3, null));
+      assertEquals(1500, lens.get(Calendar.YEAR));
+      assertEquals(10, lens.get(Calendar.HOUR_OF_DAY));
+
+      Calendar utc = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+      utc.setTime(result.getDate(1, utc));
+      assertEquals(1500, utc.get(Calendar.YEAR),
+          "a UTC calendar must keep 1500-01-01 instead of reading 1499-12-23 through the legacy lens");
+      assertEquals(Calendar.JANUARY, utc.get(Calendar.MONTH));
+      assertEquals(1, utc.get(Calendar.DAY_OF_MONTH));
     }
   }
 

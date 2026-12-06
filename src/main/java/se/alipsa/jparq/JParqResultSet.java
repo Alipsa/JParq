@@ -1883,6 +1883,16 @@ public class JParqResultSet extends ResultSetAdapter {
     }
   }
 
+  /**
+   * Returns the date by column label, delegating to the index-based getter.
+   *
+   * @param columnLabel
+   *          the SQL label of the column
+   * @return JDBC date, or null for SQL NULL
+   * @throws SQLException
+   *           if the label is not a column of this result set or the value cannot
+   *           be converted to DATE
+   */
   @Override
   public Date getDate(String columnLabel) throws SQLException {
     return getDate(findColumn(columnLabel));
@@ -1891,10 +1901,13 @@ public class JParqResultSet extends ResultSetAdapter {
   /**
    * Returns the date whose millisecond value is constructed in the supplied
    * calendar's time zone, as the JDBC specification requires when the stored
-   * value carries no time zone information (#356): the date fields are those of
-   * {@link #getDate(int)}, anchored at midnight in the calendar's zone. Gaps
-   * shift forward and overlaps resolve to the earlier offset, following
-   * {@code java.time}. A {@code null} calendar uses the JVM default time zone.
+   * value carries no time zone information (#356): the calendar day is the one of
+   * {@link #getDate(int)}, anchored at midnight in the calendar's zone through
+   * the legacy calendar classes, so a null or default-time-zone calendar
+   * reproduces the plain getter exactly, including dates before the Gregorian
+   * cutover. Values that carry their own time zone, such as TIMESTAMP WITH TIME
+   * ZONE, are returned unchanged because the calendar only applies to values that
+   * store no time zone information.
    *
    * @param columnIndex
    *          one-based column index
@@ -1907,14 +1920,33 @@ public class JParqResultSet extends ResultSetAdapter {
    */
   @Override
   public Date getDate(int columnIndex, Calendar cal) throws SQLException {
+    if (carriesTimeZone(value(columnIndex))) {
+      return getDate(columnIndex);
+    }
     Date date = getDate(columnIndex);
     if (date == null) {
       return null;
     }
-    ZoneId zone = calendarZone(cal);
-    return new Date(date.toLocalDate().atStartOfDay(zone).toInstant().toEpochMilli());
+    LocalDate fields = date.toLocalDate();
+    Calendar target = anchorCalendar(cal);
+    target.set(fields.getYear(), fields.getMonthValue() - 1, fields.getDayOfMonth());
+    return new Date(target.getTimeInMillis());
   }
 
+  /**
+   * Returns the date by column label, constructed in the supplied calendar's time
+   * zone, delegating to the index-based getter (#356).
+   *
+   * @param columnLabel
+   *          the SQL label of the column
+   * @param cal
+   *          the calendar supplying the time zone, or {@code null} for the JVM
+   *          default time zone
+   * @return JDBC date, or null for SQL NULL
+   * @throws SQLException
+   *           if the label is not a column of this result set or the value cannot
+   *           be converted to DATE
+   */
   @Override
   public Date getDate(String columnLabel, Calendar cal) throws SQLException {
     return getDate(findColumn(columnLabel), cal);
@@ -1955,6 +1987,16 @@ public class JParqResultSet extends ResultSetAdapter {
     }
   }
 
+  /**
+   * Returns the time by column label, delegating to the index-based getter.
+   *
+   * @param columnLabel
+   *          the SQL label of the column
+   * @return JDBC time, or null for SQL NULL
+   * @throws SQLException
+   *           if the label is not a column of this result set or the value cannot
+   *           be converted to TIME
+   */
   @Override
   public Time getTime(String columnLabel) throws SQLException {
     return getTime(findColumn(columnLabel));
@@ -1965,9 +2007,11 @@ public class JParqResultSet extends ResultSetAdapter {
    * calendar's time zone, as the JDBC specification requires when the stored
    * value carries no time zone information (#356): the clock fields and
    * milliseconds are those of {@link #getTime(int)}, anchored at 1970-01-01 in
-   * the calendar's zone instead of the JVM default zone. Gaps shift forward and
-   * overlaps resolve to the earlier offset, following {@code java.time}. A
-   * {@code null} calendar uses the JVM default time zone.
+   * the calendar's zone through the legacy calendar classes, so a null or
+   * default-time-zone calendar reproduces the plain getter exactly. Values that
+   * carry their own time zone, such as TIME WITH TIME ZONE, are returned
+   * unchanged because the calendar only applies to values that store no time zone
+   * information.
    *
    * @param columnIndex
    *          one-based column index
@@ -1980,15 +2024,34 @@ public class JParqResultSet extends ResultSetAdapter {
    */
   @Override
   public Time getTime(int columnIndex, Calendar cal) throws SQLException {
+    if (carriesTimeZone(value(columnIndex))) {
+      return getTime(columnIndex);
+    }
     Time time = getTime(columnIndex);
     if (time == null) {
       return null;
     }
-    ZoneId zone = calendarZone(cal);
     LocalTime clock = Instant.ofEpochMilli(time.getTime()).atZone(ZoneId.systemDefault()).toLocalTime();
-    return new Time(LocalDate.EPOCH.atTime(clock).atZone(zone).toInstant().toEpochMilli());
+    Calendar target = anchorCalendar(cal);
+    target.set(1970, Calendar.JANUARY, 1, clock.getHour(), clock.getMinute(), clock.getSecond());
+    target.set(Calendar.MILLISECOND, clock.getNano() / 1_000_000);
+    return new Time(target.getTimeInMillis());
   }
 
+  /**
+   * Returns the time by column label, constructed in the supplied calendar's time
+   * zone, delegating to the index-based getter (#356).
+   *
+   * @param columnLabel
+   *          the SQL label of the column
+   * @param cal
+   *          the calendar supplying the time zone, or {@code null} for the JVM
+   *          default time zone
+   * @return JDBC time, or null for SQL NULL
+   * @throws SQLException
+   *           if the label is not a column of this result set or the value cannot
+   *           be converted to TIME
+   */
   @Override
   public Time getTime(String columnLabel, Calendar cal) throws SQLException {
     return getTime(findColumn(columnLabel), cal);
@@ -2025,6 +2088,16 @@ public class JParqResultSet extends ResultSetAdapter {
     }
   }
 
+  /**
+   * Returns the timestamp by column label, delegating to the index-based getter.
+   *
+   * @param columnLabel
+   *          the SQL label of the column
+   * @return JDBC timestamp, or null for SQL NULL
+   * @throws SQLException
+   *           if the label is not a column of this result set or the value cannot
+   *           be converted to TIMESTAMP
+   */
   @Override
   public Timestamp getTimestamp(String columnLabel) throws SQLException {
     return getTimestamp(findColumn(columnLabel));
@@ -2034,10 +2107,12 @@ public class JParqResultSet extends ResultSetAdapter {
    * Returns the timestamp whose instant is constructed in the supplied calendar's
    * time zone, as the JDBC specification requires when the stored value carries
    * no time zone information (#356): the timestamp fields and nanoseconds are
-   * those of {@link #getTimestamp(int)}, re-anchored from the JVM default zone to
-   * the calendar's zone. Gaps shift forward and overlaps resolve to the earlier
-   * offset, following {@code java.time}. A {@code null} calendar uses the JVM
-   * default time zone.
+   * those of {@link #getTimestamp(int)}, re-anchored in the calendar's zone
+   * through the legacy calendar classes, so a null or default-time-zone calendar
+   * reproduces the plain getter exactly, including dates before the Gregorian
+   * cutover. Values that carry their own time zone, such as TIMESTAMP WITH TIME
+   * ZONE, are returned unchanged because the calendar only applies to values that
+   * store no time zone information.
    *
    * @param columnIndex
    *          one-based column index
@@ -2050,29 +2125,72 @@ public class JParqResultSet extends ResultSetAdapter {
    */
   @Override
   public Timestamp getTimestamp(int columnIndex, Calendar cal) throws SQLException {
+    if (carriesTimeZone(value(columnIndex))) {
+      return getTimestamp(columnIndex);
+    }
     Timestamp timestamp = getTimestamp(columnIndex);
     if (timestamp == null) {
       return null;
     }
-    ZoneId zone = calendarZone(cal);
-    return Timestamp.from(timestamp.toLocalDateTime().atZone(zone).toInstant());
+    LocalDateTime fields = timestamp.toLocalDateTime();
+    Calendar target = anchorCalendar(cal);
+    target.set(fields.getYear(), fields.getMonthValue() - 1, fields.getDayOfMonth(), fields.getHour(),
+        fields.getMinute(), fields.getSecond());
+    target.set(Calendar.MILLISECOND, fields.getNano() / 1_000_000);
+    Timestamp adjusted = new Timestamp(target.getTimeInMillis());
+    adjusted.setNanos(fields.getNano());
+    return adjusted;
   }
 
+  /**
+   * Returns the timestamp by column label, constructed in the supplied calendar's
+   * time zone, delegating to the index-based getter (#356).
+   *
+   * @param columnLabel
+   *          the SQL label of the column
+   * @param cal
+   *          the calendar supplying the time zone, or {@code null} for the JVM
+   *          default time zone
+   * @return JDBC timestamp, or null for SQL NULL
+   * @throws SQLException
+   *           if the label is not a column of this result set or the value cannot
+   *           be converted to TIMESTAMP
+   */
   @Override
   public Timestamp getTimestamp(String columnLabel, Calendar cal) throws SQLException {
     return getTimestamp(findColumn(columnLabel), cal);
   }
 
   /**
-   * Resolves the time zone supplied through a {@link Calendar}, defaulting to the
-   * JVM default time zone for a {@code null} calendar (#356).
+   * Returns true when a raw column value carries its own time zone offset, so
+   * that the Calendar overloads must not re-anchor it: TIMESTAMP WITH TIME ZONE
+   * and TIME WITH TIME ZONE values arrive as OffsetDateTime and OffsetTime
+   * (#356).
+   *
+   * @param value
+   *          the raw column value, possibly {@code null}
+   * @return true if the value carries time zone information
+   */
+  private static boolean carriesTimeZone(Object value) {
+    return value instanceof OffsetDateTime || value instanceof OffsetTime;
+  }
+
+  /**
+   * Returns a cleared {@link Calendar} in the time zone supplied through a
+   * calendar argument, or a cleared default-time-zone calendar for a null
+   * argument (#356). Building adjusted temporal values through this calendar
+   * keeps the Julian/Gregorian cutover and the historical zone offsets of the
+   * legacy date classes, so a null or default-time-zone calendar reproduces the
+   * plain getters exactly.
    *
    * @param cal
-   *          the calendar, possibly {@code null}
-   * @return the time zone used to construct adjusted temporal values
+   *          the calendar supplying the time zone, possibly {@code null}
+   * @return a cleared calendar in the target time zone
    */
-  private static ZoneId calendarZone(Calendar cal) {
-    return cal == null ? ZoneId.systemDefault() : cal.getTimeZone().toZoneId();
+  private static Calendar anchorCalendar(Calendar cal) {
+    Calendar target = cal == null ? Calendar.getInstance() : (Calendar) cal.clone();
+    target.clear();
+    return target;
   }
 
   @Override
