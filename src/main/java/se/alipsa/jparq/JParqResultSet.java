@@ -10,16 +10,15 @@ import java.sql.SQLException;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
-import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
-import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
+import java.util.GregorianCalendar;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -27,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Predicate;
@@ -1865,22 +1865,7 @@ public class JParqResultSet extends ResultSetAdapter {
    */
   @Override
   public Date getDate(int columnIndex) throws SQLException {
-    Object v = value(columnIndex);
-    if (v == null) {
-      return null;
-    }
-    if (v instanceof OffsetDateTime timestamp) {
-      v = new Date(timestamp.toInstant().toEpochMilli());
-    }
-    if (!(v instanceof Date || v instanceof Timestamp || v instanceof String || v instanceof Long || v instanceof Double
-        || v instanceof LocalDateTime || v instanceof LocalDate)) {
-      throw new SQLException("Unsupported date type: " + v.getClass().getName());
-    }
-    try {
-      return DateTimeFunctions.toDate(v);
-    } catch (RuntimeException exception) {
-      throw SqlExceptions.wrap("Failed to convert column " + columnIndex + " to DATE", exception);
-    }
+    return convertDate(value(columnIndex), columnIndex);
   }
 
   /**
@@ -1899,13 +1884,15 @@ public class JParqResultSet extends ResultSetAdapter {
   }
 
   /**
-   * Returns the date whose millisecond value is constructed in the supplied
-   * calendar's time zone, as the JDBC specification requires when the stored
-   * value carries no time zone information (#356): the calendar day is the one of
-   * {@link #getDate(int)}, anchored at midnight in the calendar's zone through
-   * the legacy calendar classes, so a null or default-time-zone calendar
-   * reproduces the plain getter exactly, including dates before the Gregorian
-   * cutover. Values that carry their own time zone, such as TIMESTAMP WITH TIME
+   * Returns the date constructed in the supplied calendar's time zone, as the
+   * JDBC specification requires when the stored value carries no time zone
+   * information (#356): only the calendar's time zone applies, its calendar
+   * system and leniency are ignored, so a Buddhist or Japanese calendar in UTC
+   * behaves like a Gregorian one. The calendar day is the one of
+   * {@link #getDate(int)}, anchored at midnight in the target zone through the
+   * legacy calendar classes, so a null or default-time-zone calendar reproduces
+   * the plain getter exactly, including dates before the Gregorian cutover and BC
+   * dates. Values that carry their own time zone, such as TIMESTAMP WITH TIME
    * ZONE, are returned unchanged because the calendar only applies to values that
    * store no time zone information.
    *
@@ -1920,17 +1907,14 @@ public class JParqResultSet extends ResultSetAdapter {
    */
   @Override
   public Date getDate(int columnIndex, Calendar cal) throws SQLException {
-    if (carriesTimeZone(value(columnIndex))) {
-      return getDate(columnIndex);
-    }
-    Date date = getDate(columnIndex);
-    if (date == null) {
+    Object v = value(columnIndex);
+    if (v == null) {
       return null;
     }
-    LocalDate fields = date.toLocalDate();
-    Calendar target = anchorCalendar(cal);
-    target.set(fields.getYear(), fields.getMonthValue() - 1, fields.getDayOfMonth());
-    return new Date(target.getTimeInMillis());
+    if (carriesTimeZone(v)) {
+      return convertDate(v, columnIndex);
+    }
+    return new Date(reanchor(convertDate(v, columnIndex), cal));
   }
 
   /**
@@ -1966,25 +1950,7 @@ public class JParqResultSet extends ResultSetAdapter {
    */
   @Override
   public Time getTime(int columnIndex) throws SQLException {
-    Object v = value(columnIndex);
-    if (v == null) {
-      return null;
-    }
-    if (v instanceof OffsetTime time) {
-      v = time.withOffsetSameInstant(DateTimeFunctions.sessionOffset()).toLocalTime();
-    }
-    if (v instanceof OffsetDateTime timestamp) {
-      v = Timestamp.from(timestamp.toInstant());
-    }
-    if (!(v instanceof Timestamp || v instanceof Time || v instanceof LocalTime || v instanceof String
-        || v instanceof Long || v instanceof Double)) {
-      throw new SQLException("Unsupported time type: " + v.getClass().getName());
-    }
-    try {
-      return DateTimeFunctions.toTime(v);
-    } catch (RuntimeException exception) {
-      throw SqlExceptions.wrap("Failed to convert column " + columnIndex + " to TIME", exception);
-    }
+    return convertTime(value(columnIndex), columnIndex);
   }
 
   /**
@@ -2005,9 +1971,11 @@ public class JParqResultSet extends ResultSetAdapter {
   /**
    * Returns the time whose millisecond value is constructed in the supplied
    * calendar's time zone, as the JDBC specification requires when the stored
-   * value carries no time zone information (#356): the clock fields and
+   * value carries no time zone information (#356): only the calendar's time zone
+   * applies, its calendar system and leniency are ignored, so a Buddhist or
+   * Japanese calendar in UTC behaves like a Gregorian one. The clock fields and
    * milliseconds are those of {@link #getTime(int)}, anchored at 1970-01-01 in
-   * the calendar's zone through the legacy calendar classes, so a null or
+   * the target zone through the legacy calendar classes, so a null or
    * default-time-zone calendar reproduces the plain getter exactly. Values that
    * carry their own time zone, such as TIME WITH TIME ZONE, are returned
    * unchanged because the calendar only applies to values that store no time zone
@@ -2024,18 +1992,14 @@ public class JParqResultSet extends ResultSetAdapter {
    */
   @Override
   public Time getTime(int columnIndex, Calendar cal) throws SQLException {
-    if (carriesTimeZone(value(columnIndex))) {
-      return getTime(columnIndex);
-    }
-    Time time = getTime(columnIndex);
-    if (time == null) {
+    Object v = value(columnIndex);
+    if (v == null) {
       return null;
     }
-    LocalTime clock = Instant.ofEpochMilli(time.getTime()).atZone(ZoneId.systemDefault()).toLocalTime();
-    Calendar target = anchorCalendar(cal);
-    target.set(1970, Calendar.JANUARY, 1, clock.getHour(), clock.getMinute(), clock.getSecond());
-    target.set(Calendar.MILLISECOND, clock.getNano() / 1_000_000);
-    return new Time(target.getTimeInMillis());
+    if (carriesTimeZone(v)) {
+      return convertTime(v, columnIndex);
+    }
+    return new Time(reanchor(convertTime(v, columnIndex), cal));
   }
 
   /**
@@ -2070,22 +2034,7 @@ public class JParqResultSet extends ResultSetAdapter {
    */
   @Override
   public Timestamp getTimestamp(int columnIndex) throws SQLException {
-    Object v = value(columnIndex);
-    if (v == null) {
-      return null;
-    }
-    if (v instanceof OffsetDateTime timestamp) {
-      v = Timestamp.from(timestamp.toInstant());
-    }
-    if (!(v instanceof Timestamp || v instanceof Date || v instanceof String || v instanceof Long || v instanceof Double
-        || v instanceof LocalDateTime)) {
-      throw new SQLException("Unsupported timestamp type: " + v.getClass().getName());
-    }
-    try {
-      return DateTimeFunctions.toTimestamp(v);
-    } catch (RuntimeException exception) {
-      throw SqlExceptions.wrap("Failed to convert column " + columnIndex + " to TIMESTAMP", exception);
-    }
+    return convertTimestamp(value(columnIndex), columnIndex);
   }
 
   /**
@@ -2106,13 +2055,16 @@ public class JParqResultSet extends ResultSetAdapter {
   /**
    * Returns the timestamp whose instant is constructed in the supplied calendar's
    * time zone, as the JDBC specification requires when the stored value carries
-   * no time zone information (#356): the timestamp fields and nanoseconds are
-   * those of {@link #getTimestamp(int)}, re-anchored in the calendar's zone
-   * through the legacy calendar classes, so a null or default-time-zone calendar
+   * no time zone information (#356): only the calendar's time zone applies, its
+   * calendar system and leniency are ignored, so a Buddhist or Japanese calendar
+   * in UTC behaves like a Gregorian one and a strict calendar does not raise an
+   * unchecked exception in a DST gap. The timestamp fields and nanoseconds are
+   * those of {@link #getTimestamp(int)}, re-anchored in the target zone through
+   * the legacy calendar classes, so a null or default-time-zone calendar
    * reproduces the plain getter exactly, including dates before the Gregorian
-   * cutover. Values that carry their own time zone, such as TIMESTAMP WITH TIME
-   * ZONE, are returned unchanged because the calendar only applies to values that
-   * store no time zone information.
+   * cutover and BC timestamps. Values that carry their own time zone, such as
+   * TIMESTAMP WITH TIME ZONE, are returned unchanged because the calendar only
+   * applies to values that store no time zone information.
    *
    * @param columnIndex
    *          one-based column index
@@ -2125,20 +2077,16 @@ public class JParqResultSet extends ResultSetAdapter {
    */
   @Override
   public Timestamp getTimestamp(int columnIndex, Calendar cal) throws SQLException {
-    if (carriesTimeZone(value(columnIndex))) {
-      return getTimestamp(columnIndex);
-    }
-    Timestamp timestamp = getTimestamp(columnIndex);
-    if (timestamp == null) {
+    Object v = value(columnIndex);
+    if (v == null) {
       return null;
     }
-    LocalDateTime fields = timestamp.toLocalDateTime();
-    Calendar target = anchorCalendar(cal);
-    target.set(fields.getYear(), fields.getMonthValue() - 1, fields.getDayOfMonth(), fields.getHour(),
-        fields.getMinute(), fields.getSecond());
-    target.set(Calendar.MILLISECOND, fields.getNano() / 1_000_000);
-    Timestamp adjusted = new Timestamp(target.getTimeInMillis());
-    adjusted.setNanos(fields.getNano());
+    if (carriesTimeZone(v)) {
+      return convertTimestamp(v, columnIndex);
+    }
+    Timestamp plain = convertTimestamp(v, columnIndex);
+    Timestamp adjusted = new Timestamp(reanchor(plain, cal));
+    adjusted.setNanos(plain.getNanos());
     return adjusted;
   }
 
@@ -2162,6 +2110,105 @@ public class JParqResultSet extends ResultSetAdapter {
   }
 
   /**
+   * Converts a raw column value to JDBC DATE without applying any calendar,
+   * shared by the plain getter and the Calendar overload so the value is read and
+   * converted exactly once per call (#356).
+   *
+   * @param raw
+   *          the raw column value, possibly {@code null}
+   * @param columnIndex
+   *          one-based column index, used for error messages
+   * @return JDBC date, or null for SQL NULL
+   * @throws SQLException
+   *           if the value cannot be converted to DATE
+   */
+  private static Date convertDate(Object raw, int columnIndex) throws SQLException {
+    if (raw == null) {
+      return null;
+    }
+    Object v = raw;
+    if (v instanceof OffsetDateTime timestamp) {
+      v = new Date(timestamp.toInstant().toEpochMilli());
+    }
+    if (!(v instanceof Date || v instanceof Timestamp || v instanceof String || v instanceof Long || v instanceof Double
+        || v instanceof LocalDateTime || v instanceof LocalDate)) {
+      throw new SQLException("Unsupported date type: " + v.getClass().getName());
+    }
+    try {
+      return DateTimeFunctions.toDate(v);
+    } catch (RuntimeException exception) {
+      throw SqlExceptions.wrap("Failed to convert column " + columnIndex + " to DATE", exception);
+    }
+  }
+
+  /**
+   * Converts a raw column value to JDBC TIME without applying any calendar,
+   * shared by the plain getter and the Calendar overload so the value is read and
+   * converted exactly once per call (#356).
+   *
+   * @param raw
+   *          the raw column value, possibly {@code null}
+   * @param columnIndex
+   *          one-based column index, used for error messages
+   * @return JDBC time, or null for SQL NULL
+   * @throws SQLException
+   *           if the value cannot be converted to TIME
+   */
+  private static Time convertTime(Object raw, int columnIndex) throws SQLException {
+    if (raw == null) {
+      return null;
+    }
+    Object v = raw;
+    if (v instanceof OffsetTime time) {
+      v = time.withOffsetSameInstant(DateTimeFunctions.sessionOffset()).toLocalTime();
+    }
+    if (v instanceof OffsetDateTime timestamp) {
+      v = Timestamp.from(timestamp.toInstant());
+    }
+    if (!(v instanceof Timestamp || v instanceof Time || v instanceof LocalTime || v instanceof String
+        || v instanceof Long || v instanceof Double)) {
+      throw new SQLException("Unsupported time type: " + v.getClass().getName());
+    }
+    try {
+      return DateTimeFunctions.toTime(v);
+    } catch (RuntimeException exception) {
+      throw SqlExceptions.wrap("Failed to convert column " + columnIndex + " to TIME", exception);
+    }
+  }
+
+  /**
+   * Converts a raw column value to JDBC TIMESTAMP without applying any calendar,
+   * shared by the plain getter and the Calendar overload so the value is read and
+   * converted exactly once per call (#356).
+   *
+   * @param raw
+   *          the raw column value, possibly {@code null}
+   * @param columnIndex
+   *          one-based column index, used for error messages
+   * @return JDBC timestamp, or null for SQL NULL
+   * @throws SQLException
+   *           if the value cannot be converted to TIMESTAMP
+   */
+  private static Timestamp convertTimestamp(Object raw, int columnIndex) throws SQLException {
+    if (raw == null) {
+      return null;
+    }
+    Object v = raw;
+    if (v instanceof OffsetDateTime timestamp) {
+      v = Timestamp.from(timestamp.toInstant());
+    }
+    if (!(v instanceof Timestamp || v instanceof Date || v instanceof String || v instanceof Long || v instanceof Double
+        || v instanceof LocalDateTime)) {
+      throw new SQLException("Unsupported timestamp type: " + v.getClass().getName());
+    }
+    try {
+      return DateTimeFunctions.toTimestamp(v);
+    } catch (RuntimeException exception) {
+      throw SqlExceptions.wrap("Failed to convert column " + columnIndex + " to TIMESTAMP", exception);
+    }
+  }
+
+  /**
    * Returns true when a raw column value carries its own time zone offset, so
    * that the Calendar overloads must not re-anchor it: TIMESTAMP WITH TIME ZONE
    * and TIME WITH TIME ZONE values arrive as OffsetDateTime and OffsetTime
@@ -2176,21 +2223,37 @@ public class JParqResultSet extends ResultSetAdapter {
   }
 
   /**
-   * Returns a cleared {@link Calendar} in the time zone supplied through a
-   * calendar argument, or a cleared default-time-zone calendar for a null
-   * argument (#356). Building adjusted temporal values through this calendar
-   * keeps the Julian/Gregorian cutover and the historical zone offsets of the
-   * legacy date classes, so a null or default-time-zone calendar reproduces the
-   * plain getters exactly.
+   * Returns the time-zone-adjusted millisecond value of a plain JDBC temporal
+   * value, as the JDBC specification requires when the stored value carries no
+   * time zone information (#356): only the supplied calendar's time zone is
+   * applied, never its calendar system or leniency, so a Buddhist or Japanese
+   * calendar behaves like a Gregorian one and a strict calendar cannot raise an
+   * unchecked exception in a DST gap. The wall-clock fields and era of the plain
+   * value are read through a {@link GregorianCalendar} in the JVM default time
+   * zone and copied into a new lenient Gregorian calendar in the target zone,
+   * which keeps the Julian/Gregorian cutover and the historical zone offsets of
+   * the legacy date classes, so a null or default-time-zone calendar reproduces
+   * the plain getter exactly, including BC dates.
    *
+   * @param plain
+   *          the value returned by the corresponding plain getter, never
+   *          {@code null}
    * @param cal
    *          the calendar supplying the time zone, possibly {@code null}
-   * @return a cleared calendar in the target time zone
+   * @return the re-anchored milliseconds
    */
-  private static Calendar anchorCalendar(Calendar cal) {
-    Calendar target = cal == null ? Calendar.getInstance() : (Calendar) cal.clone();
+  private static long reanchor(java.util.Date plain, Calendar cal) {
+    GregorianCalendar source = new GregorianCalendar();
+    source.setTime(plain);
+    GregorianCalendar target = new GregorianCalendar(cal == null ? TimeZone.getDefault() : cal.getTimeZone());
     target.clear();
-    return target;
+    for (int field : new int[]{
+        Calendar.ERA, Calendar.YEAR, Calendar.MONTH, Calendar.DAY_OF_MONTH, Calendar.HOUR_OF_DAY, Calendar.MINUTE,
+        Calendar.SECOND, Calendar.MILLISECOND
+    }) {
+      target.set(field, source.get(field));
+    }
+    return target.getTimeInMillis();
   }
 
   @Override

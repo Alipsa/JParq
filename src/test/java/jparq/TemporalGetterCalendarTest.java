@@ -14,6 +14,8 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.Calendar;
+import java.util.GregorianCalendar;
+import java.util.Locale;
 import java.util.Properties;
 import java.util.TimeZone;
 import org.apache.avro.LogicalTypes;
@@ -211,10 +213,13 @@ class TemporalGetterCalendarTest {
   }
 
   /**
-   * Dates before the Gregorian cutover and before standardized zone offsets still
-   * match the plain getters with a null or default-time-zone calendar, because
-   * the adjusted values are built through the legacy calendar classes rather than
-   * java.time (#356).
+   * Dates before the Gregorian cutover, before standardized zone offsets and in
+   * the BC era still match the plain getters with a null or default-time-zone
+   * calendar, because the adjusted values are built through the legacy calendar
+   * classes rather than java.time (#356). The default time zone is pinned to
+   * Europe/Stockholm so the local-mean-time drift of a java.time-based
+   * construction fails on any build agent, not only on ones whose pre-1900 offset
+   * is not a whole hour.
    *
    * @throws Exception
    *           if the query fails
@@ -222,40 +227,150 @@ class TemporalGetterCalendarTest {
   @Test
   void historicalValuesMatchPlainGetters() throws Exception {
     String sql = "SELECT DATE '1500-01-01' AS d1500, DATE '1800-06-01' AS d1800,"
-        + " TIMESTAMP '1500-01-01 10:00:00' AS ts1500, TIMESTAMP '1800-06-01 10:00:00' AS ts1800";
-    Calendar defaultCal = Calendar.getInstance();
+        + " TIMESTAMP '1500-01-01 10:00:00' AS ts1500, TIMESTAMP '1800-06-01 10:00:00' AS ts1800,"
+        + " DATE '0001-01-01' - INTERVAL '1' DAY AS d_bc, TIMESTAMP '0001-01-01 10:00:00' - INTERVAL '1' DAY AS ts_bc";
+    TimeZone originalZone = TimeZone.getDefault();
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("Europe/Stockholm"));
+      Calendar defaultCal = Calendar.getInstance();
+      try (var connection = connection();
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        assertTrue(result.next());
+        Date plain1500 = result.getDate(1);
+        Date plain1800 = result.getDate(2);
+        assertEquals(plain1500, result.getDate("d1500", null));
+        assertEquals(plain1500, result.getDate(1, defaultCal));
+        assertEquals(plain1800, result.getDate(2, null));
+        assertEquals(plain1800, result.getDate("d1800", defaultCal));
+        Timestamp plainTs1500 = result.getTimestamp(3);
+        assertEquals(plainTs1500, result.getTimestamp(3, null));
+        assertEquals(plainTs1500, result.getTimestamp("ts1500", defaultCal));
+        Timestamp plainTs1800 = result.getTimestamp(4);
+        assertEquals(plainTs1800, result.getTimestamp(4, null));
+        assertEquals(plainTs1800, result.getTimestamp("ts1800", defaultCal));
+        Date plainBc = result.getDate(5);
+        assertEquals(plainBc.getTime(), result.getDate("d_bc", null).getTime(),
+            "a BC date must not lose its era and shift a year forward");
+        assertEquals(plainBc.getTime(), result.getDate(5, defaultCal).getTime());
+        Timestamp plainTsBc = result.getTimestamp(6);
+        assertEquals(plainTsBc.getTime(), result.getTimestamp(6, null).getTime(),
+            "a BC timestamp must not lose its era and shift a year forward");
+        assertEquals(plainTsBc.getTime(), result.getTimestamp("ts_bc", defaultCal).getTime());
+
+        Calendar lens = Calendar.getInstance();
+        lens.setTime(result.getDate(1, null));
+        assertEquals(1500, lens.get(Calendar.YEAR));
+        assertEquals(Calendar.JANUARY, lens.get(Calendar.MONTH));
+        assertEquals(1, lens.get(Calendar.DAY_OF_MONTH));
+        lens.setTime(result.getTimestamp(3, null));
+        assertEquals(1500, lens.get(Calendar.YEAR));
+        assertEquals(10, lens.get(Calendar.HOUR_OF_DAY));
+        lens.setTime(result.getDate(5, null));
+        assertEquals(GregorianCalendar.BC, lens.get(Calendar.ERA), "the BC era must survive the re-anchoring");
+        assertEquals(1, lens.get(Calendar.YEAR));
+
+        Calendar utc = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+        utc.setTime(result.getDate(1, utc));
+        assertEquals(1500, utc.get(Calendar.YEAR),
+            "a UTC calendar must keep 1500-01-01 instead of reading 1499-12-23 through the legacy lens");
+        assertEquals(Calendar.JANUARY, utc.get(Calendar.MONTH));
+        assertEquals(1, utc.get(Calendar.DAY_OF_MONTH));
+      }
+    } finally {
+      TimeZone.setDefault(originalZone);
+    }
+  }
+
+  /**
+   * The calendar argument only supplies its time zone: a Buddhist or Japanese
+   * Imperial calendar in UTC produces the same Gregorian-UTC millisecond values
+   * as a Gregorian calendar in UTC, instead of reading the Gregorian field values
+   * in the caller's calendar system (#356).
+   *
+   * @throws Exception
+   *           if the query fails
+   */
+  @Test
+  void nonGregorianCalendarsUseOnlyTheTimeZone() throws Exception {
+    Calendar gregorianUtc = new GregorianCalendar(TimeZone.getTimeZone("UTC"));
+    Calendar buddhistUtc = Calendar.getInstance(TimeZone.getTimeZone("UTC"), Locale.forLanguageTag("th-TH"));
+    Calendar japaneseUtc = Calendar.getInstance(TimeZone.getTimeZone("UTC"),
+        Locale.forLanguageTag("ja-JP-u-ca-japanese"));
+    String sql = "SELECT DATE '2024-01-01' AS the_date, TIME '10:00:00' AS the_time,"
+        + " TIMESTAMP '2024-01-01 10:00:00' AS the_ts";
+    long expectedDate = Instant.parse("2024-01-01T00:00:00Z").toEpochMilli();
+    long expectedTime = Instant.parse("1970-01-01T10:00:00Z").toEpochMilli();
+    long expectedTs = Instant.parse("2024-01-01T10:00:00Z").toEpochMilli();
     try (var connection = connection();
         var statement = connection.createStatement();
         var result = statement.executeQuery(sql)) {
       assertTrue(result.next());
-      Date plain1500 = result.getDate(1);
-      Date plain1800 = result.getDate(2);
-      assertEquals(plain1500, result.getDate("d1500", null));
-      assertEquals(plain1500, result.getDate(1, defaultCal));
-      assertEquals(plain1800, result.getDate(2, null));
-      assertEquals(plain1800, result.getDate("d1800", defaultCal));
-      Timestamp plainTs1500 = result.getTimestamp(3);
-      assertEquals(plainTs1500, result.getTimestamp(3, null));
-      assertEquals(plainTs1500, result.getTimestamp("ts1500", defaultCal));
-      Timestamp plainTs1800 = result.getTimestamp(4);
-      assertEquals(plainTs1800, result.getTimestamp(4, null));
-      assertEquals(plainTs1800, result.getTimestamp("ts1800", defaultCal));
+      assertEquals(expectedDate, result.getDate(1, gregorianUtc).getTime());
+      assertEquals(expectedDate, result.getDate(1, buddhistUtc).getTime(),
+          "a Buddhist calendar must only supply its time zone, not its calendar system");
+      assertEquals(expectedDate, result.getDate(1, japaneseUtc).getTime(),
+          "a Japanese Imperial calendar must only supply its time zone, not its calendar system");
+      assertEquals(expectedTime, result.getTime(2, gregorianUtc).getTime());
+      assertEquals(expectedTime, result.getTime(2, buddhistUtc).getTime());
+      assertEquals(expectedTime, result.getTime(2, japaneseUtc).getTime());
+      assertEquals(expectedTs, result.getTimestamp(3, gregorianUtc).getTime());
+      assertEquals(expectedTs, result.getTimestamp(3, buddhistUtc).getTime());
+      assertEquals(expectedTs, result.getTimestamp(3, japaneseUtc).getTime());
+    }
+  }
 
-      Calendar lens = Calendar.getInstance();
-      lens.setTime(result.getDate(1, null));
-      assertEquals(1500, lens.get(Calendar.YEAR));
-      assertEquals(Calendar.JANUARY, lens.get(Calendar.MONTH));
-      assertEquals(1, lens.get(Calendar.DAY_OF_MONTH));
-      lens.setTime(result.getTimestamp(3, null));
-      assertEquals(1500, lens.get(Calendar.YEAR));
-      assertEquals(10, lens.get(Calendar.HOUR_OF_DAY));
+  /**
+   * A strict (non-lenient) calendar does not raise an unchecked exception for a
+   * wall-clock time inside a DST gap: only the calendar's time zone is applied,
+   * so the result stays lenient and shifts the skipped time forward like the
+   * plain legacy calendar classes do (#356).
+   *
+   * @throws Exception
+   *           if the query fails
+   */
+  @Test
+  void strictCalendarDoesNotThrowInDstGap() throws Exception {
+    Calendar lenientNy = Calendar.getInstance(TimeZone.getTimeZone("America/New_York"));
+    Calendar strictNy = Calendar.getInstance(TimeZone.getTimeZone("America/New_York"));
+    strictNy.setLenient(false);
+    try (var connection = connection();
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT TIMESTAMP '2024-03-10 02:30:00' AS gap_ts")) {
+      assertTrue(result.next());
+      Timestamp lenient = result.getTimestamp(1, lenientNy);
+      Timestamp strict = result.getTimestamp(1, strictNy);
+      assertNotNull(lenient);
+      assertNotNull(strict, "a strict calendar must not raise an unchecked exception in a DST gap");
+      assertEquals(lenient, strict);
+      assertEquals(Instant.parse("2024-03-10T07:30:00Z").toEpochMilli(), strict.getTime(),
+          "the skipped 02:30 shifts forward to 03:30 EDT");
+    }
+  }
 
-      Calendar utc = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
-      utc.setTime(result.getDate(1, utc));
-      assertEquals(1500, utc.get(Calendar.YEAR),
-          "a UTC calendar must keep 1500-01-01 instead of reading 1499-12-23 through the legacy lens");
-      assertEquals(Calendar.JANUARY, utc.get(Calendar.MONTH));
-      assertEquals(1, utc.get(Calendar.DAY_OF_MONTH));
+  /**
+   * A null calendar does not pick up the calendar system of the default locale:
+   * under a Buddhist-locale default it still builds Gregorian fields, matching
+   * the plain getter (#356).
+   *
+   * @throws Exception
+   *           if the query fails
+   */
+  @Test
+  void nullCalendarIgnoresNonGregorianDefaultLocale() throws Exception {
+    Locale originalFormat = Locale.getDefault(Locale.Category.FORMAT);
+    try {
+      Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("th-TH"));
+      try (var connection = connection();
+          var statement = connection.createStatement();
+          var result = statement.executeQuery("SELECT TIMESTAMP '2024-01-01 10:00:00' AS the_ts")) {
+        assertTrue(result.next());
+        Timestamp plain = result.getTimestamp(1);
+        assertEquals(plain, result.getTimestamp(1, null),
+            "a null calendar must not pick up the locale's Buddhist calendar system");
+      }
+    } finally {
+      Locale.setDefault(Locale.Category.FORMAT, originalFormat);
     }
   }
 
