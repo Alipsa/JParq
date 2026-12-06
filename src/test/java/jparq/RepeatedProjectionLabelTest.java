@@ -351,14 +351,17 @@ class RepeatedProjectionLabelTest {
       "true,true", "true,false", "false,true", "false,false"
   })
   void correlatedScalarSubqueryWithRepeatedLabelsKeepsValue(boolean predicate, boolean projection) throws Exception {
-    String sql = "SELECT 'X', 'X', (SELECT MAX(i.id) FROM typed i WHERE i.id = o.id) FROM typed o WHERE o.id = 2";
+    String sql = "SELECT 'X', 'X', (SELECT MAX(i.id) FROM strings i WHERE i.id = o.id) FROM strings o"
+        + " WHERE o.v = 's2'";
     try (var connection = connection(predicate, projection);
         var statement = connection.createStatement();
         var result = statement.executeQuery(sql)) {
-      assertTrue(result.next(), "row 2 must survive the WHERE filter on id");
+      assertTrue(result.next(), "row 2 must survive the WHERE filter on v");
       assertEquals("X", result.getObject(1));
       assertEquals("X", result.getObject(2));
-      assertEquals(2, ((Number) result.getObject(3)).intValue());
+      Object scalar = result.getObject(3);
+      assertNotNull(scalar, "the correlated scalar subquery must resolve against the bound outer row");
+      assertEquals(2, ((Number) scalar).intValue());
       assertFalse(result.next());
     }
   }
@@ -391,8 +394,9 @@ class RepeatedProjectionLabelTest {
   }
 
   /**
-   * A NOT EXISTS correlated subquery next to repeated labels keeps the matching
-   * row (#353).
+   * A NOT EXISTS correlated subquery whose result depends on the outer binding
+   * keeps the matching row: only id 3 has no successor, while an unbound
+   * {@code o.id} would make the subquery empty for every row (#353).
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -406,15 +410,15 @@ class RepeatedProjectionLabelTest {
       "true,true", "true,false", "false,true", "false,false"
   })
   void repeatedLabelsNotExistsSubqueryKeepsRow(boolean predicate, boolean projection) throws Exception {
-    String sql = "SELECT 'X', 'X' FROM strings o WHERE NOT EXISTS (SELECT 1 FROM strings i WHERE i.id = o.id + 5)"
-        + " AND v = 's1'";
+    String sql = "SELECT 'X', 'X' FROM strings o"
+        + " WHERE NOT EXISTS (SELECT 1 FROM strings i WHERE i.id = o.id + 1) AND v <> 's9'";
     try (var connection = connection(predicate, projection);
         var statement = connection.createStatement();
         var result = statement.executeQuery(sql)) {
-      assertTrue(result.next(), "row 1 must survive the NOT EXISTS and v filters");
+      assertTrue(result.next(), "row 3 must survive: only id 3 has no successor");
       assertEquals("X", result.getObject(1));
       assertEquals("X", result.getObject(2));
-      assertFalse(result.next());
+      assertFalse(result.next(), "an unbound o.id would return every row");
     }
   }
 
