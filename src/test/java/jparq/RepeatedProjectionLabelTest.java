@@ -5,8 +5,10 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.sql.Date;
+import java.sql.SQLException;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.util.Properties;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
@@ -22,8 +24,9 @@ import org.junit.jupiter.params.provider.CsvSource;
 import se.alipsa.jparq.JParqConnection;
 
 /**
- * Verifies that repeated projection labels do not hide rows from residual WHERE
- * filtering (#353).
+ * Verifies that repeated projection labels do not corrupt column resolution for
+ * residual WHERE filtering, computed projection values or correlated subqueries
+ * (#353).
  */
 class RepeatedProjectionLabelTest {
   @TempDir
@@ -37,8 +40,10 @@ class RepeatedProjectionLabelTest {
   };
 
   /**
-   * Writes the typed fixture rows with ids 1 to 3; row 3 keeps the nullable
-   * columns null and row 1 holds the binary, date, time and timestamp values.
+   * Writes the typed and strings fixture rows with ids 1 to 3; row 3 keeps the
+   * typed table's nullable columns null and row 1 holds the binary, date, time
+   * and timestamp values, while the strings rows carry 's1' to 's3' with
+   * consecutive dates.
    *
    * @throws Exception
    *           if the fixture cannot be written
@@ -73,6 +78,21 @@ class RepeatedProjectionLabelTest {
           row.put("ts",
               TIMESTAMP.toInstant().getEpochSecond() * 1_000_000 + TIMESTAMP.getNanos() / 1000 + (id - 1) * 1_000_000);
         }
+        writer.write(row);
+      }
+    }
+    Schema stringsSchema = SchemaBuilder.record("strings").fields().requiredInt("id").name("v")
+        .type(Schema.create(Schema.Type.STRING)).noDefault().name("d")
+        .type(LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT))).noDefault().endRecord();
+    var stringsFile = new org.apache.hadoop.fs.Path(directory.resolve("strings.parquet").toUri());
+    try (var writer = AvroParquetWriter
+        .<GenericRecord>builder(HadoopOutputFile.fromPath(stringsFile, new Configuration(false)))
+        .withSchema(stringsSchema).withConf(new Configuration(false)).build()) {
+      for (int id = 1; id <= 3; id++) {
+        var row = new GenericData.Record(stringsSchema);
+        row.put("id", id);
+        row.put("v", "s" + id);
+        row.put("d", (int) DATE.toLocalDate().toEpochDay() + id - 1);
         writer.write(row);
       }
     }
@@ -287,9 +307,184 @@ class RepeatedProjectionLabelTest {
   }
 
   /**
-   * Control projections without repeated labels are unaffected: a bare physical
-   * column, a single computed label, eight distinct integer labels and eight
-   * repeated integer labels all return the matching row.
+   * Repeated computed labels over a non-first column keep resolving to the source
+   * column: the projection values come from {@code v}, not from another schema
+   * field, even with both pushdowns enabled (#353).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if the query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void repeatedComputedLabelsKeepSourceColumnValues(boolean predicate, boolean projection) throws Exception {
+    String sql = "SELECT v || '', v || '', id FROM strings WHERE d = DATE '2024-01-02'";
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(sql)) {
+      assertTrue(result.next(), "row 2 must survive the WHERE filter on d");
+      assertEquals("s2", result.getObject(1));
+      assertEquals("s2", result.getObject(2));
+      assertEquals(2, ((Number) result.getObject(3)).intValue());
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * A correlated scalar subquery in the SELECT list next to repeated labels still
+   * resolves its outer references (#353).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if the query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void correlatedScalarSubqueryWithRepeatedLabelsKeepsValue(boolean predicate, boolean projection) throws Exception {
+    String sql = "SELECT 'X', 'X', (SELECT MAX(i.id) FROM typed i WHERE i.id = o.id) FROM typed o WHERE o.id = 2";
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(sql)) {
+      assertTrue(result.next(), "row 2 must survive the WHERE filter on id");
+      assertEquals("X", result.getObject(1));
+      assertEquals("X", result.getObject(2));
+      assertEquals(2, ((Number) result.getObject(3)).intValue());
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Repeated alias labels over a string column keep both the projection and the
+   * WHERE filter working (#353).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if the query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void repeatedAliasLabelsKeepRow(boolean predicate, boolean projection) throws Exception {
+    String sql = "SELECT id + 0 AS q, id + 0 AS q FROM strings WHERE v = 's3'";
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(sql)) {
+      assertTrue(result.next(), "row 3 must survive the WHERE filter on v");
+      assertEquals(3, ((Number) result.getObject(1)).intValue());
+      assertEquals(3, ((Number) result.getObject(2)).intValue());
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * A NOT EXISTS correlated subquery next to repeated labels keeps the matching
+   * row (#353).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if the query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void repeatedLabelsNotExistsSubqueryKeepsRow(boolean predicate, boolean projection) throws Exception {
+    String sql = "SELECT 'X', 'X' FROM strings o WHERE NOT EXISTS (SELECT 1 FROM strings i WHERE i.id = o.id + 5)"
+        + " AND v = 's1'";
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(sql)) {
+      assertTrue(result.next(), "row 1 must survive the NOT EXISTS and v filters");
+      assertEquals("X", result.getObject(1));
+      assertEquals("X", result.getObject(2));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * The sorted and limited paths keep repeated labels: ORDER BY on a column
+   * outside the projection and OFFSET/FETCH both return the matching row (#353).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if the query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void repeatedLabelsSortedPathKeepsRow(boolean predicate, boolean projection) throws Exception {
+    try (var connection = connection(predicate, projection)) {
+      try (var statement = connection.createStatement();
+          var result = statement.executeQuery("SELECT 'X', 'X' FROM strings WHERE id = 1 ORDER BY v DESC")) {
+        assertTrue(result.next(), "row 1 must survive the WHERE filter with ORDER BY");
+        assertEquals("X", result.getObject(1));
+        assertEquals("X", result.getObject(2));
+        assertFalse(result.next());
+      }
+      try (var statement = connection.createStatement();
+          var result = statement.executeQuery(
+              "SELECT 'X', 'X' FROM strings WHERE v = 's1' AND id = 1 OFFSET 0 ROWS FETCH FIRST 1 ROWS ONLY")) {
+        assertTrue(result.next(), "row 1 must survive the WHERE filter with OFFSET/FETCH");
+        assertEquals("X", result.getObject(1));
+        assertEquals("X", result.getObject(2));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * The window function path keeps repeated labels: a row number computed next to
+   * repeated literal labels returns the matching row (#353).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if the query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void repeatedLabelsWindowFunctionKeepsRow(boolean predicate, boolean projection) throws Exception {
+    String sql = "SELECT 'X', 'X', ROW_NUMBER() OVER (ORDER BY id) FROM strings WHERE v = 's1'";
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(sql)) {
+      assertTrue(result.next(), "row 1 must survive the WHERE filter with a window function");
+      assertEquals("X", result.getObject(1));
+      assertEquals("X", result.getObject(2));
+      assertEquals(1, ((Number) result.getObject(3)).intValue());
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Control projections that were not affected by #353 still return the matching
+   * row: a bare physical column, a single computed label, eight distinct integer
+   * labels and eight repeated integer labels.
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -343,12 +538,12 @@ class RepeatedProjectionLabelTest {
    * @param projection
    *          whether projection pushdown is enabled
    * @return the test connection
-   * @throws java.sql.SQLException
+   * @throws SQLException
    *           if the connection cannot be opened
    */
-  private JParqConnection connection(boolean predicate, boolean projection) throws java.sql.SQLException {
+  private JParqConnection connection(boolean predicate, boolean projection) throws SQLException {
     return new JParqConnection(
         "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection,
-        new java.util.Properties());
+        new Properties());
   }
 }
