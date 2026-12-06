@@ -2161,7 +2161,10 @@ public class JParqResultSet extends ResultSetAdapter {
   /**
    * Converts a raw column value to JDBC TIME without applying any calendar,
    * shared by the plain getter and the Calendar overload so the value is read and
-   * converted exactly once per call (#356).
+   * converted exactly once per call (#356). Offset timestamps render their
+   * instant as JVM-local clock fields, while offset times, local timestamps, and
+   * the remaining supported types are converted by
+   * {@link DateTimeFunctions#toTime} (#357).
    *
    * @param raw
    *          the raw column value, possibly {@code null}
@@ -2176,14 +2179,11 @@ public class JParqResultSet extends ResultSetAdapter {
       return null;
     }
     Object v = raw;
-    if (v instanceof OffsetTime time) {
-      v = time.withOffsetSameInstant(DateTimeFunctions.sessionOffset()).toLocalTime();
-    }
     if (v instanceof OffsetDateTime timestamp) {
       v = Timestamp.from(timestamp.toInstant());
     }
-    if (!(v instanceof Timestamp || v instanceof Time || v instanceof LocalTime || v instanceof String
-        || v instanceof Long || v instanceof Double)) {
+    if (!(v instanceof Timestamp || v instanceof Time || v instanceof LocalTime || v instanceof LocalDateTime
+        || v instanceof OffsetTime || v instanceof String || v instanceof Long || v instanceof Double)) {
       throw new SQLException("Unsupported time type: " + v.getClass().getName());
     }
     try {

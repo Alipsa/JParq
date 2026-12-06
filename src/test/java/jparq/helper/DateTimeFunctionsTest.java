@@ -536,6 +536,24 @@ public class DateTimeFunctionsTest {
   }
 
   /**
+   * Converts the statement clock values to JDBC TIME (#357): an OffsetTime
+   * converts at the same instant to the session displacement, while
+   * OffsetDateTime and LocalDateTime contribute their own clock fields, all
+   * keeping milliseconds.
+   */
+  @Test
+  void convertsOffsetAndLocalValuesToTime() {
+    Time sessionTime = Time.valueOf("08:30:15");
+    sessionTime.setTime(sessionTime.getTime() + 123);
+    assertEquals(sessionTime, DateTimeFunctions.toTime(OffsetTime.parse("08:30:15.123456789Z")));
+    assertEquals(sessionTime, DateTimeFunctions.toTime(OffsetTime.parse("10:30:15.123456789+02:00")));
+    Time wallClock = Time.valueOf("10:30:15");
+    wallClock.setTime(wallClock.getTime() + 123);
+    assertEquals(wallClock, DateTimeFunctions.toTime(LocalDateTime.parse("2024-07-01T10:30:15.123456789")));
+    assertEquals(wallClock, DateTimeFunctions.toTime(OffsetDateTime.parse("2024-07-01T10:30:15.123456789+02:00")));
+  }
+
+  /**
    * Removes dates from JDBC time conversions while keeping local clock fields.
    *
    * @param zoneId
