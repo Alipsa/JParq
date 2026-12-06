@@ -1570,10 +1570,10 @@ public final class DateTimeFunctions {
    * seconds, and ISO date-time strings while rejecting out-of-range clock fields.
    * Fractions retain milliseconds; sub-millisecond digits are truncated. JDBC
    * times use the local date 1970-01-01, including conversions from timestamps,
-   * epoch milliseconds, and Time instances carrying a different date. Offset
-   * times carry no date, so an OffsetTime and an OffsetDateTime convert at the
-   * same instant to the current SQL session displacement before their clock
-   * fields are read; a LocalDateTime contributes its own clock fields (#357).
+   * epoch milliseconds, and Time instances carrying a different date. An
+   * OffsetTime and an OffsetDateTime convert at the same instant to the current
+   * SQL session displacement, as a cast to TIME WITHOUT TIME ZONE requires, while
+   * a LocalDateTime contributes its own clock fields (#357).
    *
    * @param value
    *          the temporal, numeric, or string value

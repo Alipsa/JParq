@@ -1951,11 +1951,11 @@ public class JParqResultSet extends ResultSetAdapter {
   }
 
   /**
-   * Returns JVM-local clock fields for offset timestamps. Offset TIME values use
-   * the current SQL session displacement before conversion to JDBC TIME. The
-   * conversion runs under the owning execution's datetime snapshot, so changing
-   * the JVM default zone after execution cannot shift the displacement used for
-   * the conversion (#357).
+   * Converts offset timestamps and offset times at the same instant to the
+   * current SQL session displacement, like CAST(... AS TIME) and getObject(...,
+   * Time.class), before their clock fields are read (#357). The conversion runs
+   * under the owning execution's datetime snapshot, so changing the JVM default
+   * zone after execution cannot shift the displacement used for the conversion.
    *
    * @param columnIndex
    *          one-based column index
@@ -2170,10 +2170,10 @@ public class JParqResultSet extends ResultSetAdapter {
   /**
    * Converts a raw column value to JDBC TIME without applying any calendar,
    * shared by the plain getter and the Calendar overload so the value is read and
-   * converted exactly once per call (#356). Offset timestamps render their
-   * instant as JVM-local clock fields, while offset times, local timestamps, and
-   * the remaining supported types are converted by
-   * {@link DateTimeFunctions#toTime} (#357).
+   * converted exactly once per call (#356). Every supported type, including
+   * offset timestamps, is converted by {@link DateTimeFunctions#toTime}, which
+   * converts offset values at the same instant to the current SQL session
+   * displacement (#357).
    *
    * @param raw
    *          the raw column value, possibly {@code null}
@@ -2187,16 +2187,13 @@ public class JParqResultSet extends ResultSetAdapter {
     if (raw == null) {
       return null;
     }
-    Object v = raw;
-    if (v instanceof OffsetDateTime timestamp) {
-      v = Timestamp.from(timestamp.toInstant());
-    }
-    if (!(v instanceof Timestamp || v instanceof Time || v instanceof LocalTime || v instanceof LocalDateTime
-        || v instanceof OffsetTime || v instanceof String || v instanceof Long || v instanceof Double)) {
-      throw new SQLException("Unsupported time type: " + v.getClass().getName());
+    if (!(raw instanceof Timestamp || raw instanceof Time || raw instanceof LocalTime || raw instanceof LocalDateTime
+        || raw instanceof OffsetTime || raw instanceof OffsetDateTime || raw instanceof String || raw instanceof Long
+        || raw instanceof Double)) {
+      throw new SQLException("Unsupported time type: " + raw.getClass().getName());
     }
     try {
-      return DateTimeFunctions.toTime(v);
+      return DateTimeFunctions.toTime(raw);
     } catch (RuntimeException exception) {
       throw SqlExceptions.wrap("Failed to convert column " + columnIndex + " to TIME", exception);
     }

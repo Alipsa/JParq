@@ -13,6 +13,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Calendar;
 import java.util.TimeZone;
@@ -68,10 +69,13 @@ class CurrentTimeConversionTest {
    * Writes one row with two equal instants stored under different offsets and one
    * offset time, for the session-displacement conversions.
    *
+   * @param month
+   *          the fixture month, "01" or "07", so a pinned daylight-saving zone
+   *          reads the instant under the opposite offset
    * @throws Exception
    *           if the fixture cannot be written
    */
-  private void writeOffsetFixture() throws Exception {
+  private void writeOffsetFixture(String month) throws Exception {
     Schema schema = SchemaBuilder.record("offsets").fields().requiredInt("id").name("o")
         .type(TemporalValueType.OFFSET_TIMESTAMP.schema()).noDefault().name("e")
         .type(TemporalValueType.OFFSET_TIMESTAMP.schema()).noDefault().name("t")
@@ -81,8 +85,8 @@ class CurrentTimeConversionTest {
         .withSchema(schema).withConf(new Configuration()).build()) {
       var row = new GenericData.Record(schema);
       row.put("id", 1);
-      row.put("o", "2024-01-15T10:00:00Z");
-      row.put("e", "2024-01-15T11:00:00+01:00");
+      row.put("o", "2024-" + month + "-01T10:00:00Z");
+      row.put("e", "2024-" + month + "-01T11:00:00+01:00");
       row.put("t", "10:00:00Z");
       writer.write(row);
     }
@@ -107,9 +111,9 @@ class CurrentTimeConversionTest {
 
   /**
    * getTime reads every statement clock value: the offset CURRENT_TIME and
-   * CURRENT_TIMESTAMP convert through the session displacement and the JVM local
-   * fields, and LOCALTIMESTAMP and LOCALTIME contribute their own clock fields,
-   * all with milliseconds at the 1970-01-01 anchor (#357).
+   * CURRENT_TIMESTAMP convert at the session displacement, and LOCALTIMESTAMP and
+   * LOCALTIME contribute their own clock fields, all with milliseconds at the
+   * 1970-01-01 anchor (#357).
    *
    * @throws Exception
    *           if the query fails
@@ -176,7 +180,7 @@ class CurrentTimeConversionTest {
     try {
       System.setProperty("user.timezone", "Asia/Tokyo");
       TimeZone.setDefault(TimeZone.getTimeZone("Asia/Tokyo"));
-      writeOffsetFixture();
+      writeOffsetFixture("01");
       String sql = "SELECT o, e, t, CAST(o AS TIME) AS cast_o, CAST(e AS TIME) AS cast_e,"
           + " CAST(t AS TIME) AS cast_t, CURRENT_TIME AS ct FROM offsets WHERE id = 1";
       try (var connection = connection();
@@ -190,8 +194,7 @@ class CurrentTimeConversionTest {
         assertEquals(expected, result.getTime("cast_e"),
             "equal instants stored under different offsets cast to the same TIME");
         assertEquals(expected, result.getObject("cast_o", Time.class));
-        assertEquals(expected, result.getTime("o"),
-            "a fixed-offset JVM zone renders the instant at the session displacement");
+        assertEquals(expected, result.getTime("o"), "getTime converts at the session displacement");
         Time fromOffsetTime = jdbcTime(OffsetTime.parse("10:00:00Z").withOffsetSameInstant(session).toLocalTime());
         assertEquals(fromOffsetTime, result.getTime("cast_t"));
         assertEquals(fromOffsetTime, result.getTime("t"));
@@ -203,9 +206,50 @@ class CurrentTimeConversionTest {
   }
 
   /**
+   * The three TIME conversion paths agree on a stored offset timestamp in a
+   * daylight-saving zone: CAST, the typed getter, and the plain getter all
+   * convert at the displacement captured at execution. The fixture month is
+   * chosen so the stored instant falls under the opposite daylight-saving offset,
+   * so the JVM-zone rendering of the instant would differ from the session
+   * displacement (#357).
+   *
+   * @throws Exception
+   *           if the fixture or the query fails
+   */
+  @Test
+  void storedOffsetColumnsAgreeInADaylightSavingZone() throws Exception {
+    TimeZone previous = TimeZone.getDefault();
+    String property = System.getProperty("user.timezone");
+    try {
+      System.setProperty("user.timezone", "Europe/Stockholm");
+      TimeZone.setDefault(TimeZone.getTimeZone("Europe/Stockholm"));
+      boolean summer = ZoneId.systemDefault().getRules().isDaylightSavings(Instant.now());
+      writeOffsetFixture(summer ? "01" : "07");
+      String sql = "SELECT o, CAST(o AS TIME) AS cast_o, CURRENT_TIME AS ct FROM offsets WHERE id = 1";
+      try (var connection = connection();
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        assertTrue(result.next());
+        ZoneOffset session = ((OffsetTime) result.getObject("ct")).getOffset();
+        Instant stored = ((OffsetDateTime) result.getObject("o")).toInstant();
+        Time expected = jdbcTime(stored.atOffset(session).toLocalTime());
+        Time instantZoneRendering = jdbcTime(stored.atZone(ZoneId.of("Europe/Stockholm")).toLocalTime());
+        assertNotEquals(instantZoneRendering, expected,
+            "the fixture instant falls under the opposite daylight-saving offset");
+        assertEquals(expected, result.getTime("cast_o"));
+        assertEquals(expected, result.getObject("cast_o", Time.class));
+        assertEquals(expected, result.getTime("o"),
+            "getTime converts at the session displacement like CAST in a daylight-saving zone");
+      }
+    } finally {
+      restoreZone(previous, property);
+    }
+  }
+
+  /**
    * The getTime conversions run under the owning execution's datetime snapshot:
    * changing the JVM default zone between execution and reading does not shift
-   * the session displacement used for an offset time (#357).
+   * the session displacement used for an offset time or timestamp (#357).
    *
    * @throws Exception
    *           if the query fails
@@ -219,14 +263,18 @@ class CurrentTimeConversionTest {
       TimeZone.setDefault(TimeZone.getTimeZone("Asia/Tokyo"));
       try (var connection = connection();
           var statement = connection.createStatement();
-          var result = statement.executeQuery("SELECT CURRENT_TIME AS ct")) {
+          var result = statement.executeQuery("SELECT CURRENT_TIME AS ct, CURRENT_TIMESTAMP AS cts")) {
         assertTrue(result.next());
         OffsetTime currentTime = (OffsetTime) result.getObject("ct");
+        OffsetDateTime currentTimestamp = (OffsetDateTime) result.getObject("cts");
         TimeZone.setDefault(TimeZone.getTimeZone("Europe/Stockholm"));
         Time expected = jdbcTime(currentTime.toLocalTime());
+        Time expectedTimestamp = jdbcTime(currentTimestamp.toLocalTime());
         assertEquals(expected, result.getTime("ct"),
             "the conversion uses the displacement captured at statement execution");
         assertEquals(expected, result.getObject("ct", Time.class));
+        assertEquals(expectedTimestamp, result.getTime("cts"), "an offset timestamp converts under the same snapshot");
+        assertEquals(expectedTimestamp, result.getObject("cts", Time.class));
       }
     } finally {
       restoreZone(previous, property);
