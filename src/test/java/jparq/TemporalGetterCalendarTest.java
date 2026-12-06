@@ -321,6 +321,45 @@ class TemporalGetterCalendarTest {
   }
 
   /**
+   * The date getters anchor at midnight in the calendar's zone even for columns
+   * that carry a time of day: a TIMESTAMP column contributes only its calendar
+   * date, so getDate never returns a non-zero time component, both in the
+   * calendar's zone and in the JVM default zone for a null calendar (#356, see
+   * also #655 for the plain getter).
+   *
+   * @throws Exception
+   *           if the query fails
+   */
+  @Test
+  void dateGetterAnchorsTimestampColumnsAtMidnight() throws Exception {
+    Calendar utc = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+    Calendar tokyo = Calendar.getInstance(TimeZone.getTimeZone("Asia/Tokyo"));
+    String sql = "SELECT TIMESTAMP '2024-01-01 10:00:00' AS the_ts, DATE '2024-01-01' AS the_date";
+    long expectedUtcMidnight = Instant.parse("2024-01-01T00:00:00Z").toEpochMilli();
+    try (var connection = connection();
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(sql)) {
+      assertTrue(result.next());
+      assertEquals(expectedUtcMidnight, result.getDate(1, utc).getTime(),
+          "getDate must drop the time of day of a TIMESTAMP column");
+      assertEquals(expectedUtcMidnight, result.getDate("the_ts", utc).getTime());
+      assertEquals(Instant.parse("2023-12-31T15:00:00Z").toEpochMilli(), result.getDate(1, tokyo).getTime(),
+          "the calendar date is anchored at midnight in the calendar's zone");
+      Date nullCalendarTs = result.getDate(1, null);
+      ZoneId systemZone = ZoneId.systemDefault();
+      assertEquals(LocalDate.of(2024, 1, 1),
+          Instant.ofEpochMilli(nullCalendarTs.getTime()).atZone(systemZone).toLocalDate());
+      assertEquals(LocalTime.MIDNIGHT, Instant.ofEpochMilli(nullCalendarTs.getTime()).atZone(systemZone).toLocalTime(),
+          "a null calendar anchors at midnight in the JVM default zone");
+      assertEquals(expectedUtcMidnight, result.getDate(2, utc).getTime(),
+          "a DATE column is anchored at midnight in the calendar's zone");
+      Date plainDate = result.getDate(2);
+      assertEquals(plainDate.getTime(), result.getDate(2, Calendar.getInstance()).getTime(),
+          "a default-time-zone calendar keeps the plain-getter value of a DATE column");
+    }
+  }
+
+  /**
    * A strict (non-lenient) calendar does not raise an unchecked exception for a
    * wall-clock time inside a DST gap: only the calendar's time zone is applied,
    * so the result stays lenient and shifts the skipped time forward like the
@@ -349,6 +388,28 @@ class TemporalGetterCalendarTest {
   }
 
   /**
+   * A wall-clock time that occurs twice during a DST fall-back transition
+   * resolves to the later instant in standard time, the choice the legacy
+   * calendar classes make (#356).
+   *
+   * @throws Exception
+   *           if the query fails
+   */
+  @Test
+  void dstOverlapResolvesToTheLaterInstant() throws Exception {
+    Calendar ny = Calendar.getInstance(TimeZone.getTimeZone("America/New_York"));
+    try (var connection = connection();
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT TIMESTAMP '2024-11-03 01:30:00' AS overlap_ts")) {
+      assertTrue(result.next());
+      Timestamp overlap = result.getTimestamp(1, ny);
+      assertNotNull(overlap);
+      assertEquals(Instant.parse("2024-11-03T06:30:00Z").toEpochMilli(), overlap.getTime(),
+          "the ambiguous 01:30 resolves to EST (06:30Z), not to EDT (05:30Z)");
+    }
+  }
+
+  /**
    * A null calendar does not pick up the calendar system of the default locale:
    * under a Buddhist-locale default it still builds Gregorian fields, matching
    * the plain getter (#356).
@@ -361,6 +422,8 @@ class TemporalGetterCalendarTest {
     Locale originalFormat = Locale.getDefault(Locale.Category.FORMAT);
     try {
       Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("th-TH"));
+      assertNotEquals(GregorianCalendar.class, Calendar.getInstance().getClass(),
+          "the test premise requires a non-Gregorian default calendar under a th-TH locale");
       try (var connection = connection();
           var statement = connection.createStatement();
           var result = statement.executeQuery("SELECT TIMESTAMP '2024-01-01 10:00:00' AS the_ts")) {

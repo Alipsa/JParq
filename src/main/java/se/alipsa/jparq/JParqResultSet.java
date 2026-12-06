@@ -92,6 +92,19 @@ public class JParqResultSet extends ResultSetAdapter {
     return AvroCoercions.unwrap(rawValue, schema);
   };
 
+  /** Calendar fields copied for date getters: the era and the calendar date. */
+  private static final int[] REANCHOR_DATE_FIELDS = {
+      Calendar.ERA, Calendar.YEAR, Calendar.MONTH, Calendar.DAY_OF_MONTH
+  };
+
+  /**
+   * Calendar fields copied for time and timestamp getters: era, date and clock.
+   */
+  private static final int[] REANCHOR_TEMPORAL_FIELDS = {
+      Calendar.ERA, Calendar.YEAR, Calendar.MONTH, Calendar.DAY_OF_MONTH, Calendar.HOUR_OF_DAY, Calendar.MINUTE,
+      Calendar.SECOND, Calendar.MILLISECOND
+  };
+
   private final List<String> physicalColumnOrder; // may be null
   private final QueryProcessor qp;
   private GenericRecord current;
@@ -1888,10 +1901,11 @@ public class JParqResultSet extends ResultSetAdapter {
    * JDBC specification requires when the stored value carries no time zone
    * information (#356): only the calendar's time zone applies, its calendar
    * system and leniency are ignored, so a Buddhist or Japanese calendar in UTC
-   * behaves like a Gregorian one. The calendar day is the one of
-   * {@link #getDate(int)}, anchored at midnight in the target zone through the
-   * legacy calendar classes, so a null or default-time-zone calendar reproduces
-   * the plain getter exactly, including dates before the Gregorian cutover and BC
+   * behaves like a Gregorian one. Values that carry a time of day, such as
+   * TIMESTAMP columns, contribute only their calendar date, so the result is
+   * always anchored at midnight in the target zone through the legacy calendar
+   * classes, and a null or default-time-zone calendar reproduces the plain getter
+   * exactly for DATE columns, including dates before the Gregorian cutover and BC
    * dates. Values that carry their own time zone, such as TIMESTAMP WITH TIME
    * ZONE, are returned unchanged because the calendar only applies to values that
    * store no time zone information.
@@ -1914,7 +1928,7 @@ public class JParqResultSet extends ResultSetAdapter {
     if (carriesTimeZone(v)) {
       return convertDate(v, columnIndex);
     }
-    return new Date(reanchor(convertDate(v, columnIndex), cal));
+    return new Date(reanchor(convertDate(v, columnIndex), cal, REANCHOR_DATE_FIELDS));
   }
 
   /**
@@ -1999,7 +2013,7 @@ public class JParqResultSet extends ResultSetAdapter {
     if (carriesTimeZone(v)) {
       return convertTime(v, columnIndex);
     }
-    return new Time(reanchor(convertTime(v, columnIndex), cal));
+    return new Time(reanchor(convertTime(v, columnIndex), cal, REANCHOR_TEMPORAL_FIELDS));
   }
 
   /**
@@ -2062,8 +2076,11 @@ public class JParqResultSet extends ResultSetAdapter {
    * those of {@link #getTimestamp(int)}, re-anchored in the target zone through
    * the legacy calendar classes, so a null or default-time-zone calendar
    * reproduces the plain getter exactly, including dates before the Gregorian
-   * cutover and BC timestamps. Values that carry their own time zone, such as
-   * TIMESTAMP WITH TIME ZONE, are returned unchanged because the calendar only
+   * cutover and BC timestamps. When a wall-clock time occurs twice during a DST
+   * fall-back transition, the ambiguity resolves to the later instant in standard
+   * time, for example 2024-11-03 01:30:00 in a New York calendar becomes 06:30Z
+   * (EST) rather than 05:30Z (EDT). Values that carry their own time zone, such
+   * as TIMESTAMP WITH TIME ZONE, are returned unchanged because the calendar only
    * applies to values that store no time zone information.
    *
    * @param columnIndex
@@ -2085,7 +2102,7 @@ public class JParqResultSet extends ResultSetAdapter {
       return convertTimestamp(v, columnIndex);
     }
     Timestamp plain = convertTimestamp(v, columnIndex);
-    Timestamp adjusted = new Timestamp(reanchor(plain, cal));
+    Timestamp adjusted = new Timestamp(reanchor(plain, cal, REANCHOR_TEMPORAL_FIELDS));
     adjusted.setNanos(plain.getNanos());
     return adjusted;
   }
@@ -2228,29 +2245,31 @@ public class JParqResultSet extends ResultSetAdapter {
    * time zone information (#356): only the supplied calendar's time zone is
    * applied, never its calendar system or leniency, so a Buddhist or Japanese
    * calendar behaves like a Gregorian one and a strict calendar cannot raise an
-   * unchecked exception in a DST gap. The wall-clock fields and era of the plain
+   * unchecked exception in a DST gap. The listed calendar fields of the plain
    * value are read through a {@link GregorianCalendar} in the JVM default time
    * zone and copied into a new lenient Gregorian calendar in the target zone,
    * which keeps the Julian/Gregorian cutover and the historical zone offsets of
    * the legacy date classes, so a null or default-time-zone calendar reproduces
-   * the plain getter exactly, including BC dates.
+   * the plain getter exactly, including BC dates. When a wall-clock time occurs
+   * twice during a DST fall-back transition, the legacy calendar classes resolve
+   * the ambiguity to the later instant in standard time.
    *
    * @param plain
    *          the value returned by the corresponding plain getter, never
    *          {@code null}
    * @param cal
    *          the calendar supplying the time zone, possibly {@code null}
+   * @param fields
+   *          the calendar fields to copy, date fields only for the date getters,
+   *          era, date and clock for the time and timestamp getters
    * @return the re-anchored milliseconds
    */
-  private static long reanchor(java.util.Date plain, Calendar cal) {
+  private static long reanchor(java.util.Date plain, Calendar cal, int[] fields) {
     GregorianCalendar source = new GregorianCalendar();
     source.setTime(plain);
     GregorianCalendar target = new GregorianCalendar(cal == null ? TimeZone.getDefault() : cal.getTimeZone());
     target.clear();
-    for (int field : new int[]{
-        Calendar.ERA, Calendar.YEAR, Calendar.MONTH, Calendar.DAY_OF_MONTH, Calendar.HOUR_OF_DAY, Calendar.MINUTE,
-        Calendar.SECOND, Calendar.MILLISECOND
-    }) {
+    for (int field : fields) {
       target.set(field, source.get(field));
     }
     return target.getTimeInMillis();
