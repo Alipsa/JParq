@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.MathContext;
 import java.sql.Date;
+import java.sql.JDBCType;
 import java.sql.SQLDataException;
 import java.sql.Time;
 import java.sql.Timestamp;
@@ -3061,6 +3062,19 @@ public final class AggregateFunctions {
     }
   }
 
+  /**
+   * Converts a numeric operand to a decimal without leaking unclassified parse
+   * errors: numeric text follows the CAST rules (trimmed, classified as 22018
+   * when invalid), and any other non-numeric type is rejected the way unary signs
+   * reject unsupported operand types (#361).
+   *
+   * @param value
+   *          non-null arithmetic or aggregate operand
+   * @return the decimal value
+   * @throws IllegalArgumentException
+   *           if the text is not numeric (SQLState 22018) or the operand type is
+   *           not numeric (SQLState 42000), as for BOOLEAN
+   */
   private static BigDecimal toBigDecimal(Object value) {
     if (value instanceof BigDecimal bd) {
       return bd;
@@ -3071,7 +3085,10 @@ public final class AggregateFunctions {
       }
       return BigDecimal.valueOf(num.doubleValue());
     }
-    return new BigDecimal(value.toString());
+    if (value instanceof CharSequence text) {
+      return NumericCasts.toBigDecimal(text);
+    }
+    throw syntaxFailure(JDBCType.valueOf(sqlTypeForClass(value.getClass())).getName() + " is not a numeric operand");
   }
 
   private static int sqlTypeForClass(Class<?> cls) {
@@ -3693,9 +3710,10 @@ public final class AggregateFunctions {
    *          the operation to perform (ADD, SUB, MUL etc.)
    * @return the numeric result, or null for NULL operands or a zero divisor
    * @throws IllegalArgumentException
-   *           if text conversion fails (22018), text exceeds the DOUBLE range
-   *           (22003), BIGINT arithmetic overflows (22003), or double arithmetic
-   *           on finite operands produces a non-finite result (22003)
+   *           if an operand type is not numeric (42000), text conversion fails
+   *           (22018), text exceeds the DOUBLE range (22003), BIGINT arithmetic
+   *           overflows (22003), or double arithmetic on finite operands produces
+   *           a non-finite result (22003)
    */
   public static Object calculate(Object leftVal, Object rightVal, Operation op) {
     return calculate(leftVal, rightVal, op, null);
@@ -3715,9 +3733,10 @@ public final class AggregateFunctions {
    *          statically resolved result type, or null
    * @return the numeric result, or null for NULL operands or a zero divisor
    * @throws IllegalArgumentException
-   *           if text conversion fails (22018), text exceeds the DOUBLE range
-   *           (22003), BIGINT arithmetic overflows (22003), or double arithmetic
-   *           on finite operands produces a non-finite result (22003)
+   *           if an operand type is not numeric (42000), text conversion fails
+   *           (22018), text exceeds the DOUBLE range (22003), BIGINT arithmetic
+   *           overflows (22003), or double arithmetic on finite operands produces
+   *           a non-finite result (22003)
    */
   public static Object calculate(Object leftVal, Object rightVal, Operation op, NumericType resultType) {
     if (leftVal == null || rightVal == null) {
@@ -3762,8 +3781,8 @@ public final class AggregateFunctions {
             new SQLDataException("BIGINT arithmetic overflow", "22003", failure));
       }
     }
-    BigDecimal leftNum = arithmeticDecimal(leftVal);
-    BigDecimal rightNum = arithmeticDecimal(rightVal);
+    BigDecimal leftNum = toBigDecimal(leftVal);
+    BigDecimal rightNum = toBigDecimal(rightVal);
     return switch (op) {
       case ADD -> leftNum.add(rightNum);
       case SUB -> leftNum.subtract(rightNum);
@@ -3789,21 +3808,7 @@ public final class AggregateFunctions {
     }
     return value instanceof CharSequence
         ? NumericCasts.convert(value, NumericCastTarget.DOUBLE, "DOUBLE").doubleValue()
-        : arithmeticDecimal(value).doubleValue();
-  }
-
-  /**
-   * Converts arithmetic text using CAST's whitespace and error classification
-   * rules while retaining native numeric conversion behavior.
-   *
-   * @param value
-   *          non-null arithmetic operand
-   * @return the decimal operand
-   * @throws IllegalArgumentException
-   *           if text is not numeric, carrying SQLState 22018
-   */
-  private static BigDecimal arithmeticDecimal(Object value) {
-    return value instanceof CharSequence ? NumericCasts.toBigDecimal(value) : toBigDecimal(value);
+        : toBigDecimal(value).doubleValue();
   }
 
   /**

@@ -188,7 +188,8 @@ class UnsupportedFunctionTest {
   }
 
   /**
-   * Rejects unsupported parser nodes and invalid unary signs at JDBC boundaries.
+   * Rejects unsupported parser nodes and invalid operand types at JDBC
+   * boundaries.
    *
    * @param sql
    *          the query containing an unsupported expression
@@ -203,7 +204,9 @@ class UnsupportedFunctionTest {
       "SELECT TIMESTAMP '2024-01-01 00:00:00' AT TIME ZONE 'UTC'|Unsupported expression:",
       "SELECT -TRUE|Unary sign requires", "SELECT +TRUE|Unary sign requires", "SELECT 7 DIV 2|Unsupported expression:",
       "SELECT 6 & 3|Unsupported expression:", "SELECT (ARRAY[1,2])[1]|Unsupported expression:",
-      "SELECT JSON_EXISTS('{}', '$.a')|Unsupported JSON function:"
+      "SELECT JSON_EXISTS('{}', '$.a')|Unsupported JSON function:", "SELECT TRUE + 1|BOOLEAN is not a numeric operand",
+      "SELECT SUM(cyl > 3) FROM mtcars|BOOLEAN is not a numeric operand",
+      "SELECT ARRAY[1,2] + 1|ARRAY is not a numeric operand"
   })
   void rejectsUnsupportedExpressions(String sql, String diagnostic) throws Exception {
     Path directory = Path.of(getClass().getResource("/mtcars.parquet").toURI()).getParent();

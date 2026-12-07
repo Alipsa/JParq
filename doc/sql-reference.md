@@ -759,7 +759,9 @@ JDBC types for arithmetic are derived before rows are read, including through de
   decimal arithmetic.
 - Unary signs and binary arithmetic accept numeric text and trim surrounding whitespace, as numeric `CAST` does.
   Invalid or non-finite text raises `SQLDataException` with SQLState `22018`. Text outside the `DOUBLE` range raises
-  `22003` when converted for floating-point arithmetic. Unsupported operand types for unary signs raise `42000`.
+  `22003` when converted for floating-point arithmetic. Unsupported operand types for unary signs and binary
+  arithmetic raise `42000`; `BOOLEAN` operands are rejected rather than coerced, so convert them with `CAST` first.
+  `SUM` and `AVG` apply the same operand rules to their arguments.
 
 ### Numeric casts
 
