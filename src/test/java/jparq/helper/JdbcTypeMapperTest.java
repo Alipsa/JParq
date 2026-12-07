@@ -3,15 +3,29 @@ package jparq.helper;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
+import org.apache.avro.generic.GenericData;
 import org.junit.jupiter.api.Test;
+import se.alipsa.jparq.helper.IntervalQualifier;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
+import se.alipsa.jparq.helper.TemporalInterval;
 
 /** Unit tests for {@link JdbcTypeMapper}. */
 class JdbcTypeMapperTest {
@@ -120,6 +134,67 @@ class JdbcTypeMapperTest {
     assertEquals(Types.ARRAY, JdbcTypeMapper.mapJavaClassNameToJdbcType("java.util.Collection"));
     assertEquals(Types.OTHER, JdbcTypeMapper.mapJavaClassNameToJdbcType(""));
     assertEquals(Types.OTHER, JdbcTypeMapper.mapJavaClassNameToJdbcType("unknown.Type"));
+  }
+
+  /**
+   * Names temporal and interval operand values for diagnostics, including the
+   * offset representations the class-name mapping does not cover.
+   */
+  @Test
+  void namesTemporalOperandTypes() {
+    assertEquals("INTERVAL",
+        JdbcTypeMapper.sqlTypeName(TemporalInterval.ofAmount(BigDecimal.ONE, IntervalQualifier.DAY)));
+    assertEquals("DATE", JdbcTypeMapper.sqlTypeName(LocalDate.of(2024, 1, 2)));
+    assertEquals("DATE", JdbcTypeMapper.sqlTypeName(java.sql.Date.valueOf("2024-01-02")));
+    assertEquals("TIME", JdbcTypeMapper.sqlTypeName(LocalTime.of(10, 30)));
+    assertEquals("TIME", JdbcTypeMapper.sqlTypeName(OffsetTime.of(10, 30, 0, 0, ZoneOffset.UTC)));
+    assertEquals("TIME", JdbcTypeMapper.sqlTypeName(Time.valueOf("10:30:00")));
+    assertEquals("TIMESTAMP", JdbcTypeMapper.sqlTypeName(LocalDateTime.of(2024, 1, 2, 10, 30)));
+    assertEquals("TIMESTAMP",
+        JdbcTypeMapper.sqlTypeName(OffsetDateTime.of(LocalDateTime.of(2024, 1, 2, 10, 30), ZoneOffset.UTC)));
+    assertEquals("TIMESTAMP", JdbcTypeMapper.sqlTypeName(Timestamp.valueOf("2024-01-02 10:30:00")));
+  }
+
+  /**
+   * Names numeric, boolean, and text operand values for diagnostics.
+   */
+  @Test
+  void namesScalarOperandTypes() {
+    assertEquals("TINYINT", JdbcTypeMapper.sqlTypeName((byte) 1));
+    assertEquals("SMALLINT", JdbcTypeMapper.sqlTypeName((short) 1));
+    assertEquals("INTEGER", JdbcTypeMapper.sqlTypeName(1));
+    assertEquals("BIGINT", JdbcTypeMapper.sqlTypeName(1L));
+    assertEquals("REAL", JdbcTypeMapper.sqlTypeName(1.5f));
+    assertEquals("DOUBLE", JdbcTypeMapper.sqlTypeName(1.5d));
+    assertEquals("DECIMAL", JdbcTypeMapper.sqlTypeName(new BigDecimal("1.5")));
+    assertEquals("DECIMAL", JdbcTypeMapper.sqlTypeName(BigInteger.ONE));
+    assertEquals("BOOLEAN", JdbcTypeMapper.sqlTypeName(Boolean.TRUE));
+    assertEquals("VARCHAR", JdbcTypeMapper.sqlTypeName("text"));
+    assertEquals("VARCHAR", JdbcTypeMapper.sqlTypeName(new StringBuilder("text")));
+  }
+
+  /**
+   * Names binary, collection, and record operand values for diagnostics,
+   * including the subclasses the exact class-name mapping misses.
+   */
+  @Test
+  void namesBinaryCollectionAndRecordOperandTypes() {
+    assertEquals("VARBINARY", JdbcTypeMapper.sqlTypeName(new byte[]{
+        1
+    }));
+    assertEquals("VARBINARY", JdbcTypeMapper.sqlTypeName(ByteBuffer.wrap(new byte[]{
+        1
+    })));
+    assertEquals("ARRAY", JdbcTypeMapper.sqlTypeName(new ArrayList<>(List.of(1, 2))));
+    assertEquals("ARRAY", JdbcTypeMapper.sqlTypeName(List.of(1, 2)));
+    assertEquals("ARRAY", JdbcTypeMapper.sqlTypeName(new Object[]{
+        1
+    }));
+    assertEquals("STRUCT", JdbcTypeMapper.sqlTypeName(Map.of("a", 1)));
+    Schema recordSchema = SchemaBuilder.record("rec").fields().endRecord();
+    assertEquals("STRUCT", JdbcTypeMapper.sqlTypeName(new GenericData.Record(recordSchema)));
+    assertEquals("OTHER", JdbcTypeMapper.sqlTypeName(new Object()));
+    assertEquals("OTHER", JdbcTypeMapper.sqlTypeName(null));
   }
 
   @Test

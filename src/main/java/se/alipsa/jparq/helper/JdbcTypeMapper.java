@@ -1,6 +1,8 @@
 package se.alipsa.jparq.helper;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.sql.Date;
 import java.sql.JDBCType;
 import java.sql.SQLException;
@@ -8,9 +10,16 @@ import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.util.List;
 import java.util.Map;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
+import org.apache.avro.generic.GenericRecord;
 import se.alipsa.jparq.engine.AvroCoercions;
 
 /**
@@ -270,7 +279,7 @@ public final class JdbcTypeMapper {
             : (base.getLogicalType() instanceof LogicalTypes.Decimal)
                 ? BigDecimal.class.getName()
                 : byte[].class.getName();
-      case RECORD -> org.apache.avro.generic.GenericRecord.class.getName();
+      case RECORD -> GenericRecord.class.getName();
       case ARRAY -> Object[].class.getName();
       case MAP -> Map.class.getName();
       default -> Object.class.getName();
@@ -303,7 +312,7 @@ public final class JdbcTypeMapper {
       case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB -> byte[].class.getName();
       case Types.ARRAY -> Object[].class.getName();
       case Types.CLOB, Types.NCLOB -> java.sql.Clob.class.getName();
-      case Types.STRUCT -> org.apache.avro.generic.GenericRecord.class.getName();
+      case Types.STRUCT -> GenericRecord.class.getName();
       default -> Object.class.getName();
     };
   }
@@ -339,6 +348,69 @@ public final class JdbcTypeMapper {
       case "java.util.Map" -> Types.STRUCT;
       default -> Types.OTHER;
     };
+  }
+
+  /**
+   * Names the SQL type of a value for arithmetic and aggregate diagnostics.
+   * Unlike {@link #mapJavaClassNameToJdbcType(String)}, the value-based checks
+   * also cover the temporal and binary representations that carry no exact
+   * class-name mapping, such as the offset timestamps of CURRENT_TIMESTAMP, and
+   * name list subclasses such as {@code ArrayList} as arrays.
+   *
+   * @param value
+   *          the value to name, possibly null
+   * @return the SQL type name, or OTHER when the value has no mapping
+   */
+  public static String sqlTypeName(Object value) {
+    if (value instanceof TemporalInterval) {
+      return "INTERVAL";
+    }
+    if (value instanceof byte[] || value instanceof ByteBuffer) {
+      return JDBCType.VARBINARY.getName();
+    }
+    if (value instanceof Timestamp || value instanceof OffsetDateTime || value instanceof LocalDateTime) {
+      return JDBCType.TIMESTAMP.getName();
+    }
+    if (value instanceof Time || value instanceof OffsetTime || value instanceof LocalTime) {
+      return JDBCType.TIME.getName();
+    }
+    if (value instanceof Date || value instanceof LocalDate) {
+      return JDBCType.DATE.getName();
+    }
+    if (value instanceof Boolean) {
+      return JDBCType.BOOLEAN.getName();
+    }
+    if (value instanceof BigDecimal || value instanceof BigInteger) {
+      return JDBCType.DECIMAL.getName();
+    }
+    if (value instanceof Float) {
+      return JDBCType.REAL.getName();
+    }
+    if (value instanceof Double) {
+      return JDBCType.DOUBLE.getName();
+    }
+    if (value instanceof Byte) {
+      return JDBCType.TINYINT.getName();
+    }
+    if (value instanceof Short) {
+      return JDBCType.SMALLINT.getName();
+    }
+    if (value instanceof Integer) {
+      return JDBCType.INTEGER.getName();
+    }
+    if (value instanceof Long) {
+      return JDBCType.BIGINT.getName();
+    }
+    if (value instanceof CharSequence) {
+      return JDBCType.VARCHAR.getName();
+    }
+    if (value instanceof List || value instanceof Object[]) {
+      return JDBCType.ARRAY.getName();
+    }
+    if (value instanceof Map || value instanceof GenericRecord) {
+      return JDBCType.STRUCT.getName();
+    }
+    return JDBCType.OTHER.getName();
   }
 
   /**

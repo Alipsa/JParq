@@ -538,8 +538,9 @@ SELECT a FROM employees e(a, b, c);                                 -- Parquet t
   even for empty inputs.
 - Unknown functions in grouped `SELECT` and `HAVING` raise `SQLSyntaxErrorException` with SQLState `42000` when
   evaluated.
-- `SUM` over `REAL` or `DOUBLE` inputs reports JDBC `DOUBLE` metadata and returns `Double`. A sum of finite values
-  that is not finite raises `SQLDataException` with SQLState `22003`.
+- `SUM` over `REAL` or `DOUBLE` inputs reports JDBC `DOUBLE` metadata and returns `Double`. `SUM` and `AVG` carry
+  the `NaN` and the infinities of their operands through as IEEE results, the way double arithmetic does. A sum of
+  finite values that is not finite raises `SQLDataException` with SQLState `22003`.
 
 ### DISTINCT and row limits on grouped results
 
@@ -762,7 +763,9 @@ JDBC types for arithmetic are derived before rows are read, including through de
   `22003` when converted for floating-point arithmetic. Unsupported operand types for unary signs and binary
   arithmetic raise `42000`; `BOOLEAN` operands are rejected rather than coerced, so convert them with `CAST` first.
   Non-window aggregates `SUM` and `AVG` apply the same operand rules to their arguments; window forms follow a
-  separate path ([#666](https://github.com/Alipsa/JParq/issues/666)).
+  separate path ([#666](https://github.com/Alipsa/JParq/issues/666)). `INTERVAL` arguments raise
+  `SQLFeatureNotSupportedException` with SQLState `0A000` because interval sums and averages are not implemented
+  yet ([#365](https://github.com/Alipsa/JParq/issues/365)).
 
 ### Numeric casts
 
@@ -791,7 +794,8 @@ DuckDB:
 
 Comparisons with `NaN` and infinities are therefore TRUE or FALSE rather than UNKNOWN, and `ORDER BY`, `MIN`, and
 `MAX` place `NaN` last. Arithmetic whose operands are non-finite follows IEEE 754: for example, `Infinity * 0` and
-`NaN + 1` return `NaN`. Arithmetic on finite operands that produces a non-finite result raises `SQLDataException`
+`NaN + 1` return `NaN`. Non-window `SUM` and `AVG` carry `NaN` and the infinities through the same way. Arithmetic
+on finite operands that produces a non-finite result raises `SQLDataException`
 with SQLState `22003`, like `BIGINT` overflow and floating-point `CAST` overflow.
 `DISTINCT` and `GROUP BY` currently keep `-0.0` and `0.0` apart
 ([#477](https://github.com/Alipsa/JParq/issues/477)).

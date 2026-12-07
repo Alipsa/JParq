@@ -10,6 +10,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLDataException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLSyntaxErrorException;
 import java.sql.Statement;
 import java.util.List;
@@ -79,8 +80,8 @@ class BooleanArithmeticTest {
   }
 
   /**
-   * Rejects binary and interval operands with their SQL type names, including
-   * through prepared-statement parameters.
+   * Rejects binary operands with their SQL type names, including through
+   * prepared-statement parameters.
    *
    * @param predicatePushdown
    *          whether predicate pushdown is enabled
@@ -104,7 +105,6 @@ class BooleanArithmeticTest {
       for (String sql : List.of("SELECT SUM(X'01') FROM mtcars", "SELECT AVG(CAST('a' AS VARBINARY)) FROM mtcars")) {
         assertSqlRejected(statement, sql, "VARBINARY is not a numeric operand");
       }
-      assertSqlRejected(statement, "SELECT SUM(INTERVAL '1' DAY) FROM mtcars", "INTERVAL is not a numeric operand");
       var failure = assertThrows(SQLSyntaxErrorException.class, () -> {
         try (var prepared = connection.prepareStatement("SELECT ? + 1")) {
           prepared.setBytes(1, new byte[]{
@@ -118,6 +118,67 @@ class BooleanArithmeticTest {
       });
       assertEquals("42000", failure.getSQLState());
       assertTrue(failure.getMessage().contains("VARBINARY is not a numeric operand"), failure::getMessage);
+    }
+  }
+
+  /**
+   * Reports SUM and AVG over INTERVAL values, including temporal differences, as
+   * an unsupported feature rather than a syntax error, because the SQL standard
+   * admits interval sums and averages and their implementation is tracked
+   * separately (#365).
+   *
+   * @param predicatePushdown
+   *          whether predicate pushdown is enabled
+   * @param projectionPushdown
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture lookup or JDBC setup fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void reportsIntervalAggregatesAsUnsupported(boolean predicatePushdown, boolean projectionPushdown) throws Exception {
+    try (var connection = openConnection(predicatePushdown, projectionPushdown);
+        var statement = connection.createStatement()) {
+      for (String sql : List.of("SELECT SUM(INTERVAL '1' DAY) FROM mtcars", "SELECT AVG(INTERVAL '1' DAY) FROM mtcars",
+          "SELECT SUM(cyl) + SUM(INTERVAL '1' DAY) FROM mtcars",
+          "SELECT SUM(TIMESTAMP '2024-01-02 00:00:00' - TIMESTAMP '2024-01-01 00:00:00') FROM mtcars")) {
+        var failure = assertThrows(SQLFeatureNotSupportedException.class, () -> {
+          try (var result = statement.executeQuery(sql)) {
+            assertTrue(result.next(), sql);
+            result.getObject(1);
+          }
+        }, sql);
+        assertEquals("0A000", failure.getSQLState(), sql);
+        assertTrue(failure.getMessage().contains("INTERVAL"), failure::getMessage);
+      }
+    }
+  }
+
+  /**
+   * Names temporal aggregate operands by their SQL types instead of OTHER,
+   * including the offset representations of CURRENT_TIMESTAMP and CURRENT_TIME
+   * (#664 review).
+   *
+   * @param predicatePushdown
+   *          whether predicate pushdown is enabled
+   * @param projectionPushdown
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture lookup or JDBC setup fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void namesTemporalAggregateOperands(boolean predicatePushdown, boolean projectionPushdown) throws Exception {
+    try (var connection = openConnection(predicatePushdown, projectionPushdown);
+        var statement = connection.createStatement()) {
+      assertSqlRejected(statement, "SELECT SUM(CURRENT_TIMESTAMP) FROM mtcars", "TIMESTAMP is not a numeric operand");
+      assertSqlRejected(statement, "SELECT AVG(CURRENT_TIMESTAMP) FROM mtcars", "TIMESTAMP is not a numeric operand");
+      assertSqlRejected(statement, "SELECT SUM(CURRENT_TIME) FROM mtcars", "TIME is not a numeric operand");
+      assertSqlRejected(statement, "SELECT SUM(LOCALTIMESTAMP) FROM mtcars", "TIMESTAMP is not a numeric operand");
     }
   }
 
