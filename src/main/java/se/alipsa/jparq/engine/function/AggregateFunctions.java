@@ -2947,7 +2947,11 @@ public final class AggregateFunctions {
       }
       trackType(value);
       if (!nonFinite.add(value)) {
-        sum = sum.add(toBigDecimal(value));
+        BigDecimal decimal = toBigDecimal(value);
+        // Bound each input so the accumulation stays cheap (#362); the running
+        // sum only grows by bounded operands.
+        NumericCasts.checkDecimalDigits(decimal);
+        sum = sum.add(decimal);
       }
       seenValue = true;
     }
@@ -3008,7 +3012,11 @@ public final class AggregateFunctions {
       }
       trackType(value);
       if (!nonFinite.add(value)) {
-        sum = sum.add(toBigDecimal(value));
+        BigDecimal decimal = toBigDecimal(value);
+        // Bound each input so the accumulation stays cheap (#362); the running
+        // sum only grows by bounded operands.
+        NumericCasts.checkDecimalDigits(decimal);
+        sum = sum.add(decimal);
       }
       count++;
     }
@@ -3785,8 +3793,9 @@ public final class AggregateFunctions {
    * @throws IllegalArgumentException
    *           if an operand type is not numeric (42000), text conversion fails
    *           (22018), text exceeds the DOUBLE range (22003), BIGINT arithmetic
-   *           overflows (22003), or double arithmetic on finite operands produces
-   *           a non-finite result (22003)
+   *           overflows (22003), double arithmetic on finite operands produces a
+   *           non-finite result (22003), a decimal operand exceeds the exact
+   *           digit bound (22003), or decimal arithmetic overflows (22003)
    */
   public static Object calculate(Object leftVal, Object rightVal, Operation op) {
     return calculate(leftVal, rightVal, op, null);
@@ -3808,8 +3817,9 @@ public final class AggregateFunctions {
    * @throws IllegalArgumentException
    *           if an operand type is not numeric (42000), text conversion fails
    *           (22018), text exceeds the DOUBLE range (22003), BIGINT arithmetic
-   *           overflows (22003), or double arithmetic on finite operands produces
-   *           a non-finite result (22003)
+   *           overflows (22003), double arithmetic on finite operands produces a
+   *           non-finite result (22003), a decimal operand exceeds the exact
+   *           digit bound (22003), or decimal arithmetic overflows (22003)
    */
   public static Object calculate(Object leftVal, Object rightVal, Operation op, NumericType resultType) {
     if (leftVal == null || rightVal == null) {
@@ -3856,13 +3866,23 @@ public final class AggregateFunctions {
     }
     BigDecimal leftNum = toBigDecimal(leftVal);
     BigDecimal rightNum = toBigDecimal(rightVal);
-    return switch (op) {
-      case ADD -> leftNum.add(rightNum);
-      case SUB -> leftNum.subtract(rightNum);
-      case MUL -> leftNum.multiply(rightNum);
-      case DIV -> rightNum.compareTo(BigDecimal.ZERO) == 0 ? null : leftNum.divide(rightNum, MathContext.DECIMAL64);
-      case MOD -> rightNum.compareTo(BigDecimal.ZERO) == 0 ? null : leftNum.remainder(rightNum);
-    };
+    NumericCasts.checkDecimalDigits(leftNum);
+    NumericCasts.checkDecimalDigits(rightNum);
+    try {
+      return switch (op) {
+        case ADD -> leftNum.add(rightNum);
+        case SUB -> leftNum.subtract(rightNum);
+        case MUL -> leftNum.multiply(rightNum);
+        case DIV -> rightNum.compareTo(BigDecimal.ZERO) == 0 ? null : leftNum.divide(rightNum, MathContext.DECIMAL64);
+        case MOD -> rightNum.compareTo(BigDecimal.ZERO) == 0 ? null : leftNum.remainder(rightNum);
+      };
+    } catch (ArithmeticException failure) {
+      // Defensive: the digit bounds above keep every operation cheap and
+      // representable, so this classifies any residual BigDecimal failure
+      // instead of leaking it unclassified (#362).
+      throw new IllegalArgumentException("DECIMAL arithmetic overflow",
+          new SQLDataException("DECIMAL arithmetic overflow", "22003", failure));
+    }
   }
 
   /**

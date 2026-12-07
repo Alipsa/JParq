@@ -758,6 +758,12 @@ JDBC types for arithmetic are derived before rows are read, including through de
 - Whole-number grouping and `DISTINCT` keys compare equal across these Java representations.
 - JDBC precision is 10 for `INTEGER` and 19 for `BIGINT`; literal-specific digit bounds are kept internally for
   decimal arithmetic.
+- Exact decimal arithmetic is bounded at 1000 exact digits (integer plus fractional digits) per operand: binary
+  arithmetic, `SUM`/`AVG` in window and non-window forms, `MOD`, `ROUND`, `TRUNC`, `ABS`, `CEIL`, and `FLOOR`,
+  including their rounding scales. Operands beyond the bound, and any remaining `BigDecimal` arithmetic failure,
+  raise `SQLDataException` with SQLState `22003` instead of rescaling into multi-second, very large work
+  ([#362](https://github.com/Alipsa/JParq/issues/362)). Extreme literals remain valid values on their own, so
+  `SELECT 1e999999999` still works.
 - Unary signs and binary arithmetic accept numeric text and trim surrounding whitespace, as numeric `CAST` does.
   Invalid or non-finite text raises `SQLDataException` with SQLState `22018`. Text outside the `DOUBLE` range raises
   `22003` when converted for floating-point arithmetic. Unsupported operand types for unary signs and binary

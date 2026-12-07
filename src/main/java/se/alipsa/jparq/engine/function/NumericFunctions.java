@@ -5,6 +5,7 @@ import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.util.List;
 import java.util.Random;
+import se.alipsa.jparq.engine.NumericCasts;
 
 /**
  * The numeric functions that are supported.
@@ -62,6 +63,7 @@ public class NumericFunctions {
       return null;
     }
     BigDecimal number = toBigDecimal(value);
+    NumericCasts.checkDecimalDigits(number);
     return op.apply(number);
   }
 
@@ -99,6 +101,7 @@ public class NumericFunctions {
       return null;
     }
     BigDecimal number = toBigDecimal(value);
+    NumericCasts.checkDecimalDigits(number);
     int scale = 0;
     if (args.size() > 1) {
       Integer argScale = toInteger(args.get(1));
@@ -106,6 +109,7 @@ public class NumericFunctions {
         return null;
       }
       scale = argScale;
+      NumericCasts.checkDecimalScale(scale);
     }
     if (scale >= 0) {
       return number.setScale(scale, RoundingMode.HALF_UP);
@@ -124,6 +128,7 @@ public class NumericFunctions {
       return null;
     }
     BigDecimal number = toBigDecimal(value);
+    NumericCasts.checkDecimalDigits(number);
     int scale = 0;
     if (args.size() > 1) {
       Integer argScale = toInteger(args.get(1));
@@ -131,6 +136,7 @@ public class NumericFunctions {
         return null;
       }
       scale = argScale;
+      NumericCasts.checkDecimalScale(scale);
     }
     if (scale >= 0) {
       return number.setScale(scale, RoundingMode.DOWN);
@@ -165,6 +171,8 @@ public class NumericFunctions {
     if (divisor.compareTo(BigDecimal.ZERO) == 0) {
       return null;
     }
+    NumericCasts.checkDecimalDigits(dividend);
+    NumericCasts.checkDecimalDigits(divisor);
     return dividend.remainder(divisor);
   }
 

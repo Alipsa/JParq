@@ -5,10 +5,17 @@ import java.math.RoundingMode;
 import java.sql.SQLDataException;
 
 /**
- * Shares numeric conversion and range validation across CAST, aggregate
- * results, and JDBC getters.
+ * Shares numeric conversion and range validation across CAST, exact decimal
+ * arithmetic, aggregate results, and JDBC getters.
  */
 public final class NumericCasts {
+  /**
+   * Maximum exact decimal digits accepted by exact decimal arithmetic (#362).
+   * Bounds the rescaling and long-division work of BigDecimal operations, so a
+   * single extreme operand cannot cause multi-second, very large allocations.
+   */
+  public static final int MAX_DECIMAL_DIGITS = 1000;
+
   /** Prevents utility class instantiation. */
   private NumericCasts() {
   }
@@ -115,6 +122,46 @@ public final class NumericCasts {
     } catch (NumberFormatException exception) {
       String message = "Cannot cast value '" + SqlExceptions.diagnosticValue(value) + "' to a numeric value";
       throw new IllegalArgumentException(message, new SQLDataException(message, "22018", exception));
+    }
+  }
+
+  /**
+   * Rejects decimal operands whose exact digit count would make BigDecimal
+   * arithmetic rescale or long-divide into multi-second, very large work (#362).
+   * The count covers the integer digits ({@code precision - scale}) and the
+   * fractional digits ({@code scale}), so extreme exponents in either direction
+   * are rejected before any operation runs. Because every operand stays within
+   * the bound, the operations on the operands, and the results they produce, stay
+   * cheap.
+   *
+   * @param value
+   *          the non-null decimal operand
+   * @throws IllegalArgumentException
+   *           if the operand needs more than {@link #MAX_DECIMAL_DIGITS} exact
+   *           digits (22003)
+   */
+  public static void checkDecimalDigits(BigDecimal value) {
+    long integerDigits = (long) value.precision() - value.scale();
+    long digits = Math.max(integerDigits, 0L) + Math.max(value.scale(), 0L);
+    if (digits > MAX_DECIMAL_DIGITS) {
+      throw SqlExceptions
+          .numericRangeFailure("DECIMAL arithmetic overflow: more than " + MAX_DECIMAL_DIGITS + " exact digits");
+    }
+  }
+
+  /**
+   * Rejects rounding scales that would make BigDecimal pow or setScale expand
+   * extreme exponents (#362).
+   *
+   * @param scale
+   *          the requested rounding scale
+   * @throws IllegalArgumentException
+   *           if the absolute scale exceeds {@link #MAX_DECIMAL_DIGITS} (22003)
+   */
+  public static void checkDecimalScale(int scale) {
+    if (Math.abs((long) scale) > MAX_DECIMAL_DIGITS) {
+      throw SqlExceptions
+          .numericRangeFailure("DECIMAL arithmetic overflow: rounding scale beyond " + MAX_DECIMAL_DIGITS);
     }
   }
 
