@@ -604,8 +604,8 @@ public final class ParquetFilterBuilder {
     Object lit = LiteralConverter.toLiteral(litExpr);
     // String and temporal literals keep their converted value; only other
     // literals are reinterpreted numerically for exact decimal comparison.
-    // java.sql.Timestamp is a java.sql.Date subclass.
-    if (!(litExpr instanceof StringValue) && !(lit instanceof Time) && !(lit instanceof Date)) {
+    // java.util.Date covers the sql Date, Time and Timestamp types.
+    if (!(litExpr instanceof StringValue) && !(lit instanceof java.util.Date)) {
       try {
         lit = new BigDecimal(litExpr.toString());
       } catch (NumberFormatException ignored) {
