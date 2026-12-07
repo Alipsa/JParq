@@ -62,8 +62,7 @@ public class NumericFunctions {
     if (value == null) {
       return null;
     }
-    BigDecimal number = toBigDecimal(value);
-    NumericCasts.checkDecimalDigits(number);
+    BigDecimal number = NumericCasts.toBoundedDecimal(toBigDecimal(value));
     return op.apply(number);
   }
 
@@ -100,16 +99,18 @@ public class NumericFunctions {
     if (value == null) {
       return null;
     }
-    BigDecimal number = toBigDecimal(value);
-    NumericCasts.checkDecimalDigits(number);
+    BigDecimal number = NumericCasts.toBoundedDecimal(toBigDecimal(value));
     int scale = 0;
     if (args.size() > 1) {
-      Integer argScale = toInteger(args.get(1));
+      Object scaleArg = args.get(1);
+      // Bound the unnarrowed scale argument: narrowing a huge scale to int
+      // would wrap it into a small scale and silently change the result.
+      NumericCasts.checkDecimalScale(scaleArg);
+      Integer argScale = toInteger(scaleArg);
       if (argScale == null) {
         return null;
       }
       scale = argScale;
-      NumericCasts.checkDecimalScale(scale);
     }
     if (scale >= 0) {
       return number.setScale(scale, RoundingMode.HALF_UP);
@@ -127,16 +128,18 @@ public class NumericFunctions {
     if (value == null) {
       return null;
     }
-    BigDecimal number = toBigDecimal(value);
-    NumericCasts.checkDecimalDigits(number);
+    BigDecimal number = NumericCasts.toBoundedDecimal(toBigDecimal(value));
     int scale = 0;
     if (args.size() > 1) {
-      Integer argScale = toInteger(args.get(1));
+      Object scaleArg = args.get(1);
+      // Bound the unnarrowed scale argument: narrowing a huge scale to int
+      // would wrap it into a small scale and silently change the result.
+      NumericCasts.checkDecimalScale(scaleArg);
+      Integer argScale = toInteger(scaleArg);
       if (argScale == null) {
         return null;
       }
       scale = argScale;
-      NumericCasts.checkDecimalScale(scale);
     }
     if (scale >= 0) {
       return number.setScale(scale, RoundingMode.DOWN);
@@ -166,14 +169,15 @@ public class NumericFunctions {
     if (left == null || right == null) {
       return null;
     }
-    BigDecimal dividend = toBigDecimal(left);
     BigDecimal divisor = toBigDecimal(right);
     if (divisor.compareTo(BigDecimal.ZERO) == 0) {
+      // Remainder by zero is NULL for any operand size, so this precedes the
+      // digit bound to keep the rule magnitude-independent, matching
+      // AggregateFunctions.calculate.
       return null;
     }
-    NumericCasts.checkDecimalDigits(dividend);
-    NumericCasts.checkDecimalDigits(divisor);
-    return dividend.remainder(divisor);
+    BigDecimal dividend = NumericCasts.toBoundedDecimal(toBigDecimal(left));
+    return dividend.remainder(NumericCasts.toBoundedDecimal(divisor));
   }
 
   private static Object powerFunction(List<Object> args) {

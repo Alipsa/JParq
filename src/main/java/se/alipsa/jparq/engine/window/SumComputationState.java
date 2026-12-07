@@ -17,11 +17,9 @@ final class SumComputationState {
       seenValue = true;
     }
     trackType(value);
-    BigDecimal decimal = toBigDecimal(value);
     // Bound each input so the accumulation stays cheap (#362); the running
     // sum only grows by bounded operands.
-    NumericCasts.checkDecimalDigits(decimal);
-    sum = sum.add(decimal);
+    sum = sum.add(NumericCasts.toBoundedDecimal(toBigDecimal(value)));
   }
 
   Object result() {

@@ -2947,11 +2947,9 @@ public final class AggregateFunctions {
       }
       trackType(value);
       if (!nonFinite.add(value)) {
-        BigDecimal decimal = toBigDecimal(value);
         // Bound each input so the accumulation stays cheap (#362); the running
         // sum only grows by bounded operands.
-        NumericCasts.checkDecimalDigits(decimal);
-        sum = sum.add(decimal);
+        sum = sum.add(NumericCasts.toBoundedDecimal(toBigDecimal(value)));
       }
       seenValue = true;
     }
@@ -3012,11 +3010,9 @@ public final class AggregateFunctions {
       }
       trackType(value);
       if (!nonFinite.add(value)) {
-        BigDecimal decimal = toBigDecimal(value);
         // Bound each input so the accumulation stays cheap (#362); the running
         // sum only grows by bounded operands.
-        NumericCasts.checkDecimalDigits(decimal);
-        sum = sum.add(decimal);
+        sum = sum.add(NumericCasts.toBoundedDecimal(toBigDecimal(value)));
       }
       count++;
     }
@@ -3866,15 +3862,21 @@ public final class AggregateFunctions {
     }
     BigDecimal leftNum = toBigDecimal(leftVal);
     BigDecimal rightNum = toBigDecimal(rightVal);
-    NumericCasts.checkDecimalDigits(leftNum);
-    NumericCasts.checkDecimalDigits(rightNum);
+    if ((op == Operation.DIV || op == Operation.MOD) && rightNum.signum() == 0) {
+      // Division and remainder by zero are NULL for any operand size, so this
+      // precedes the digit bound to keep the rule magnitude-independent,
+      // matching the DOUBLE and BIGINT branches.
+      return null;
+    }
+    leftNum = NumericCasts.toBoundedDecimal(leftNum);
+    rightNum = NumericCasts.toBoundedDecimal(rightNum);
     try {
       return switch (op) {
         case ADD -> leftNum.add(rightNum);
         case SUB -> leftNum.subtract(rightNum);
         case MUL -> leftNum.multiply(rightNum);
-        case DIV -> rightNum.compareTo(BigDecimal.ZERO) == 0 ? null : leftNum.divide(rightNum, MathContext.DECIMAL64);
-        case MOD -> rightNum.compareTo(BigDecimal.ZERO) == 0 ? null : leftNum.remainder(rightNum);
+        case DIV -> leftNum.divide(rightNum, MathContext.DECIMAL64);
+        case MOD -> leftNum.remainder(rightNum);
       };
     } catch (ArithmeticException failure) {
       // Defensive: the digit bounds above keep every operation cheap and

@@ -126,40 +126,64 @@ public final class NumericCasts {
   }
 
   /**
-   * Rejects decimal operands whose exact digit count would make BigDecimal
-   * arithmetic rescale or long-divide into multi-second, very large work (#362).
-   * The count covers the integer digits ({@code precision - scale}) and the
-   * fractional digits ({@code scale}), so extreme exponents in either direction
-   * are rejected before any operation runs. Because every operand stays within
-   * the bound, the operations on the operands, and the results they produce, stay
-   * cheap.
+   * Bounds an exact decimal operand for arithmetic (#362): rejects operands whose
+   * exact digit count would make BigDecimal arithmetic rescale or long-divide
+   * into multi-second, very large work. The count covers the integer digits
+   * ({@code precision - scale}) and the fractional digits ({@code scale}), so
+   * extreme exponents in either direction are rejected before any operation runs.
+   * A zero carries a single digit of magnitude, but scale-aligned operations
+   * expand a zero's exponent into the result, so a zero beyond the bound is
+   * normalized to plain zero instead of rejected. Because every operand stays
+   * within the bound, the operations on the operands, and the results they
+   * produce, stay cheap.
    *
    * @param value
    *          the non-null decimal operand
+   * @return the operand, or {@link BigDecimal#ZERO} when it was a zero beyond the
+   *         bound
    * @throws IllegalArgumentException
    *           if the operand needs more than {@link #MAX_DECIMAL_DIGITS} exact
    *           digits (22003)
    */
-  public static void checkDecimalDigits(BigDecimal value) {
+  public static BigDecimal toBoundedDecimal(BigDecimal value) {
+    if (value.signum() == 0) {
+      return Math.abs((long) value.scale()) > MAX_DECIMAL_DIGITS ? BigDecimal.ZERO : value;
+    }
     long integerDigits = (long) value.precision() - value.scale();
     long digits = Math.max(integerDigits, 0L) + Math.max(value.scale(), 0L);
     if (digits > MAX_DECIMAL_DIGITS) {
       throw SqlExceptions
           .numericRangeFailure("DECIMAL arithmetic overflow: more than " + MAX_DECIMAL_DIGITS + " exact digits");
     }
+    return value;
   }
 
   /**
-   * Rejects rounding scales that would make BigDecimal pow or setScale expand
-   * extreme exponents (#362).
+   * Rejects a rounding-scale argument beyond {@link #MAX_DECIMAL_DIGITS} in
+   * absolute value, checked on the unnarrowed value (#362 review): narrowing a
+   * huge scale to {@code int} wraps it into a small scale and silently changes
+   * the result.
    *
    * @param scale
-   *          the requested rounding scale
+   *          the unnarrowed rounding-scale argument, possibly null
    * @throws IllegalArgumentException
-   *           if the absolute scale exceeds {@link #MAX_DECIMAL_DIGITS} (22003)
+   *           if the scale value is beyond the bound (22003), or numeric text
+   *           fails to parse (22018)
    */
-  public static void checkDecimalScale(int scale) {
-    if (Math.abs((long) scale) > MAX_DECIMAL_DIGITS) {
+  public static void checkDecimalScale(Object scale) {
+    if (scale == null) {
+      return;
+    }
+    if (scale instanceof Double || scale instanceof Float) {
+      double value = ((Number) scale).doubleValue();
+      if (!Double.isNaN(value) && Math.abs(value) > MAX_DECIMAL_DIGITS) {
+        throw SqlExceptions
+            .numericRangeFailure("DECIMAL arithmetic overflow: rounding scale beyond " + MAX_DECIMAL_DIGITS);
+      }
+      return;
+    }
+    BigDecimal value = toBigDecimal(scale);
+    if (value.abs().compareTo(BigDecimal.valueOf(MAX_DECIMAL_DIGITS)) > 0) {
       throw SqlExceptions
           .numericRangeFailure("DECIMAL arithmetic overflow: rounding scale beyond " + MAX_DECIMAL_DIGITS);
     }

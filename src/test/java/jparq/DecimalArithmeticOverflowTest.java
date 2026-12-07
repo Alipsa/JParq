@@ -2,6 +2,7 @@ package jparq;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -76,9 +77,11 @@ class DecimalArithmeticOverflowTest {
   }
 
   /**
-   * Rejects extreme operands and rounding scales in the exact decimal functions,
-   * whose pow, setScale, and remainder steps expand extreme exponents the same
-   * way binary arithmetic does.
+   * Rejects extreme operands and rounding scales in the exact decimal functions.
+   * Their pow, setScale, and remainder steps expand extreme exponents the same
+   * way binary arithmetic does, and a rounding scale beyond int narrowing would
+   * wrap into a small scale and silently change the result, so the bound is
+   * checked on the unnarrowed scale argument (#362 review).
    *
    * @param sql
    *          the function projection
@@ -89,6 +92,9 @@ class DecimalArithmeticOverflowTest {
   @ValueSource(strings = {
       "SELECT TRUNC(1, -999999999)", "SELECT ROUND(1.5, 999999999)", "SELECT MOD(1e20000000, 3)",
       "SELECT FLOOR('1e20000000')", "SELECT CEIL(1e999999999)", "SELECT ABS(1e999999999)",
+      "SELECT ROUND(1.55, 4294967297)", "SELECT TRUNC(1.55, 4294967296)",
+      "SELECT ROUND(1.55, CAST(4294967297 AS BIGINT))", "SELECT ROUND(1.55, 1e20000000)",
+      "SELECT ROUND(1.55, 2147483648)",
   })
   void rejectsExtremeFunctionOperands(String sql) throws Exception {
     assertDecimalBoundFailure(sql);
@@ -142,6 +148,63 @@ class DecimalArithmeticOverflowTest {
       try (var result = statement.executeQuery("SELECT amount + 1 FROM optimized WHERE id = 1")) {
         assertTrue(result.next());
         assertEquals(new BigDecimal("1.01"), result.getObject(1));
+      }
+    }
+  }
+
+  /**
+   * Keeps zero operands working at any exponent: a zero carries one digit of
+   * magnitude, and a zero whose exponent exceeds the bound is replaced with plain
+   * zero so its exponent cannot expand results (#362 review). In-bound zeros keep
+   * their scale, so normal zero arithmetic is unchanged.
+   *
+   * @throws Exception
+   *           if opening a connection or execution fails
+   */
+  @Test
+  void keepsZeroOperandsCheap() throws Exception {
+    try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery("SELECT 0e2000 + 1, 0e-2000 + 1, 0e-20000000 + 1, 0e2000 * 2")) {
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("1"), result.getObject(1));
+        assertEquals(new BigDecimal("1"), result.getObject(2));
+        assertEquals(new BigDecimal("1"), result.getObject(3));
+        assertEquals(new BigDecimal("0"), result.getObject(4));
+      }
+      try (var result = statement.executeQuery("SELECT SUM(0e2000) FROM optimized WHERE id = 1")) {
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("0"), result.getObject(1));
+      }
+      try (var result = statement.executeQuery("SELECT CEIL(0e2000), FLOOR(0e2000), MOD(0e-2000, 3)")) {
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("0"), result.getObject(1));
+        assertEquals(new BigDecimal("0"), result.getObject(2));
+        assertEquals(new BigDecimal("0"), result.getObject(3));
+      }
+      try (var result = statement.executeQuery("SELECT 0.00 + 1")) {
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("1.00"), result.getObject(1));
+      }
+    }
+  }
+
+  /**
+   * Keeps division and remainder by zero NULL for any operand size: the zero
+   * divisor rule is magnitude-independent, matching the documented rule and the
+   * DOUBLE and BIGINT branches (#362 review).
+   *
+   * @throws Exception
+   *           if opening a connection or execution fails
+   */
+  @Test
+  void keepsZeroDivisorNullForAnyOperandSize() throws Exception {
+    try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
+      try (var result = statement
+          .executeQuery("SELECT 1 / 0, 1e2000 / 0, 1e999999999 / 0, 1 % 0, MOD(1e2000, 0), MOD(1e999999999, 0)")) {
+        assertTrue(result.next());
+        for (int column = 1; column <= 6; column++) {
+          assertNull(result.getObject(column));
+        }
       }
     }
   }

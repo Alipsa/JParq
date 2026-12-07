@@ -3,6 +3,7 @@ package jparq.aggregate;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -310,7 +311,8 @@ class AggregateFunctionsHelperTest {
   /**
    * Bounds the decimal arithmetic operands at the shared digit maximum,
    * classifying operands beyond it as 22003 for numeric and numeric text operands
-   * while keeping normal decimal arithmetic exact (#362).
+   * while keeping normal decimal arithmetic exact, extreme zeros cheap, and
+   * division by zero NULL for any operand size (#362).
    */
   @Test
   void boundsDecimalArithmeticOperands() {
@@ -321,5 +323,8 @@ class AggregateFunctionsHelperTest {
         .getSQLState());
     assertEquals("22003", SqlExceptions.findSqlStateFailure(assertThrows(IllegalArgumentException.class,
         () -> AggregateFunctions.calculate("1e20000000", "1", Operation.ADD))).getSQLState());
+    assertEquals(new BigDecimal("1"),
+        AggregateFunctions.calculate(new BigDecimal(BigInteger.ZERO, -2000), BigDecimal.ONE, Operation.ADD));
+    assertNull(AggregateFunctions.calculate(new BigDecimal(BigInteger.ONE, 2000), BigDecimal.ZERO, Operation.DIV));
   }
 }

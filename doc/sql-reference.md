@@ -760,10 +760,15 @@ JDBC types for arithmetic are derived before rows are read, including through de
   decimal arithmetic.
 - Exact decimal arithmetic is bounded at 1000 exact digits (integer plus fractional digits) per operand: binary
   arithmetic, `SUM`/`AVG` in window and non-window forms, `MOD`, `ROUND`, `TRUNC`, `ABS`, `CEIL`, and `FLOOR`,
-  including their rounding scales. Operands beyond the bound, and any remaining `BigDecimal` arithmetic failure,
-  raise `SQLDataException` with SQLState `22003` instead of rescaling into multi-second, very large work
-  ([#362](https://github.com/Alipsa/JParq/issues/362)). Extreme literals remain valid values on their own, so
-  `SELECT 1e999999999` still works.
+  including their rounding scales, which are bounded before any `int` narrowing. Operands beyond the bound, and any
+  remaining `BigDecimal` arithmetic failure, raise `SQLDataException` with SQLState `22003` instead of rescaling
+  into multi-second, very large work ([#362](https://github.com/Alipsa/JParq/issues/362)). The bound is
+  conservative about representations rather than per-operation cost, so cheap operations on expanded operands such
+  as `1e1500 * 2` are rejected as well. A zero counts as one digit of magnitude, and a zero whose exponent exceeds
+  the bound is replaced with plain zero so its exponent cannot expand results. Extreme literals remain valid values
+  on their own, so `SELECT 1e999999999` still works. Declared type precisions are not bounded yet, so
+  `CAST(1 AS DECIMAL(1500,1200))` is a valid type whose values cannot join arithmetic; capping them is tracked in
+  [#671](https://github.com/Alipsa/JParq/issues/671).
 - Unary signs and binary arithmetic accept numeric text and trim surrounding whitespace, as numeric `CAST` does.
   Invalid or non-finite text raises `SQLDataException` with SQLState `22018`. Text outside the `DOUBLE` range raises
   `22003` when converted for floating-point arithmetic. Unsupported operand types for unary signs and binary
