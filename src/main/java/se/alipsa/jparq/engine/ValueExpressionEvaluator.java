@@ -1359,8 +1359,8 @@ public final class ValueExpressionEvaluator {
       String hint = leftVal instanceof CharSequence || rightVal instanceof CharSequence
           ? "; use CAST(... AS DATE) for date text or an explicit INTERVAL for offsets"
           : "; date/time offsets require an explicit INTERVAL; numeric day counts require numeric operands";
-      throw syntaxFailure("Unsupported temporal arithmetic " + operator + " between " + sqlOperandType(leftVal)
-          + " and " + sqlOperandType(rightVal) + hint);
+      throw syntaxFailure("Unsupported temporal arithmetic " + operator + " between "
+          + JdbcTypeMapper.sqlTypeName(leftVal) + " and " + JdbcTypeMapper.sqlTypeName(rightVal) + hint);
     }
     NumericType leftType = numericType(left);
     NumericType rightType = numericType(right);
@@ -1386,29 +1386,6 @@ public final class ValueExpressionEvaluator {
       numericTypes.put(expression, numeric);
     }
     return numericTypes.get(expression);
-  }
-
-  /**
-   * Describes an arithmetic operand using SQL type names.
-   *
-   * @param value
-   *          non-null operand
-   * @return SQL type name for diagnostics
-   */
-  private static String sqlOperandType(Object value) {
-    if (value instanceof TemporalInterval) {
-      return "INTERVAL";
-    }
-    if (value instanceof java.time.LocalDate) {
-      return "DATE";
-    }
-    if (value instanceof LocalDateTime || value instanceof OffsetDateTime) {
-      return "TIMESTAMP";
-    }
-    if (value instanceof LocalTime || value instanceof OffsetTime) {
-      return "TIME";
-    }
-    return JDBCType.valueOf(JdbcTypeMapper.mapJavaClassNameToJdbcType(value.getClass().getName())).getName();
   }
 
   private Object columnValue(Column column, GenericRecord record) {

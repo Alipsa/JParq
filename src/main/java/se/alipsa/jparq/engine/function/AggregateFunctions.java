@@ -5,6 +5,7 @@ import static se.alipsa.jparq.engine.SqlExceptions.syntaxFailure;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.MathContext;
 import java.sql.Date;
 import java.sql.SQLDataException;
@@ -2889,9 +2890,49 @@ public final class AggregateFunctions {
     }
   }
 
+  /**
+   * Sums the non-finite FLOAT and DOUBLE operands of one aggregate so IEEE NaN
+   * and infinities carry through the result, the way binary double arithmetic
+   * preserves them, while finite operands keep their exact decimal accumulation.
+   */
+  private static final class NonFiniteSum {
+    private Double sum;
+
+    /**
+     * Tracks one evaluated operand.
+     *
+     * @param value
+     *          the operand, possibly null
+     * @return whether the operand was a non-finite approximate value, which callers
+     *         must keep out of decimal accumulation
+     */
+    boolean add(Object value) {
+      if (!(value instanceof Float) && !(value instanceof Double)) {
+        return false;
+      }
+      double doubleValue = ((Number) value).doubleValue();
+      if (Double.isFinite(doubleValue)) {
+        return false;
+      }
+      sum = sum == null ? doubleValue : sum + doubleValue;
+      return true;
+    }
+
+    /**
+     * Returns the accumulated sum of the tracked operands.
+     *
+     * @return the IEEE sum of the non-finite operands, or null when no operand was
+     *         tracked
+     */
+    Double result() {
+      return sum;
+    }
+  }
+
   /** Accumulates numeric sums, promoting approximate inputs to DOUBLE. */
   private static final class SumAccumulator extends AggregateAccumulator {
     private BigDecimal sum = BigDecimal.ZERO;
+    private final NonFiniteSum nonFinite = new NonFiniteSum();
     private boolean seenValue = false;
 
     SumAccumulator(AggregateSpec spec) {
@@ -2905,7 +2946,9 @@ public final class AggregateFunctions {
         return;
       }
       trackType(value);
-      sum = sum.add(toBigDecimal(value));
+      if (!nonFinite.add(value)) {
+        sum = sum.add(toBigDecimal(value));
+      }
       seenValue = true;
     }
 
@@ -2913,6 +2956,10 @@ public final class AggregateFunctions {
     Object result() {
       if (!seenValue) {
         return null;
+      }
+      Double nonFiniteSum = nonFinite.result();
+      if (nonFiniteSum != null) {
+        return nonFiniteSum;
       }
       Class<?> type = observedType;
       if (type == Byte.class || type == Short.class || type == Integer.class || type == Long.class) {
@@ -2943,8 +2990,10 @@ public final class AggregateFunctions {
     }
   }
 
+  /** Averages numeric operands, carrying IEEE NaN and infinities through. */
   private static final class AvgAccumulator extends AggregateAccumulator {
     private BigDecimal sum = BigDecimal.ZERO;
+    private final NonFiniteSum nonFinite = new NonFiniteSum();
     private long count = 0L;
 
     AvgAccumulator(AggregateSpec spec) {
@@ -2958,7 +3007,9 @@ public final class AggregateFunctions {
         return;
       }
       trackType(value);
-      sum = sum.add(toBigDecimal(value));
+      if (!nonFinite.add(value)) {
+        sum = sum.add(toBigDecimal(value));
+      }
       count++;
     }
 
@@ -2966,6 +3017,10 @@ public final class AggregateFunctions {
     Object result() {
       if (count == 0L) {
         return null;
+      }
+      Double nonFiniteSum = nonFinite.result();
+      if (nonFiniteSum != null) {
+        return nonFiniteSum / count;
       }
       return sum.divide(BigDecimal.valueOf(count), MathContext.DECIMAL64).doubleValue();
     }
@@ -3061,17 +3116,52 @@ public final class AggregateFunctions {
     }
   }
 
-  private static BigDecimal toBigDecimal(Object value) {
+  /**
+   * Converts a numeric operand to a decimal without leaking unclassified parse
+   * errors: numeric text follows the CAST rules (trimmed, classified as 22018
+   * when invalid), integers of any magnitude convert exactly, non-finite
+   * approximate values are classified as 22003 instead of reaching
+   * BigDecimal.valueOf's raw parse error, interval operands are reported as an
+   * unsupported feature (#365), and any other non-numeric type is rejected the
+   * way unary signs reject unsupported operand types (#361).
+   *
+   * @param value
+   *          non-null arithmetic or aggregate operand
+   * @return the decimal value
+   * @throws IllegalArgumentException
+   *           if the text is not numeric (SQLState 22018), the approximate value
+   *           is NaN or infinite (SQLState 22003), the operand is an interval
+   *           that SUM and AVG do not support yet (SQLState 0A000, #365), or the
+   *           operand type is not numeric (SQLState 42000), as for BOOLEAN
+   */
+  public static BigDecimal toBigDecimal(Object value) {
     if (value instanceof BigDecimal bd) {
       return bd;
+    }
+    if (value instanceof BigInteger bi) {
+      return new BigDecimal(bi);
     }
     if (value instanceof Number num) {
       if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
         return BigDecimal.valueOf(num.longValue());
       }
-      return BigDecimal.valueOf(num.doubleValue());
+      double doubleValue = num.doubleValue();
+      if (!Double.isFinite(doubleValue)) {
+        // The accumulators keep non-finite approximate operands out of decimal
+        // accumulation, so this defensive branch classifies NaN and the
+        // infinities as numeric values out of range (22003) rather than
+        // leaking BigDecimal.valueOf's raw parse error.
+        throw SqlExceptions.numericRangeFailure("Numeric value out of range: " + SqlExceptions.diagnosticValue(value));
+      }
+      return BigDecimal.valueOf(doubleValue);
     }
-    return new BigDecimal(value.toString());
+    if (value instanceof CharSequence text) {
+      return NumericCasts.toBigDecimal(text);
+    }
+    if (value instanceof TemporalInterval) {
+      throw SqlExceptions.unsupportedFeature("SUM and AVG over INTERVAL values are not supported");
+    }
+    throw syntaxFailure(JdbcTypeMapper.sqlTypeName(value) + " is not a numeric operand");
   }
 
   private static int sqlTypeForClass(Class<?> cls) {
@@ -3693,9 +3783,10 @@ public final class AggregateFunctions {
    *          the operation to perform (ADD, SUB, MUL etc.)
    * @return the numeric result, or null for NULL operands or a zero divisor
    * @throws IllegalArgumentException
-   *           if text conversion fails (22018), text exceeds the DOUBLE range
-   *           (22003), BIGINT arithmetic overflows (22003), or double arithmetic
-   *           on finite operands produces a non-finite result (22003)
+   *           if an operand type is not numeric (42000), text conversion fails
+   *           (22018), text exceeds the DOUBLE range (22003), BIGINT arithmetic
+   *           overflows (22003), or double arithmetic on finite operands produces
+   *           a non-finite result (22003)
    */
   public static Object calculate(Object leftVal, Object rightVal, Operation op) {
     return calculate(leftVal, rightVal, op, null);
@@ -3715,9 +3806,10 @@ public final class AggregateFunctions {
    *          statically resolved result type, or null
    * @return the numeric result, or null for NULL operands or a zero divisor
    * @throws IllegalArgumentException
-   *           if text conversion fails (22018), text exceeds the DOUBLE range
-   *           (22003), BIGINT arithmetic overflows (22003), or double arithmetic
-   *           on finite operands produces a non-finite result (22003)
+   *           if an operand type is not numeric (42000), text conversion fails
+   *           (22018), text exceeds the DOUBLE range (22003), BIGINT arithmetic
+   *           overflows (22003), or double arithmetic on finite operands produces
+   *           a non-finite result (22003)
    */
   public static Object calculate(Object leftVal, Object rightVal, Operation op, NumericType resultType) {
     if (leftVal == null || rightVal == null) {
@@ -3762,8 +3854,8 @@ public final class AggregateFunctions {
             new SQLDataException("BIGINT arithmetic overflow", "22003", failure));
       }
     }
-    BigDecimal leftNum = arithmeticDecimal(leftVal);
-    BigDecimal rightNum = arithmeticDecimal(rightVal);
+    BigDecimal leftNum = toBigDecimal(leftVal);
+    BigDecimal rightNum = toBigDecimal(rightVal);
     return switch (op) {
       case ADD -> leftNum.add(rightNum);
       case SUB -> leftNum.subtract(rightNum);
@@ -3789,21 +3881,7 @@ public final class AggregateFunctions {
     }
     return value instanceof CharSequence
         ? NumericCasts.convert(value, NumericCastTarget.DOUBLE, "DOUBLE").doubleValue()
-        : arithmeticDecimal(value).doubleValue();
-  }
-
-  /**
-   * Converts arithmetic text using CAST's whitespace and error classification
-   * rules while retaining native numeric conversion behavior.
-   *
-   * @param value
-   *          non-null arithmetic operand
-   * @return the decimal operand
-   * @throws IllegalArgumentException
-   *           if text is not numeric, carrying SQLState 22018
-   */
-  private static BigDecimal arithmeticDecimal(Object value) {
-    return value instanceof CharSequence ? NumericCasts.toBigDecimal(value) : toBigDecimal(value);
+        : toBigDecimal(value).doubleValue();
   }
 
   /**
