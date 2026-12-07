@@ -102,11 +102,7 @@ public class NumericFunctions {
     BigDecimal number = NumericCasts.toBoundedDecimal(toBigDecimal(value));
     int scale = 0;
     if (args.size() > 1) {
-      Object scaleArg = args.get(1);
-      // Bound the unnarrowed scale argument: narrowing a huge scale to int
-      // would wrap it into a small scale and silently change the result.
-      NumericCasts.checkDecimalScale(scaleArg);
-      Integer argScale = toInteger(scaleArg);
+      Integer argScale = NumericCasts.toBoundedScale(args.get(1));
       if (argScale == null) {
         return null;
       }
@@ -131,11 +127,7 @@ public class NumericFunctions {
     BigDecimal number = NumericCasts.toBoundedDecimal(toBigDecimal(value));
     int scale = 0;
     if (args.size() > 1) {
-      Object scaleArg = args.get(1);
-      // Bound the unnarrowed scale argument: narrowing a huge scale to int
-      // would wrap it into a small scale and silently change the result.
-      NumericCasts.checkDecimalScale(scaleArg);
-      Integer argScale = toInteger(scaleArg);
+      Integer argScale = NumericCasts.toBoundedScale(args.get(1));
       if (argScale == null) {
         return null;
       }

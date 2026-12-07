@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -35,8 +36,9 @@ class NumericCastsTest {
    * Bounds exact decimal operands and rounding scales at the shared digit
    * maximum, classifying values beyond it as 22003 in both exponent directions
    * (#362). Operands come back bounded, zeros beyond the bound are replaced with
-   * plain zero, and rounding scales are checked before any int narrowing, so a
-   * wrapping scale argument cannot pass silently (#362 review).
+   * plain zero, and rounding scales are bounded, made finite, and converted in
+   * one parse, so a wrapping, non-finite, or fractional scale argument cannot
+   * pass silently (#362 review).
    */
   @Test
   void boundsDecimalOperandsAndScales() {
@@ -56,31 +58,36 @@ class NumericCastsTest {
     assertEquals(BigDecimal.ZERO, NumericCasts.toBoundedDecimal(new BigDecimal(BigInteger.ZERO, -2000)));
     assertEquals(BigDecimal.ZERO, NumericCasts.toBoundedDecimal(new BigDecimal(BigInteger.ZERO, 999999999)));
     assertEquals(new BigDecimal("0.00"), NumericCasts.toBoundedDecimal(new BigDecimal("0.00")));
-    NumericCasts.checkDecimalScale(null);
-    NumericCasts.checkDecimalScale("2");
-    NumericCasts.checkDecimalScale(2.5);
-    NumericCasts.checkDecimalScale(NumericCasts.MAX_DECIMAL_DIGITS);
-    NumericCasts.checkDecimalScale(-NumericCasts.MAX_DECIMAL_DIGITS);
-    assertEquals("22003", SqlExceptions.findSqlStateFailure(assertThrows(IllegalArgumentException.class,
-        () -> NumericCasts.checkDecimalScale(NumericCasts.MAX_DECIMAL_DIGITS + 1))).getSQLState());
-    assertEquals("22003", SqlExceptions.findSqlStateFailure(assertThrows(IllegalArgumentException.class,
-        () -> NumericCasts.checkDecimalScale(-NumericCasts.MAX_DECIMAL_DIGITS - 1))).getSQLState());
-    assertEquals("22003",
+    assertNull(NumericCasts.toBoundedScale(null));
+    assertEquals(Integer.valueOf(2), NumericCasts.toBoundedScale("2"));
+    assertEquals(Integer.valueOf(1), NumericCasts.toBoundedScale(" 1 "));
+    assertEquals(Integer.valueOf(1), NumericCasts.toBoundedScale(Boolean.TRUE));
+    assertEquals(Integer.valueOf(2), NumericCasts.toBoundedScale(2.0));
+    assertEquals(Integer.valueOf(NumericCasts.MAX_DECIMAL_DIGITS),
+        NumericCasts.toBoundedScale(NumericCasts.MAX_DECIMAL_DIGITS));
+    assertEquals(Integer.valueOf(-NumericCasts.MAX_DECIMAL_DIGITS),
+        NumericCasts.toBoundedScale(-NumericCasts.MAX_DECIMAL_DIGITS));
+    for (Object beyond : List.of(NumericCasts.MAX_DECIMAL_DIGITS + 1, -NumericCasts.MAX_DECIMAL_DIGITS - 1, 4294967297L,
+        2147483648L, new BigDecimal("1e20000000"), "4294967297")) {
+      assertEquals("22003",
+          SqlExceptions
+              .findSqlStateFailure(
+                  assertThrows(IllegalArgumentException.class, () -> NumericCasts.toBoundedScale(beyond)))
+              .getSQLState(),
+          String.valueOf(beyond));
+    }
+    for (Object invalid : List.of(Double.NaN, Float.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, 2.5,
+        new BigDecimal("2.7"), "2.5")) {
+      assertEquals("22003",
+          SqlExceptions
+              .findSqlStateFailure(
+                  assertThrows(IllegalArgumentException.class, () -> NumericCasts.toBoundedScale(invalid)))
+              .getSQLState(),
+          String.valueOf(invalid));
+    }
+    assertEquals("22018",
         SqlExceptions
-            .findSqlStateFailure(
-                assertThrows(IllegalArgumentException.class, () -> NumericCasts.checkDecimalScale(4294967297L)))
-            .getSQLState());
-    assertEquals("22003",
-        SqlExceptions
-            .findSqlStateFailure(
-                assertThrows(IllegalArgumentException.class, () -> NumericCasts.checkDecimalScale(2147483648L)))
-            .getSQLState());
-    assertEquals("22003", SqlExceptions.findSqlStateFailure(assertThrows(IllegalArgumentException.class,
-        () -> NumericCasts.checkDecimalScale(new BigDecimal("1e20000000")))).getSQLState());
-    assertEquals("22003",
-        SqlExceptions
-            .findSqlStateFailure(
-                assertThrows(IllegalArgumentException.class, () -> NumericCasts.checkDecimalScale("4294967297")))
+            .findSqlStateFailure(assertThrows(IllegalArgumentException.class, () -> NumericCasts.toBoundedScale("x")))
             .getSQLState());
   }
 }

@@ -149,6 +149,10 @@ class DecimalArithmeticOverflowTest {
         assertTrue(result.next());
         assertEquals(new BigDecimal("1.01"), result.getObject(1));
       }
+      try (var result = statement.executeQuery("SELECT ROUND(1.55, ' 1 ')")) {
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("1.6"), result.getObject(1));
+      }
     }
   }
 
@@ -210,6 +214,22 @@ class DecimalArithmeticOverflowTest {
   }
 
   /**
+   * Rejects rounding scales that are not finite or not whole numbers: a NaN
+   * arriving from a function result such as ACOS(2) must not silently narrow to a
+   * zero scale, and a fractional scale must not silently truncate (#362 review).
+   *
+   * @throws Exception
+   *           if opening a connection or execution fails
+   */
+  @Test
+  void rejectsInvalidRoundingScales() throws Exception {
+    assertScaleFailure("SELECT ROUND(1.55, ACOS(2))", "non-finite");
+    assertScaleFailure("SELECT TRUNC(1.55, ACOS(2))", "non-finite");
+    assertScaleFailure("SELECT ROUND(1.55, 2.7)", "not a whole number");
+    assertScaleFailure("SELECT TRUNC(1.55, 2.7)", "not a whole number");
+  }
+
+  /**
    * Asserts the digit-bound failure classification for one projection.
    *
    * @param sql
@@ -229,6 +249,31 @@ class DecimalArithmeticOverflowTest {
       assertInstanceOf(SQLDataException.class, failure, sql);
       assertEquals("22003", failure.getSQLState(), sql);
       assertTrue(failure.getMessage().contains("1000"), failure.getMessage());
+    }
+  }
+
+  /**
+   * Asserts the rounding-scale failure classification for one projection.
+   *
+   * @param sql
+   *          the projection that must fail with SQLState 22003
+   * @param expectedMessage
+   *          the message fragment identifying the scale failure
+   * @throws Exception
+   *           if opening a connection or execution fails
+   */
+  private void assertScaleFailure(String sql, String expectedMessage) throws Exception {
+    try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
+      SQLException failure = assertThrows(SQLException.class, () -> {
+        try (var result = statement.executeQuery(sql)) {
+          while (result.next()) {
+            result.getObject(1);
+          }
+        }
+      }, sql);
+      assertInstanceOf(SQLDataException.class, failure, sql);
+      assertEquals("22003", failure.getSQLState(), sql);
+      assertTrue(failure.getMessage().contains(expectedMessage), failure.getMessage());
     }
   }
 }

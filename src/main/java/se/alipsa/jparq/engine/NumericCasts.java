@@ -159,33 +159,40 @@ public final class NumericCasts {
   }
 
   /**
-   * Rejects a rounding-scale argument beyond {@link #MAX_DECIMAL_DIGITS} in
-   * absolute value, checked on the unnarrowed value (#362 review): narrowing a
-   * huge scale to {@code int} wraps it into a small scale and silently changes
-   * the result.
+   * Bounds a rounding-scale argument and converts it in a single parse (#362
+   * review): the bound is checked on the unnarrowed value, so a huge scale cannot
+   * wrap into a small {@code int} and silently change the result, and non-finite
+   * values are rejected instead of narrowing to zero. Checking and converting
+   * separately would parse the argument twice under different rules and could
+   * disagree.
    *
    * @param scale
    *          the unnarrowed rounding-scale argument, possibly null
+   * @return the rounding scale, or null for null input
    * @throws IllegalArgumentException
-   *           if the scale value is beyond the bound (22003), or numeric text
+   *           if the scale is non-finite, beyond {@link #MAX_DECIMAL_DIGITS} in
+   *           absolute value, or not a whole number (22003), or numeric text
    *           fails to parse (22018)
    */
-  public static void checkDecimalScale(Object scale) {
+  public static Integer toBoundedScale(Object scale) {
     if (scale == null) {
-      return;
+      return null;
     }
     if (scale instanceof Double || scale instanceof Float) {
-      double value = ((Number) scale).doubleValue();
-      if (!Double.isNaN(value) && Math.abs(value) > MAX_DECIMAL_DIGITS) {
-        throw SqlExceptions
-            .numericRangeFailure("DECIMAL arithmetic overflow: rounding scale beyond " + MAX_DECIMAL_DIGITS);
+      double doubleValue = ((Number) scale).doubleValue();
+      if (!Double.isFinite(doubleValue)) {
+        throw SqlExceptions.numericRangeFailure("DECIMAL arithmetic overflow: non-finite rounding scale");
       }
-      return;
     }
     BigDecimal value = toBigDecimal(scale);
     if (value.abs().compareTo(BigDecimal.valueOf(MAX_DECIMAL_DIGITS)) > 0) {
       throw SqlExceptions
           .numericRangeFailure("DECIMAL arithmetic overflow: rounding scale beyond " + MAX_DECIMAL_DIGITS);
+    }
+    try {
+      return value.intValueExact();
+    } catch (ArithmeticException failure) {
+      throw SqlExceptions.numericRangeFailure("DECIMAL arithmetic overflow: rounding scale is not a whole number");
     }
   }
 
