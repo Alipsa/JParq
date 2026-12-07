@@ -8,10 +8,12 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.Time;
 import java.sql.Types;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import org.apache.hadoop.conf.Configuration;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import se.alipsa.jparq.engine.ParquetFilterBuilder;
@@ -152,6 +154,30 @@ class ParquetTimeTest {
   }
 
   /**
+   * Plans a long OR chain of TIME terms within a fixed time limit. The
+   * conservative predicate is computed in one bottom-up pass, so planning stays
+   * linear in the number of OR terms instead of degrading quadratically (review
+   * of issue 359); a reused prepared-statement plan calls this on every
+   * execution.
+   *
+   * @throws Exception
+   *           if reading the fixture schema or parsing the predicate fails
+   */
+  @Test
+  void plansLongOrChainOfTimeTermsWithinTimeLimit() throws Exception {
+    var path = new org.apache.hadoop.fs.Path(ParquetTimeTest.class.getResource("/time/typed.parquet").toURI());
+    var schema = ParquetSchemas.readAvroSchema(path, new Configuration(false));
+    var terms = new ArrayList<String>();
+    for (int i = 0; i < 800; i++) {
+      terms.add(String.format("t = TIME '%02d:%02d:%02d'", i / 3600 % 24, i / 60 % 60, i % 60));
+    }
+    var expression = CCJSqlParserUtil.parseCondExpression(String.join(" OR ", terms));
+    var split = assertTimeout(Duration.ofSeconds(1), () -> ParquetFilterBuilder.split(schema, expression));
+    assertTrue(split.predicate().isPresent(), "every TIME branch admits a predicate, so the OR is pushed");
+    assertNotNull(split.residual());
+  }
+
+  /**
    * Checks the reported literal comparisons and ordering using clock semantics.
    *
    * @param predicate
@@ -168,14 +194,9 @@ class ParquetTimeTest {
   void comparesAndOrdersTimeColumns(boolean predicate, boolean projection) throws Exception {
     try (var connection = connection(predicate, projection)) {
       for (String column : List.of("t", "u")) {
-        List<String> conditions = new ArrayList<>(
-            List.of(" = TIME '10:00:00'", " = {t '10:00:00'}", " < TIME '10:30:00'",
-                " BETWEEN TIME '09:00:00' AND TIME '10:30:00'", " IN (TIME '10:00:00', TIME '12:00:00')"));
-        if (predicate) {
-          // An OR is pushed only when every branch admits a predicate (issue 359).
-          conditions.add(" = TIME '10:00:00' OR id = 7");
-        }
-        for (String condition : conditions) {
+        for (String condition : List.of(" = TIME '10:00:00'", " = {t '10:00:00'}", " < TIME '10:30:00'",
+            " BETWEEN TIME '09:00:00' AND TIME '10:30:00'", " IN (TIME '10:00:00', TIME '12:00:00')",
+            " = TIME '10:00:00' OR id = 7")) {
           assertEquals(List.of(1), ids(connection, "SELECT id FROM typed WHERE " + column + condition));
         }
         assertEquals(List.of(), ids(connection, "SELECT id FROM typed WHERE " + column + " > TIME '12:00:00'"));

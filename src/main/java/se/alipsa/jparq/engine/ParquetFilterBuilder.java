@@ -11,11 +11,11 @@ import java.sql.Timestamp;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import net.sf.jsqlparser.JSQLParserException;
 import net.sf.jsqlparser.expression.BinaryExpression;
 import net.sf.jsqlparser.expression.Expression;
-import net.sf.jsqlparser.expression.Function;
 import net.sf.jsqlparser.expression.NotExpression;
 import net.sf.jsqlparser.expression.StringValue;
 import net.sf.jsqlparser.expression.operators.conditional.AndExpression;
@@ -162,10 +162,16 @@ public final class ParquetFilterBuilder {
    *          the BETWEEN expression
    * @param builder
    *          builds the predicate for one synthetic comparison expression
-   * @return the conjunction, or empty when a bound is unsupported
+   * @return the conjunction, or empty when the expression is negated or a bound
+   *         is unsupported
    */
   private static Optional<FilterPredicate> expandBetween(Between between,
-      java.util.function.Function<Expression, Optional<FilterPredicate>> builder) {
+      Function<Expression, Optional<FilterPredicate>> builder) {
+    if (between.isNot()) {
+      // Normalization rewrites NOT BETWEEN into an OR; reject it defensively so
+      // a caller that skips normalization cannot drop matching rows.
+      return Optional.empty();
+    }
     Optional<FilterPredicate> lower = builder
         .apply(new GreaterThanEquals(between.getLeftExpression(), between.getBetweenExpressionStart()));
     Optional<FilterPredicate> upper = builder
@@ -180,11 +186,18 @@ public final class ParquetFilterBuilder {
    *          the IN expression
    * @param builder
    *          builds the predicate for one list member
-   * @return the disjunction, or empty when the list is empty, exceeds
-   *         {@link #MAX_PUSHED_IN_VALUES}, or a member is unsupported
+   * @return the disjunction, or empty when the expression is negated, the list is
+   *         empty, exceeds {@link #MAX_PUSHED_IN_VALUES}, or a member is
+   *         unsupported
    */
   private static Optional<FilterPredicate> expandIn(InExpression in,
-      java.util.function.Function<Expression, Optional<FilterPredicate>> builder) {
+      Function<Expression, Optional<FilterPredicate>> builder) {
+    if (in.isNot()) {
+      // Normalization rewrites plain NOT IN into an AND of negations; reject it
+      // defensively so a caller that skips normalization cannot silently drop
+      // matching rows.
+      return Optional.empty();
+    }
     if (!(in.getRightExpression() instanceof ExpressionList<?> list) || list.isEmpty()
         || list.size() > MAX_PUSHED_IN_VALUES) {
       return Optional.empty();
@@ -554,7 +567,7 @@ public final class ParquetFilterBuilder {
    * ordinary SQL functions and computed operands remain in Java.
    */
   private static boolean isLiteral(Expression expression) {
-    if (Boolean.TRUE.equals(BOUND_VALUES.get()) && expression instanceof Function function
+    if (Boolean.TRUE.equals(BOUND_VALUES.get()) && expression instanceof net.sf.jsqlparser.expression.Function function
         && CorrelatedBindings.matches(function)) {
       return true;
     }
@@ -792,7 +805,9 @@ public final class ParquetFilterBuilder {
   }
 
   /**
-   * Splits supported AND terms from residual expressions. OR remains atomic.
+   * Splits supported AND terms from residual expressions. An OR stays in the
+   * residual unless every branch admits a conservative predicate, in which case
+   * the whole OR remains the residual.
    * 
    * @param schema
    *          the Avro file schema
@@ -811,17 +826,8 @@ public final class ParquetFilterBuilder {
     }
     Expression exp = unwrap(expression);
     if (exp instanceof AndExpression and) {
-      PushdownSplit left = splitNormalized(schema, and.getLeftExpression());
-      PushdownSplit right = splitNormalized(schema, and.getRightExpression());
-      Optional<FilterPredicate> predicate = left.predicate().isEmpty()
-          ? right.predicate()
-          : right.predicate().isEmpty()
-              ? left.predicate()
-              : Optional.of(and(left.predicate().get(), right.predicate().get()));
-      Expression residual = left.residual() == null
-          ? right.residual()
-          : right.residual() == null ? left.residual() : new AndExpression(left.residual(), right.residual());
-      return new PushdownSplit(predicate, residual);
+      return combineAnd(splitNormalized(schema, and.getLeftExpression()),
+          splitNormalized(schema, and.getRightExpression()));
     }
     Optional<FilterPredicate> exact = tryBuild(schema, exp);
     if (exact.isPresent()) {
@@ -829,38 +835,86 @@ public final class ParquetFilterBuilder {
     }
     // Conservative predicates prune physically while the residual rechecks the
     // original expression in Java (issue 359).
-    return new PushdownSplit(conservativePredicate(schema, exp), exp);
+    return conservativeSplit(schema, exp);
   }
 
   /**
-   * Builds a conservative physical predicate for an expression the exact
-   * translation cannot handle, for the caller to keep the original expression as
-   * residual: rows the predicate admits are decoded and revalidated in Java. A
-   * LIKE contributes a UTF-8 prefix range, a TIME comparison, BETWEEN, or IN
-   * contributes bounds in the column's physical units, and an OR is pushed only
-   * when every branch admits such a predicate.
-   * 
+   * Splits an expression the exact translation cannot handle into a conservative
+   * physical predicate and the original expression as residual, in one bottom-up
+   * pass so planning stays linear in the number of expression nodes: rows the
+   * predicate admits are decoded and revalidated in Java. AND keeps whichever
+   * parts are present; an OR is pushed only when every branch admits a predicate;
+   * a leaf tries the exact translation once, then a UTF-8 prefix range, then TIME
+   * bounds in the column's physical units.
+   *
    * @param schema
    *          the Avro file schema
    * @param expression
    *          the normalized WHERE expression
-   * @return the physical predicate, or empty when nothing conservative applies
+   * @return the physical predicate and the residual expression
    */
-  private static Optional<FilterPredicate> conservativePredicate(Schema schema, Expression expression) {
+  private static PushdownSplit conservativeSplit(Schema schema, Expression expression) {
+    Expression exp = unwrap(expression);
+    if (exp instanceof AndExpression and) {
+      return combineAnd(conservativeSplit(schema, and.getLeftExpression()),
+          conservativeSplit(schema, and.getRightExpression()));
+    }
+    if (exp instanceof OrExpression or) {
+      PushdownSplit left = conservativeSplit(schema, or.getLeftExpression());
+      if (left.predicate().isEmpty()) {
+        return new PushdownSplit(Optional.empty(), or);
+      }
+      PushdownSplit right = conservativeSplit(schema, or.getRightExpression());
+      return right.predicate().isEmpty()
+          ? new PushdownSplit(Optional.empty(), or)
+          : new PushdownSplit(Optional.of(or(left.predicate().get(), right.predicate().get())), or);
+    }
+    Optional<FilterPredicate> leaf = conservativeLeaf(schema, exp);
+    return new PushdownSplit(leaf, exp);
+  }
+
+  /**
+   * Combines two splits of an AND's operands: the predicate keeps whichever parts
+   * are present, and the residual joins the non-null residuals.
+   *
+   * @param left
+   *          the split of the left operand
+   * @param right
+   *          the split of the right operand
+   * @return the combined split
+   */
+  private static PushdownSplit combineAnd(PushdownSplit left, PushdownSplit right) {
+    Optional<FilterPredicate> predicate = left.predicate().isEmpty()
+        ? right.predicate()
+        : right.predicate().isEmpty()
+            ? left.predicate()
+            : Optional.of(and(left.predicate().get(), right.predicate().get()));
+    Expression residual = left.residual() == null
+        ? right.residual()
+        : right.residual() == null ? left.residual() : new AndExpression(left.residual(), right.residual());
+    return new PushdownSplit(predicate, residual);
+  }
+
+  /**
+   * Builds the conservative physical predicate for one leaf expression: the exact
+   * translation once, then a LIKE prefix range, then TIME bounds.
+   *
+   * @param schema
+   *          the Avro file schema
+   * @param expression
+   *          the leaf expression
+   * @return the physical predicate, or empty when nothing applies
+   */
+  private static Optional<FilterPredicate> conservativeLeaf(Schema schema, Expression expression) {
+    Optional<FilterPredicate> exact = tryBuild(schema, expression);
+    if (exact.isPresent()) {
+      return exact;
+    }
     Optional<FilterPredicate> prefix = prefixPredicate(schema, expression);
     if (prefix.isPresent()) {
       return prefix;
     }
-    Optional<FilterPredicate> time = timePredicate(schema, expression);
-    if (time.isPresent()) {
-      return time;
-    }
-    if (expression instanceof OrExpression orExpression) {
-      Optional<FilterPredicate> left = splitNormalized(schema, orExpression.getLeftExpression()).predicate();
-      Optional<FilterPredicate> right = splitNormalized(schema, orExpression.getRightExpression()).predicate();
-      return left.isPresent() && right.isPresent() ? Optional.of(or(left.get(), right.get())) : Optional.empty();
-    }
-    return Optional.empty();
+    return timePredicate(schema, expression);
   }
 
   /**
