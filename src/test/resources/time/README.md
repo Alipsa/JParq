@@ -11,9 +11,9 @@ The non-null values represent 11:00:00 and 10:00:00 respectively. The reversed
 order verifies sorting independently of file order. `jparq.ParquetTimeTest`
 covers issue #251, including JDBC metadata/getters, casts, predicates, NULLs,
 and ordering with each combination of predicate and projection pushdown settings.
-TIME literal comparisons currently remain in the residual filter; a planning test
-records this behavior and checks that eligible integer conjuncts are still pushed down.
-Update that planning test when [#359](https://github.com/Alipsa/JParq/issues/359) implements TIME pushdown.
+TIME literal comparisons are pushed down to physical predicates (#359); a
+planning test verifies the built predicates, with time-micros bounds widened to
+the enclosing millisecond.
 
 Regenerate from the repository root using Java 21 and the project's dependencies:
 

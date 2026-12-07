@@ -893,7 +893,8 @@ intended, such as `CAST(end_ts - start_ts AS VARCHAR)`. NULL operands still prod
   `CAST(t AS VARCHAR)` returns `10:00:00` for a stored 10:00 clock value. `java.sql.Time.toString()` shows whole
   seconds even when the value has milliseconds.
 - Stored `TIME` values outside the half-open range 00:00:00 to 24:00:00 raise `SQLDataException` with SQLState
-  `22008`.
+  `22008`. Rows excluded by a pushed-down `TIME` predicate are pruned before decoding and are therefore not
+  validated; see [predicate pushdown](parquet-and-hugging-face.md#predicate-pushdown).
 - `CAST` defaults to six fractional seconds for `TIMESTAMP` and zero for `TIME`; an explicit precision overrides the
   default. Casts truncate excess fractional digits before arithmetic.
 
@@ -1163,7 +1164,6 @@ These are known gaps relative to the SQL standard or expected behavior. Each is 
 | Window functions outside `SELECT` lists are not validated | [#350](https://github.com/Alipsa/JParq/issues/350) |
 | Scalar function result types (and `UNNEST` type propagation through them) | [#424](https://github.com/Alipsa/JParq/issues/424) |
 | Character metadata for concatenation and `CASE` | [#460](https://github.com/Alipsa/JParq/issues/460) |
-| `TIME` predicates are not pushed down | [#359](https://github.com/Alipsa/JParq/issues/359) |
 | Row value `IN`/`ANY`/`ALL` comparisons | [#388](https://github.com/Alipsa/JParq/issues/388) |
 | Some type checks run at execution instead of preparation | [#464](https://github.com/Alipsa/JParq/issues/464) |
 | Source-first `CONVERT` rejects NULL inputs and parameterized decimal targets | [#465](https://github.com/Alipsa/JParq/issues/465) |

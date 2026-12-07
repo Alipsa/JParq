@@ -54,6 +54,18 @@ public final class AvroCoercions {
   }
 
   /**
+   * Tests whether a schema represents a TIME logical type.
+   * 
+   * @param schema
+   *          the non-null schema
+   * @return whether it has a time-millis or time-micros logical type
+   */
+  public static boolean isTime(Schema schema) {
+    var logicalType = schema.getLogicalType();
+    return logicalType instanceof LogicalTypes.TimeMillis || logicalType instanceof LogicalTypes.TimeMicros;
+  }
+
+  /**
    * Tests whether timestamps store wall-clock values without a time zone.
    * 
    * @param schema
@@ -168,6 +180,11 @@ public final class AvroCoercions {
       } catch (NumberFormatException exception) {
         return lit;
       }
+    }
+    if (isTime(effective) && lit instanceof Time) {
+      // A TIME literal against a time-millis/time-micros column is already in the
+      // target temporal form; returning it avoids a failing numeric parse.
+      return lit;
     }
     switch (effective.getType()) {
       case STRING, ENUM:

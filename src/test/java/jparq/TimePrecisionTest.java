@@ -306,6 +306,16 @@ class TimePrecisionTest {
         for (String condition : List.of(" = TIME '10:00:00'", " = {t '10:00:00'}", " < TIME '10:00:00.25'")) {
           assertEquals(List.of(1), ids(connection, "SELECT id FROM clocks WHERE " + column + condition));
         }
+        assertEquals(List.of(1, 2, 3),
+            ids(connection, "SELECT id FROM clocks WHERE " + column + " >= TIME '10:00:00' ORDER BY id"));
+        assertEquals(List.of(1, 3),
+            ids(connection, "SELECT id FROM clocks WHERE " + column + " <= TIME '10:00:00.25' ORDER BY id"));
+        assertEquals(List.of(2, 3),
+            ids(connection, "SELECT id FROM clocks WHERE " + column + " <> TIME '10:00:00' ORDER BY id"));
+        assertEquals(List.of(1, 3), ids(connection,
+            "SELECT id FROM clocks WHERE " + column + " BETWEEN TIME '10:00:00' AND TIME '10:00:00.25' ORDER BY id"));
+        assertEquals(List.of(1, 2), ids(connection,
+            "SELECT id FROM clocks WHERE " + column + " IN (TIME '10:00:00', TIME '10:00:00.5') ORDER BY id"));
         assertEquals(List.of(), ids(connection, "SELECT id FROM clocks WHERE " + column + " > TIME '12:00:00'"));
         assertEquals(List.of(2), ids(connection, "SELECT id FROM clocks WHERE " + column + " = TIME '10:00:00.5'"));
         try (var statement = connection.prepareStatement("SELECT id FROM clocks WHERE " + column + " = ?")) {
@@ -355,6 +365,8 @@ class TimePrecisionTest {
 
   /**
    * Rejects invalid stored clock fields through direct and residual projections.
+   * With predicate pushdown the equality prunes the invalid row before decoding,
+   * so the filtered query returns no rows instead of failing.
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -380,6 +392,13 @@ class TimePrecisionTest {
             List.of(List.of(stored)));
         try (var connection = connection(predicate, projection)) {
           for (String suffix : List.of("", " WHERE t = TIME '10:00:00'")) {
+            if (predicate && !suffix.isEmpty()) {
+              try (var statement = connection.createStatement();
+                  var result = statement.executeQuery("SELECT t FROM " + table + suffix)) {
+                assertFalse(result.next(), "the pushed-down equality must prune the invalid row");
+              }
+              continue;
+            }
             for (String getter : List.of("object", "time", "string")) {
               var failure = assertThrows(SQLDataException.class, () -> {
                 try (var statement = connection.createStatement();
@@ -397,6 +416,58 @@ class TimePrecisionTest {
               assertTrue(failure.getMessage().contains("TIME"), failure::getMessage);
             }
           }
+        }
+      }
+    }
+  }
+
+  /**
+   * Keeps invalid stored times raising 22008 when TIME predicates are pushed: the
+   * physical predicate admits candidate rows for Java revalidation even when the
+   * TIME column is not projected. Only rows the physical predicate excludes
+   * outright skip validation, which equality does for out-of-range values.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if writing a fixture or opening a connection fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void invalidStoredTimesStayValidatedWithPushdown(boolean predicate, boolean projection) throws Exception {
+    Schema schema = SchemaBuilder.record("mixedclocks").fields().requiredInt("id").name("t")
+        .type(LogicalTypes.timeMillis().addToSchema(Schema.create(Schema.Type.INT))).noDefault().name("u")
+        .type(LogicalTypes.timeMicros().addToSchema(Schema.create(Schema.Type.LONG))).noDefault().endRecord();
+    write("mixedclocks", schema,
+        List.of(List.of(1, 36_000_000, 36_000_000_000L), List.of(2, -1, -1L), List.of(3, 86_400_000, 86_400_000_000L)));
+    try (var connection = connection(predicate, projection)) {
+      for (String column : List.of("t", "u")) {
+        for (String condition : List.of(" < TIME '10:00:00'", " > TIME '10:00:00'", " <> TIME '10:00:00'",
+            " <= TIME '10:00:00'", " >= TIME '10:00:00'")) {
+          var failure = assertThrows(SQLDataException.class,
+              () -> ids(connection, "SELECT id FROM mixedclocks WHERE " + column + condition));
+          assertEquals("22008", failure.getSQLState());
+        }
+        // The residual decodes the TIME column even when COUNT(*) does not project it.
+        var failure = assertThrows(SQLDataException.class,
+            () -> ids(connection, "SELECT COUNT(*) FROM mixedclocks WHERE " + column + " <> TIME '10:00:00'"));
+        assertEquals("22008", failure.getSQLState());
+      }
+      if (predicate) {
+        // Equality prunes out-of-range values before decode, so it matches the
+        // valid row without validating the others.
+        for (String column : List.of("t", "u")) {
+          assertEquals(List.of(1),
+              ids(connection, "SELECT id FROM mixedclocks WHERE " + column + " = TIME '10:00:00'"));
+        }
+      } else {
+        for (String column : List.of("t", "u")) {
+          assertThrows(SQLDataException.class,
+              () -> ids(connection, "SELECT id FROM mixedclocks WHERE " + column + " = TIME '10:00:00'"));
         }
       }
     }

@@ -42,9 +42,17 @@ Predicate pushdown is enabled by default and can be disabled with `predicatePush
 - `IN` with up to 20 literals
 - `IS NULL` and `IS NOT NULL`
 - Supported combinations of `AND`, `OR`, and `NOT`. Supported terms of an `AND` are pushed independently; an `OR`
-  is pushed only if it is fully supported.
+  is pushed only if every branch is fully supported or admits a conservative predicate such as a `LIKE` prefix or a
+  `TIME` comparison, in which case the original expression stays in the residual.
 - Case-sensitive string `LIKE 'prefix%'`, using a UTF-8 prefix range. The exact pattern is still evaluated in Java.
-- Date, timestamp, and exactly representable decimal literals
+- Date, timestamp, time, and exactly representable decimal literals
+
+`TIME` predicates on `time-micros` columns widen the literal bound to the enclosing millisecond, because stored
+sub-millisecond digits are truncated in comparisons; equality becomes a half-open millisecond range. Like `LIKE`
+prefixes, the comparison is still evaluated in Java: the physical predicate only prunes pages and row groups, and
+every admitted row is decoded and rechecked, so invalid stored times still raise 22008. Rows the physical predicate
+excludes outright — for example an equality excluding an out-of-range value — are never decoded and are not
+validated.
 
 `DISTINCT` queries can use pushed-down filters too.
 
@@ -56,8 +64,6 @@ Predicate pushdown is enabled by default and can be disabled with `predicatePush
   leaves `NaN` out of Parquet statistics, so only `<`, `<=`, `=`, `IN`, and `BETWEEN` against a non-zero literal
   are pushed down. With Parquet 1.18, floating-point page indexes without NaN counts keep all pages for range
   predicates; equality and `IN` can still prune pages, as can eligible predicates on other columns.
-- Comparisons with `TIME` literals (see [#359](https://github.com/Alipsa/JParq/issues/359)). Results are the same
-  with pushdown on or off.
 
 Floating-point comparisons give the same results with and without pushdown; see
 [floating-point ordering](sql-reference.md#floating-point-values).

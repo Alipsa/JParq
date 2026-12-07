@@ -169,6 +169,26 @@ class OptimizedPredicateTest {
   }
 
   /**
+   * An OR whose branches all translate exactly is pushed as one physical
+   * predicate with no residual, so admitted rows need no Java revalidation; a
+   * branch that only admits a conservative predicate keeps the whole OR as the
+   * residual instead.
+   *
+   * @throws Exception
+   *           if parsing the predicates fails
+   */
+  @Test
+  void exactOrIsPushedWithoutResidual() throws Exception {
+    var exact = ParquetFilterBuilder.split(schema, CCJSqlParserUtil.parseCondExpression("id = 1 OR id = 2"));
+    assertTrue(exact.predicate().isPresent());
+    assertNull(exact.residual(), "every branch translated exactly, so nothing stays in the residual");
+    var conservative = ParquetFilterBuilder.split(schema,
+        CCJSqlParserUtil.parseCondExpression("id = 1 OR text LIKE 'prefix-%3'"));
+    assertTrue(conservative.predicate().isPresent());
+    assertNotNull(conservative.residual(), "the conservative branch keeps the whole OR as the residual");
+  }
+
+  /**
    * Confirms all nine SQL truth-table combinations and UNKNOWN Boolean
    * projections.
    */
