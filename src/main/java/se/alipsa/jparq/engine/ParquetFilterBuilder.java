@@ -9,9 +9,7 @@ import java.sql.Date;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.time.ZoneOffset;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.List;
 import java.util.Optional;
 import java.util.function.Supplier;
 import net.sf.jsqlparser.JSQLParserException;
@@ -47,6 +45,9 @@ import se.alipsa.jparq.helper.LiteralConverter;
  */
 public final class ParquetFilterBuilder {
   private static final ThreadLocal<Boolean> BOUND_VALUES = new ThreadLocal<>();
+
+  /** Largest IN list considered for pushdown; larger lists stay in Java. */
+  private static final int MAX_PUSHED_IN_VALUES = 20;
 
   private ParquetFilterBuilder() {
   }
@@ -144,39 +145,59 @@ public final class ParquetFilterBuilder {
     if (exp instanceof Between b) {
       // Only a column on the left guarantees that the upper bound rejects NaN.
       boolean standalone = !(b.getLeftExpression() instanceof Column);
-      var ge = comparison(schema, new GreaterThanEquals(b.getLeftExpression(), b.getBetweenExpressionStart()),
-          standalone);
-      var le = comparison(schema, new MinorThanEquals(b.getLeftExpression(), b.getBetweenExpressionEnd()), standalone);
-      if (ge.isPresent() && le.isPresent()) {
-        FilterPredicate p = and(ge.get(), le.get());
-        return Optional.of(p);
-      }
-      return Optional.empty();
+      return expandBetween(b, e -> comparison(schema, e, standalone));
     }
 
     if (exp instanceof InExpression in) {
-      if (!(in.getRightExpression() instanceof ExpressionList<?> list)) {
-        return Optional.empty();
-      }
-      if (list.isEmpty() || list.size() > 20) {
-        return Optional.empty();
-      }
-      List<FilterPredicate> eqs = new ArrayList<>();
-      for (Expression val : list) {
-        var eq = comparison(schema, new EqualsTo(in.getLeftExpression(), val), true);
-        if (eq.isEmpty()) {
-          return Optional.empty();
-        }
-        eqs.add(eq.get());
-      }
-      FilterPredicate disj = eqs.getFirst();
-      for (int i = 1; i < eqs.size(); i++) {
-        disj = or(disj, eqs.get(i));
-      }
-      return Optional.of(disj);
+      return expandIn(in, e -> comparison(schema, e, true));
     }
 
     return comparison(schema, exp, true);
+  }
+
+  /**
+   * Expands a BETWEEN into the conjunction of its two bound predicates.
+   * 
+   * @param between
+   *          the BETWEEN expression
+   * @param builder
+   *          builds the predicate for one synthetic comparison expression
+   * @return the conjunction, or empty when a bound is unsupported
+   */
+  private static Optional<FilterPredicate> expandBetween(Between between,
+      java.util.function.Function<Expression, Optional<FilterPredicate>> builder) {
+    Optional<FilterPredicate> lower = builder
+        .apply(new GreaterThanEquals(between.getLeftExpression(), between.getBetweenExpressionStart()));
+    Optional<FilterPredicate> upper = builder
+        .apply(new MinorThanEquals(between.getLeftExpression(), between.getBetweenExpressionEnd()));
+    return lower.isPresent() && upper.isPresent() ? Optional.of(and(lower.get(), upper.get())) : Optional.empty();
+  }
+
+  /**
+   * Expands an IN list into the disjunction of its membership predicates.
+   * 
+   * @param in
+   *          the IN expression
+   * @param builder
+   *          builds the predicate for one list member
+   * @return the disjunction, or empty when the list is empty, exceeds
+   *         {@link #MAX_PUSHED_IN_VALUES}, or a member is unsupported
+   */
+  private static Optional<FilterPredicate> expandIn(InExpression in,
+      java.util.function.Function<Expression, Optional<FilterPredicate>> builder) {
+    if (!(in.getRightExpression() instanceof ExpressionList<?> list) || list.isEmpty()
+        || list.size() > MAX_PUSHED_IN_VALUES) {
+      return Optional.empty();
+    }
+    Optional<FilterPredicate> disjunction = Optional.empty();
+    for (Expression value : list) {
+      Optional<FilterPredicate> member = builder.apply(new EqualsTo(in.getLeftExpression(), value));
+      if (member.isEmpty()) {
+        return Optional.empty();
+      }
+      disjunction = disjunction.isPresent() ? Optional.of(or(disjunction.get(), member.get())) : member;
+    }
+    return disjunction;
   }
 
   private static Schema.Field findFieldCaseInsensitive(Schema schema, String name) {
@@ -211,18 +232,41 @@ public final class ParquetFilterBuilder {
     if (!(e instanceof BinaryExpression be)) {
       return Optional.empty();
     }
+    return orient(be)
+        .flatMap(oriented -> buildColOpLit(schema, oriented.column(), oriented.op(), oriented.operand(), standalone));
+  }
 
-    Expression l = unwrap(be.getLeftExpression());
-    Expression r = unwrap(be.getRightExpression());
+  /**
+   * A binary comparison oriented as column operator literal.
+   * 
+   * @param column
+   *          the compared column
+   * @param op
+   *          the comparison operator, swapped for the reversed operand order
+   * @param operand
+   *          the non-column operand
+   */
+  private record OrientedComparison(Column column, BinaryExpression op, Expression operand) {
+  }
 
-    boolean leftIsCol = l instanceof Column;
-    boolean rightIsCol = r instanceof Column;
-
-    if (leftIsCol && !rightIsCol) {
-      return buildColOpLit(schema, (Column) l, be, r, standalone);
-    } else if (!leftIsCol && rightIsCol) {
+  /**
+   * Orients a binary expression as a column compared against a non-column
+   * operand, swapping the operator when the column appears on the right.
+   * 
+   * @param be
+   *          the binary expression
+   * @return the oriented comparison, or empty when the expression does not pit a
+   *         column against a single non-column operand
+   */
+  private static Optional<OrientedComparison> orient(BinaryExpression be) {
+    Expression left = unwrap(be.getLeftExpression());
+    Expression right = unwrap(be.getRightExpression());
+    if (left instanceof Column col && !(right instanceof Column)) {
+      return Optional.of(new OrientedComparison(col, be, right));
+    }
+    if (right instanceof Column col && !(left instanceof Column)) {
       // swap: lit <op> col => col <op-swapped> lit
-      return buildColOpLit(schema, (Column) r, swap(be), l, standalone);
+      return Optional.of(new OrientedComparison(col, swap(be), left));
     }
     return Optional.empty();
   }
@@ -267,25 +311,18 @@ public final class ParquetFilterBuilder {
   private static Optional<FilterPredicate> buildColOpLit(Schema avroSchema, Column colExpr, BinaryExpression op,
       Expression operand, boolean standalone) {
     String col = colExpr.getColumnName();
-    Expression litExpr = unwrap(operand);
     Schema.Field f = findFieldCaseInsensitive(avroSchema, col);
     if (f == null) {
       return Optional.empty();
     }
 
-    if (!isLiteral(litExpr)) {
-      return Optional.empty();
-    }
-
     Schema effective = AvroCoercions.effectiveSchema(f.schema());
     col = f.name();
-    Object lit = LiteralConverter.toLiteral(litExpr);
-    if (!(litExpr instanceof StringValue)) {
-      try {
-        lit = new BigDecimal(litExpr.toString());
-      } catch (NumberFormatException ignored) {
-        /* Keep nonnumeric literals. */ }
+    Optional<Object> resolved = literalValue(operand);
+    if (resolved.isEmpty()) {
+      return Optional.empty();
     }
+    Object lit = resolved.get();
     Object coerced = AvroCoercions.coerceLiteral(lit, effective);
     if (coerced == null) {
       return Optional.empty();
@@ -361,24 +398,11 @@ public final class ParquetFilterBuilder {
    * @return the physical predicate, or empty when no TIME comparison applies
    */
   private static Optional<FilterPredicate> timePredicate(Schema schema, Expression expression) {
-    if (expression instanceof Between between && !between.isNot()) {
-      Optional<FilterPredicate> lower = timeComparison(schema,
-          new GreaterThanEquals(between.getLeftExpression(), between.getBetweenExpressionStart()));
-      Optional<FilterPredicate> upper = timeComparison(schema,
-          new MinorThanEquals(between.getLeftExpression(), between.getBetweenExpressionEnd()));
-      return lower.isPresent() && upper.isPresent() ? Optional.of(and(lower.get(), upper.get())) : Optional.empty();
+    if (expression instanceof Between between) {
+      return expandBetween(between, e -> timeComparison(schema, e));
     }
-    if (expression instanceof InExpression in && !in.isNot()
-        && in.getRightExpression() instanceof ExpressionList<?> list && !list.isEmpty() && list.size() <= 20) {
-      Optional<FilterPredicate> disjunction = Optional.empty();
-      for (Expression value : list) {
-        Optional<FilterPredicate> member = timeComparison(schema, new EqualsTo(in.getLeftExpression(), value));
-        if (member.isEmpty()) {
-          return Optional.empty();
-        }
-        disjunction = disjunction.isPresent() ? Optional.of(or(disjunction.get(), member.get())) : member;
-      }
-      return disjunction;
+    if (expression instanceof InExpression in) {
+      return expandIn(in, e -> timeComparison(schema, e));
     }
     return timeComparison(schema, expression);
   }
@@ -398,22 +422,12 @@ public final class ParquetFilterBuilder {
     if (!(expression instanceof BinaryExpression be)) {
       return Optional.empty();
     }
-    Expression left = unwrap(be.getLeftExpression());
-    Expression right = unwrap(be.getRightExpression());
-    Column column;
-    BinaryExpression op = be;
-    Expression operand;
-    if (left instanceof Column col && !(right instanceof Column)) {
-      column = col;
-      operand = right;
-    } else if (right instanceof Column col && !(left instanceof Column)) {
-      column = col;
-      op = swap(be);
-      operand = left;
-    } else {
+    Optional<OrientedComparison> oriented = orient(be);
+    if (oriented.isEmpty()) {
       return Optional.empty();
     }
-    Schema.Field field = findFieldCaseInsensitive(schema, column.getColumnName());
+    OrientedComparison comparison = oriented.get();
+    Schema.Field field = findFieldCaseInsensitive(schema, comparison.column().getColumnName());
     if (field == null) {
       return Optional.empty();
     }
@@ -421,20 +435,12 @@ public final class ParquetFilterBuilder {
     if (!AvroCoercions.isTime(effective)) {
       return Optional.empty();
     }
-    Expression litExpr = unwrap(operand);
-    if (!isLiteral(litExpr)) {
+    Optional<Object> resolved = literalValue(comparison.operand());
+    if (resolved.isEmpty()) {
       return Optional.empty();
     }
-    Object lit = LiteralConverter.toLiteral(litExpr);
-    if (!(litExpr instanceof StringValue)) {
-      try {
-        lit = new BigDecimal(litExpr.toString());
-      } catch (NumberFormatException ignored) {
-        /* Keep nonnumeric literals. */
-      }
-    }
-    Object coerced = AvroCoercions.coerceLiteral(lit, effective);
-    return coerced instanceof Time time ? timeBound(effective, field.name(), op, time) : Optional.empty();
+    Object coerced = AvroCoercions.coerceLiteral(resolved.get(), effective);
+    return coerced instanceof Time time ? timeBound(effective, field.name(), comparison.op(), time) : Optional.empty();
   }
 
   /**
@@ -567,6 +573,30 @@ public final class ParquetFilterBuilder {
       }
     }
     return LiteralConverter.isLiteral(expression);
+  }
+
+  /**
+   * Resolves a comparison operand to its literal value, reinterpreting non-string
+   * literals numerically when possible.
+   *
+   * @param operand
+   *          the comparison operand, possibly wrapped in parentheses
+   * @return the literal value, or empty when the operand is not a literal
+   */
+  private static Optional<Object> literalValue(Expression operand) {
+    Expression litExpr = unwrap(operand);
+    if (!isLiteral(litExpr)) {
+      return Optional.empty();
+    }
+    Object lit = LiteralConverter.toLiteral(litExpr);
+    if (!(litExpr instanceof StringValue)) {
+      try {
+        lit = new BigDecimal(litExpr.toString());
+      } catch (NumberFormatException ignored) {
+        /* Keep nonnumeric literals. */
+      }
+    }
+    return Optional.ofNullable(lit);
   }
 
   /** Converts exact decimal values to their Parquet physical representation. */
@@ -797,13 +827,40 @@ public final class ParquetFilterBuilder {
     if (exact.isPresent()) {
       return new PushdownSplit(exact, null);
     }
-    Optional<FilterPredicate> prefix = prefixPredicate(schema, exp);
+    // Conservative predicates prune physically while the residual rechecks the
+    // original expression in Java (issue 359).
+    return new PushdownSplit(conservativePredicate(schema, exp), exp);
+  }
+
+  /**
+   * Builds a conservative physical predicate for an expression the exact
+   * translation cannot handle, for the caller to keep the original expression as
+   * residual: rows the predicate admits are decoded and revalidated in Java. A
+   * LIKE contributes a UTF-8 prefix range, a TIME comparison, BETWEEN, or IN
+   * contributes bounds in the column's physical units, and an OR is pushed only
+   * when every branch admits such a predicate.
+   * 
+   * @param schema
+   *          the Avro file schema
+   * @param expression
+   *          the normalized WHERE expression
+   * @return the physical predicate, or empty when nothing conservative applies
+   */
+  private static Optional<FilterPredicate> conservativePredicate(Schema schema, Expression expression) {
+    Optional<FilterPredicate> prefix = prefixPredicate(schema, expression);
     if (prefix.isPresent()) {
-      return new PushdownSplit(prefix, exp);
+      return prefix;
     }
-    // TIME predicates prune physically but keep the comparison as residual, so
-    // admitted rows are decoded and validated in Java (issue 359).
-    return new PushdownSplit(timePredicate(schema, exp), exp);
+    Optional<FilterPredicate> time = timePredicate(schema, expression);
+    if (time.isPresent()) {
+      return time;
+    }
+    if (expression instanceof OrExpression orExpression) {
+      Optional<FilterPredicate> left = splitNormalized(schema, orExpression.getLeftExpression()).predicate();
+      Optional<FilterPredicate> right = splitNormalized(schema, orExpression.getRightExpression()).predicate();
+      return left.isPresent() && right.isPresent() ? Optional.of(or(left.get(), right.get())) : Optional.empty();
+    }
+    return Optional.empty();
   }
 
   /**
@@ -883,7 +940,8 @@ public final class ParquetFilterBuilder {
       return inverse ? new OrExpression(lower, upper) : new AndExpression(lower, upper);
     }
     if (exp instanceof InExpression in && (negative || in.isNot())
-        && in.getRightExpression() instanceof ExpressionList<?> list && !list.isEmpty() && list.size() <= 20) {
+        && in.getRightExpression() instanceof ExpressionList<?> list && !list.isEmpty()
+        && list.size() <= MAX_PUSHED_IN_VALUES) {
       // A NULL list member must keep the entire IN in Java.
       if (list.stream().anyMatch(value -> isLiteral(value) && LiteralConverter.toLiteral(value) == null)) {
         return negative ? new NotExpression(exp) : exp;

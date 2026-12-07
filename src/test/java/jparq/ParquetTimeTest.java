@@ -123,6 +123,35 @@ class ParquetTimeTest {
   }
 
   /**
+   * Verifies the compound shapes of the TIME pushdown: an OR is pushed only when
+   * every branch admits a conservative predicate, NOT BETWEEN is pushed through
+   * its normalized OR form, and a branch without a pushable predicate keeps the
+   * whole expression in the residual.
+   *
+   * @param condition
+   *          the WHERE condition
+   * @param expected
+   *          the expected physical predicate, or &lt;empty&gt;
+   * @throws Exception
+   *           if reading the fixture schema or parsing a predicate fails
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "t = TIME '10:00:00' OR id = 7|or(eq(t, 36000000), eq(id, 7))",
+      "t = TIME '10:00:00' OR t IS NULL|or(eq(t, 36000000), eq(t, null))",
+      "t NOT BETWEEN TIME '09:00:00' AND TIME '10:30:00'|or(lt(t, 32400000), gt(t, 37800000))",
+      "t = TIME '10:00:00' OR (t + 0) = TIME '10:00:00'|<empty>", "t = TIME '10:00:00' OR no_column = 1|<empty>"
+  })
+  void pushesOrAndNotBetweenShapes(String condition, String expected) throws Exception {
+    var path = new org.apache.hadoop.fs.Path(ParquetTimeTest.class.getResource("/time/typed.parquet").toURI());
+    var schema = ParquetSchemas.readAvroSchema(path, new Configuration(false));
+    var expression = CCJSqlParserUtil.parseCondExpression(condition);
+    var split = ParquetFilterBuilder.split(schema, expression);
+    assertEquals(expected, split.predicate().map(Object::toString).orElse("<empty>"), condition);
+    assertNotNull(split.residual(), condition);
+  }
+
+  /**
    * Checks the reported literal comparisons and ordering using clock semantics.
    *
    * @param predicate
@@ -139,8 +168,14 @@ class ParquetTimeTest {
   void comparesAndOrdersTimeColumns(boolean predicate, boolean projection) throws Exception {
     try (var connection = connection(predicate, projection)) {
       for (String column : List.of("t", "u")) {
-        for (String condition : List.of(" = TIME '10:00:00'", " = {t '10:00:00'}", " < TIME '10:30:00'",
-            " BETWEEN TIME '09:00:00' AND TIME '10:30:00'", " IN (TIME '10:00:00', TIME '12:00:00')")) {
+        List<String> conditions = new ArrayList<>(
+            List.of(" = TIME '10:00:00'", " = {t '10:00:00'}", " < TIME '10:30:00'",
+                " BETWEEN TIME '09:00:00' AND TIME '10:30:00'", " IN (TIME '10:00:00', TIME '12:00:00')"));
+        if (predicate) {
+          // An OR is pushed only when every branch admits a predicate (issue 359).
+          conditions.add(" = TIME '10:00:00' OR id = 7");
+        }
+        for (String condition : conditions) {
           assertEquals(List.of(1), ids(connection, "SELECT id FROM typed WHERE " + column + condition));
         }
         assertEquals(List.of(), ids(connection, "SELECT id FROM typed WHERE " + column + " > TIME '12:00:00'"));

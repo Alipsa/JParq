@@ -42,7 +42,8 @@ Predicate pushdown is enabled by default and can be disabled with `predicatePush
 - `IN` with up to 20 literals
 - `IS NULL` and `IS NOT NULL`
 - Supported combinations of `AND`, `OR`, and `NOT`. Supported terms of an `AND` are pushed independently; an `OR`
-  is pushed only if it is fully supported.
+  is pushed only if every branch is fully supported or admits a conservative predicate such as a `LIKE` prefix or a
+  `TIME` comparison, in which case the original expression stays in the residual.
 - Case-sensitive string `LIKE 'prefix%'`, using a UTF-8 prefix range. The exact pattern is still evaluated in Java.
 - Date, timestamp, time, and exactly representable decimal literals
 

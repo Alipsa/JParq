@@ -61,8 +61,8 @@ public final class AvroCoercions {
    * @return whether it has a time-millis or time-micros logical type
    */
   public static boolean isTime(Schema schema) {
-    return schema.getLogicalType() instanceof LogicalTypes.TimeMillis
-        || schema.getLogicalType() instanceof LogicalTypes.TimeMicros;
+    var logicalType = schema.getLogicalType();
+    return logicalType instanceof LogicalTypes.TimeMillis || logicalType instanceof LogicalTypes.TimeMicros;
   }
 
   /**
