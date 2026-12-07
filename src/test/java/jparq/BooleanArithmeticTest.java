@@ -79,6 +79,49 @@ class BooleanArithmeticTest {
   }
 
   /**
+   * Rejects binary and interval operands with their SQL type names, including
+   * through prepared-statement parameters.
+   *
+   * @param predicatePushdown
+   *          whether predicate pushdown is enabled
+   * @param projectionPushdown
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture lookup or JDBC setup fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void rejectsBinaryOperands(boolean predicatePushdown, boolean projectionPushdown) throws Exception {
+    try (var connection = openConnection(predicatePushdown, projectionPushdown);
+        var statement = connection.createStatement()) {
+      for (String binary : List.of("X'01'", "CAST('a' AS VARBINARY)")) {
+        for (String expression : List.of(binary + " + 1", "1 - " + binary, binary + " * 2")) {
+          assertRejected(statement, expression, "VARBINARY is not a numeric operand");
+        }
+      }
+      for (String sql : List.of("SELECT SUM(X'01') FROM mtcars", "SELECT AVG(CAST('a' AS VARBINARY)) FROM mtcars")) {
+        assertSqlRejected(statement, sql, "VARBINARY is not a numeric operand");
+      }
+      assertSqlRejected(statement, "SELECT SUM(INTERVAL '1' DAY) FROM mtcars", "INTERVAL is not a numeric operand");
+      var failure = assertThrows(SQLSyntaxErrorException.class, () -> {
+        try (var prepared = connection.prepareStatement("SELECT ? + 1")) {
+          prepared.setBytes(1, new byte[]{
+              1
+          });
+          try (var result = prepared.executeQuery()) {
+            assertTrue(result.next());
+            result.getObject(1);
+          }
+        }
+      });
+      assertEquals("42000", failure.getSQLState());
+      assertTrue(failure.getMessage().contains("VARBINARY is not a numeric operand"), failure::getMessage);
+    }
+  }
+
+  /**
    * Keeps CAST coercion and numeric-text aggregation working, with invalid text
    * in aggregates classified like arithmetic text.
    *

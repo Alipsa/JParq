@@ -3088,7 +3088,28 @@ public final class AggregateFunctions {
     if (value instanceof CharSequence text) {
       return NumericCasts.toBigDecimal(text);
     }
-    throw syntaxFailure(JDBCType.valueOf(sqlTypeForClass(value.getClass())).getName() + " is not a numeric operand");
+    throw syntaxFailure(rejectedOperandTypeName(value) + " is not a numeric operand");
+  }
+
+  /**
+   * Names the SQL type of a rejected non-numeric operand for the 42000
+   * diagnostic. Binary values and intervals have no entry in
+   * {@code sqlTypeForClass}, which drives aggregate type derivation and stays
+   * untouched (#361 review).
+   *
+   * @param value
+   *          the rejected non-numeric operand
+   * @return the SQL type name shown in the rejection message
+   */
+  private static String rejectedOperandTypeName(Object value) {
+    Class<?> cls = value.getClass();
+    if (cls == byte[].class || cls == java.nio.ByteBuffer.class) {
+      return JDBCType.VARBINARY.getName();
+    }
+    if (value instanceof TemporalInterval) {
+      return "INTERVAL";
+    }
+    return JDBCType.valueOf(sqlTypeForClass(cls)).getName();
   }
 
   private static int sqlTypeForClass(Class<?> cls) {

@@ -761,7 +761,8 @@ JDBC types for arithmetic are derived before rows are read, including through de
   Invalid or non-finite text raises `SQLDataException` with SQLState `22018`. Text outside the `DOUBLE` range raises
   `22003` when converted for floating-point arithmetic. Unsupported operand types for unary signs and binary
   arithmetic raise `42000`; `BOOLEAN` operands are rejected rather than coerced, so convert them with `CAST` first.
-  `SUM` and `AVG` apply the same operand rules to their arguments.
+  Non-window aggregates `SUM` and `AVG` apply the same operand rules to their arguments; window forms follow a
+  separate path ([#666](https://github.com/Alipsa/JParq/issues/666)).
 
 ### Numeric casts
 
