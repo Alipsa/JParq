@@ -158,8 +158,8 @@ class BooleanArithmeticTest {
 
   /**
    * Names temporal aggregate operands by their SQL types instead of OTHER,
-   * including the offset representations of CURRENT_TIMESTAMP and CURRENT_TIME
-   * (#664 review).
+   * including the offset representations of CURRENT_TIMESTAMP and CURRENT_TIME,
+   * which are named with their time zone (#664 review).
    *
    * @param predicatePushdown
    *          whether predicate pushdown is enabled
@@ -175,9 +175,14 @@ class BooleanArithmeticTest {
   void namesTemporalAggregateOperands(boolean predicatePushdown, boolean projectionPushdown) throws Exception {
     try (var connection = openConnection(predicatePushdown, projectionPushdown);
         var statement = connection.createStatement()) {
-      assertSqlRejected(statement, "SELECT SUM(CURRENT_TIMESTAMP) FROM mtcars", "TIMESTAMP is not a numeric operand");
-      assertSqlRejected(statement, "SELECT AVG(CURRENT_TIMESTAMP) FROM mtcars", "TIMESTAMP is not a numeric operand");
-      assertSqlRejected(statement, "SELECT SUM(CURRENT_TIME) FROM mtcars", "TIME is not a numeric operand");
+      assertSqlRejected(statement, "SELECT SUM(CURRENT_TIMESTAMP) FROM mtcars",
+          "TIMESTAMP WITH TIME ZONE is not a numeric operand");
+      assertSqlRejected(statement, "SELECT AVG(CURRENT_TIMESTAMP) FROM mtcars",
+          "TIMESTAMP WITH TIME ZONE is not a numeric operand");
+      assertSqlRejected(statement, "SELECT SUM(CURRENT_TIME) FROM mtcars",
+          "TIME WITH TIME ZONE is not a numeric operand");
+      assertSqlRejected(statement, "SELECT AVG(CURRENT_TIME) FROM mtcars",
+          "TIME WITH TIME ZONE is not a numeric operand");
       assertSqlRejected(statement, "SELECT SUM(LOCALTIMESTAMP) FROM mtcars", "TIMESTAMP is not a numeric operand");
     }
   }

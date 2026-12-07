@@ -354,8 +354,9 @@ public final class JdbcTypeMapper {
    * Names the SQL type of a value for arithmetic and aggregate diagnostics.
    * Unlike {@link #mapJavaClassNameToJdbcType(String)}, the value-based checks
    * also cover the temporal and binary representations that carry no exact
-   * class-name mapping, such as the offset timestamps of CURRENT_TIMESTAMP, and
-   * name list subclasses such as {@code ArrayList} as arrays.
+   * class-name mapping, such as the offset timestamps of CURRENT_TIMESTAMP, which
+   * are named with their time zone using the standard SQL type names, and name
+   * list subclasses such as {@code ArrayList} as arrays.
    *
    * @param value
    *          the value to name, possibly null
@@ -368,10 +369,16 @@ public final class JdbcTypeMapper {
     if (value instanceof byte[] || value instanceof ByteBuffer) {
       return JDBCType.VARBINARY.getName();
     }
-    if (value instanceof Timestamp || value instanceof OffsetDateTime || value instanceof LocalDateTime) {
+    if (value instanceof OffsetDateTime) {
+      return "TIMESTAMP WITH TIME ZONE";
+    }
+    if (value instanceof Timestamp || value instanceof LocalDateTime) {
       return JDBCType.TIMESTAMP.getName();
     }
-    if (value instanceof Time || value instanceof OffsetTime || value instanceof LocalTime) {
+    if (value instanceof OffsetTime) {
+      return "TIME WITH TIME ZONE";
+    }
+    if (value instanceof Time || value instanceof LocalTime) {
       return JDBCType.TIME.getName();
     }
     if (value instanceof Date || value instanceof LocalDate) {

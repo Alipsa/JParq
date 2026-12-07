@@ -13,7 +13,10 @@ import static se.alipsa.jparq.engine.function.AggregateFunctions.columnsEquivale
 import static se.alipsa.jparq.engine.function.AggregateFunctions.expressionsEquivalent;
 import static se.alipsa.jparq.engine.function.AggregateFunctions.functionsEquivalent;
 import static se.alipsa.jparq.engine.function.AggregateFunctions.tablesEquivalent;
+import static se.alipsa.jparq.engine.function.AggregateFunctions.toBigDecimal;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.sql.Date;
 import java.sql.Time;
 import java.util.List;
@@ -282,5 +285,24 @@ class AggregateFunctionsHelperTest {
     assertNotNull(countSpec);
     assertTrue(countSpec.countStar(), "COUNT(*) should be detected even if parameters are present");
     assertTrue(countSpec.arguments().isEmpty(), "COUNT(*) should not retain arguments");
+  }
+
+  /**
+   * Keeps the operand conversion's defensive branches exact and classified:
+   * integers of any magnitude convert without rounding through double, and
+   * non-finite approximate values are reported as 22003 instead of leaking a raw
+   * parse error (#664 review).
+   */
+  @Test
+  void toBigDecimalKeepsIntegersExactAndClassifiesNonFinite() {
+    assertEquals(new BigDecimal("1234567890123456789"), toBigDecimal(new BigInteger("1234567890123456789")));
+    BigInteger beyondDouble = BigInteger.TEN.pow(400);
+    assertEquals(new BigDecimal(beyondDouble), toBigDecimal(beyondDouble));
+    for (Object nonFinite : List.of(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Float.NaN,
+        Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+      var failure = assertThrows(IllegalArgumentException.class, () -> toBigDecimal(nonFinite),
+          String.valueOf(nonFinite));
+      assertEquals("22003", SqlExceptions.findSqlStateFailure(failure).getSQLState(), failure.getMessage());
+    }
   }
 }

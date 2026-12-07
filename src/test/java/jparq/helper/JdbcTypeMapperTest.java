@@ -138,7 +138,8 @@ class JdbcTypeMapperTest {
 
   /**
    * Names temporal and interval operand values for diagnostics, including the
-   * offset representations the class-name mapping does not cover.
+   * offset representations the class-name mapping does not cover, which carry
+   * their time zone as standard SQL type names.
    */
   @Test
   void namesTemporalOperandTypes() {
@@ -147,10 +148,10 @@ class JdbcTypeMapperTest {
     assertEquals("DATE", JdbcTypeMapper.sqlTypeName(LocalDate.of(2024, 1, 2)));
     assertEquals("DATE", JdbcTypeMapper.sqlTypeName(java.sql.Date.valueOf("2024-01-02")));
     assertEquals("TIME", JdbcTypeMapper.sqlTypeName(LocalTime.of(10, 30)));
-    assertEquals("TIME", JdbcTypeMapper.sqlTypeName(OffsetTime.of(10, 30, 0, 0, ZoneOffset.UTC)));
+    assertEquals("TIME WITH TIME ZONE", JdbcTypeMapper.sqlTypeName(OffsetTime.of(10, 30, 0, 0, ZoneOffset.UTC)));
     assertEquals("TIME", JdbcTypeMapper.sqlTypeName(Time.valueOf("10:30:00")));
     assertEquals("TIMESTAMP", JdbcTypeMapper.sqlTypeName(LocalDateTime.of(2024, 1, 2, 10, 30)));
-    assertEquals("TIMESTAMP",
+    assertEquals("TIMESTAMP WITH TIME ZONE",
         JdbcTypeMapper.sqlTypeName(OffsetDateTime.of(LocalDateTime.of(2024, 1, 2, 10, 30), ZoneOffset.UTC)));
     assertEquals("TIMESTAMP", JdbcTypeMapper.sqlTypeName(Timestamp.valueOf("2024-01-02 10:30:00")));
   }
