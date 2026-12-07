@@ -54,6 +54,18 @@ public final class AvroCoercions {
   }
 
   /**
+   * Tests whether a schema represents a TIME logical type.
+   * 
+   * @param schema
+   *          the non-null schema
+   * @return whether it has a time-millis or time-micros logical type
+   */
+  public static boolean isTime(Schema schema) {
+    return schema.getLogicalType() instanceof LogicalTypes.TimeMillis
+        || schema.getLogicalType() instanceof LogicalTypes.TimeMicros;
+  }
+
+  /**
    * Tests whether timestamps store wall-clock values without a time zone.
    * 
    * @param schema

@@ -12,7 +12,6 @@ import java.util.ArrayList;
 import java.util.List;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import org.apache.hadoop.conf.Configuration;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import se.alipsa.jparq.engine.ParquetFilterBuilder;
@@ -74,33 +73,40 @@ class ParquetTimeTest {
   }
 
   /**
-   * Records that TIME literal comparisons currently require residual evaluation,
-   * while eligible integer conjuncts can still be pushed down. Update or remove
-   * when TIME pushdown is implemented
-   * (<a href="https://github.com/Alipsa/JParq/issues/359">issue 359</a>).
+   * Verifies TIME literal comparisons are pushed down to physical predicates
+   * (<a href="https://github.com/Alipsa/JParq/issues/359">issue 359</a>):
+   * time-millis bounds convert directly to milliseconds of day, while time-micros
+   * bounds widen to the enclosing millisecond so truncated sub-millisecond values
+   * still compare equal. Eligible integer conjuncts combine with the TIME
+   * predicate in one pushed filter.
    *
+   * @param column
+   *          the TIME column
+   * @param condition
+   *          the comparison condition
+   * @param expected
+   *          the expected physical predicate
    * @throws Exception
    *           if reading the fixture schema or parsing a predicate fails
    */
-  @Test
-  void timeLiteralComparisonsRemainResidual() throws Exception {
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "t|= TIME '10:00:00'|eq(t, 36000000)", "t|> TIME '12:00:00'|gt(t, 43200000)",
+      "t|< {t '10:30:00'}|lt(t, 37800000)", "u|= TIME '10:00:00'|and(gteq(u, 36000000000), lt(u, 36000001000))",
+      "u|> TIME '12:00:00'|gteq(u, 43200001000)", "u|< {t '10:30:00'}|lt(u, 37800000000)"
+  })
+  void timeLiteralComparisonsArePushedDown(String column, String condition, String expected) throws Exception {
     var path = new org.apache.hadoop.fs.Path(ParquetTimeTest.class.getResource("/time/typed.parquet").toURI());
     var schema = ParquetSchemas.readAvroSchema(path, new Configuration(false));
-    for (String column : List.of("t", "u")) {
-      for (String condition : List.of(" = TIME '10:00:00'", " > TIME '12:00:00'", " < {t '10:30:00'}")) {
-        var expression = CCJSqlParserUtil.parseCondExpression(column + condition);
-        var split = ParquetFilterBuilder.split(schema, expression);
-        assertTrue(split.predicate().isEmpty(), expression::toString);
-        assertNotNull(split.residual());
-        assertEquals(expression.toString(), split.residual().toString());
-        var mixed = ParquetFilterBuilder.split(schema,
-            CCJSqlParserUtil.parseCondExpression("id = 1 AND " + column + condition));
-        assertTrue(mixed.predicate().isPresent());
-        assertEquals("eq(id, 1)", mixed.predicate().orElseThrow().toString());
-        assertNotNull(mixed.residual());
-        assertEquals(expression.toString(), mixed.residual().toString());
-      }
-    }
+    var expression = CCJSqlParserUtil.parseCondExpression(column + condition);
+    var split = ParquetFilterBuilder.split(schema, expression);
+    assertEquals(expected, split.predicate().map(Object::toString).orElse("<empty>"), expression::toString);
+    assertNull(split.residual(), expression::toString);
+    var mixed = ParquetFilterBuilder.split(schema,
+        CCJSqlParserUtil.parseCondExpression("id = 1 AND " + column + condition));
+    assertEquals("and(eq(id, 1), " + expected + ")", mixed.predicate().map(Object::toString).orElse("<empty>"),
+        expression::toString);
+    assertNull(mixed.residual(), expression::toString);
   }
 
   /**

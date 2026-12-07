@@ -6,6 +6,7 @@ import static se.alipsa.jparq.engine.ExpressionEvaluator.unwrapParenthesis;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.sql.Date;
+import java.sql.Time;
 import java.sql.Timestamp;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -38,6 +39,7 @@ import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.io.api.Binary;
+import se.alipsa.jparq.engine.function.DateTimeFunctions;
 import se.alipsa.jparq.helper.LiteralConverter;
 
 /**
@@ -307,6 +309,8 @@ public final class ParquetFilterBuilder {
         long units = AvroCoercions.timestampUnits(effective);
         coerced = BigDecimal.valueOf(seconds).multiply(BigDecimal.valueOf(units))
             .add(BigDecimal.valueOf(timestamp.getNanos()).multiply(BigDecimal.valueOf(units)).movePointLeft(9));
+      } else if (AvroCoercions.isTime(effective) && coerced instanceof Time time) {
+        return timePredicate(effective, col, op, time);
       }
       return switch (effective.getType()) {
         case INT -> {
@@ -342,6 +346,51 @@ public final class ParquetFilterBuilder {
     } catch (ArithmeticException | NumberFormatException exception) {
       return Optional.empty();
     }
+  }
+
+  /**
+   * Builds a TIME predicate in the column's physical units. Decoded TIME values
+   * carry millisecond precision, so a time-micros bound is widened to the
+   * enclosing millisecond: equality becomes a half-open range and each ordering
+   * operator shifts to the millisecond boundary its truncated comparison
+   * requires. A time-millis column stores milliseconds and compares directly.
+   * 
+   * @param schema
+   *          the effective TIME schema of the column
+   * @param column
+   *          the physical column name
+   * @param op
+   *          the comparison operator
+   * @param time
+   *          the TIME literal
+   * @return the physical predicate, or empty when the physical type or operator
+   *         is unsupported
+   */
+  private static Optional<FilterPredicate> timePredicate(Schema schema, String column, BinaryExpression op, Time time) {
+    long millis = DateTimeFunctions.toLocalTime(time).toNanoOfDay() / 1_000_000L;
+    if (millis < 0 || millis >= 86_400_000L) {
+      return Optional.empty();
+    }
+    if (schema.getLogicalType() instanceof LogicalTypes.TimeMillis) {
+      return schema.getType() == Schema.Type.INT
+          ? Optional.ofNullable(buildInt(intColumn(column), op, (int) millis))
+          : Optional.empty();
+    }
+    if (schema.getType() != Schema.Type.LONG) {
+      return Optional.empty();
+    }
+    var c = longColumn(column);
+    long lower = millis * 1_000L;
+    long upper = lower + 1_000L;
+    return switch (op.getStringExpression()) {
+      case "=" -> Optional.of(and(gtEq(c, lower), lt(c, upper)));
+      case "<>", "!=" -> Optional.of(and(or(lt(c, lower), gtEq(c, upper)), notEq(c, null)));
+      case "<" -> Optional.of(lt(c, lower));
+      case "<=" -> Optional.of(lt(c, upper));
+      case ">" -> Optional.of(gtEq(c, upper));
+      case ">=" -> Optional.of(gtEq(c, lower));
+      default -> Optional.empty();
+    };
   }
 
   /**

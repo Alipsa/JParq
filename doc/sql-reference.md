@@ -1163,7 +1163,6 @@ These are known gaps relative to the SQL standard or expected behavior. Each is 
 | Window functions outside `SELECT` lists are not validated | [#350](https://github.com/Alipsa/JParq/issues/350) |
 | Scalar function result types (and `UNNEST` type propagation through them) | [#424](https://github.com/Alipsa/JParq/issues/424) |
 | Character metadata for concatenation and `CASE` | [#460](https://github.com/Alipsa/JParq/issues/460) |
-| `TIME` predicates are not pushed down | [#359](https://github.com/Alipsa/JParq/issues/359) |
 | Row value `IN`/`ANY`/`ALL` comparisons | [#388](https://github.com/Alipsa/JParq/issues/388) |
 | Some type checks run at execution instead of preparation | [#464](https://github.com/Alipsa/JParq/issues/464) |
 | Source-first `CONVERT` rejects NULL inputs and parameterized decimal targets | [#465](https://github.com/Alipsa/JParq/issues/465) |

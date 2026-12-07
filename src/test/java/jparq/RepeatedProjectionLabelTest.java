@@ -223,8 +223,8 @@ class RepeatedProjectionLabelTest {
   }
 
   /**
-   * Repeated non-literal expression labels keep the residual filter on a time
-   * column working (#353).
+   * Repeated non-literal expression labels keep the WHERE filter on a time column
+   * working, pushed down or residual (#353).
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -242,7 +242,7 @@ class RepeatedProjectionLabelTest {
     try (var connection = connection(predicate, projection);
         var statement = connection.createStatement();
         var result = statement.executeQuery(sql)) {
-      assertTrue(result.next(), "row 2 must survive the residual WHERE filter on t");
+      assertTrue(result.next(), "row 2 must survive the WHERE filter on t");
       for (int i = 1; i <= 3; i++) {
         assertEquals(2, ((Number) result.getObject(i)).intValue(), "column " + i);
       }
