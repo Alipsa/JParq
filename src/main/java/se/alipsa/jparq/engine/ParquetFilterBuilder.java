@@ -602,7 +602,10 @@ public final class ParquetFilterBuilder {
       return Optional.empty();
     }
     Object lit = LiteralConverter.toLiteral(litExpr);
-    if (!(litExpr instanceof StringValue)) {
+    // String and temporal literals keep their converted value; only other
+    // literals are reinterpreted numerically for exact decimal comparison.
+    // java.sql.Timestamp is a java.sql.Date subclass.
+    if (!(litExpr instanceof StringValue) && !(lit instanceof Time) && !(lit instanceof Date)) {
       try {
         lit = new BigDecimal(litExpr.toString());
       } catch (NumberFormatException ignored) {
@@ -805,9 +808,10 @@ public final class ParquetFilterBuilder {
   }
 
   /**
-   * Splits supported AND terms from residual expressions. An OR stays in the
-   * residual unless every branch admits a conservative predicate, in which case
-   * the whole OR remains the residual.
+   * Splits supported AND terms from residual expressions. An OR whose branches
+   * all translate exactly is pushed with no residual; otherwise it is pushed as a
+   * conservative predicate when every branch admits one, and the whole OR is kept
+   * as the residual.
    * 
    * @param schema
    *          the Avro file schema
@@ -819,7 +823,17 @@ public final class ParquetFilterBuilder {
     return splitNormalized(schema, where == null ? null : normalize(where, false));
   }
 
-  /** Splits an expression already in negation normal form. */
+  /**
+   * Splits an expression already in negation normal form, trying the exact
+   * translation at most once per node so planning stays linear in the number of
+   * expression nodes.
+   *
+   * @param schema
+   *          the Avro file schema
+   * @param expression
+   *          the normalized WHERE expression
+   * @return the physical predicate and the residual expression
+   */
   private static PushdownSplit splitNormalized(Schema schema, Expression expression) {
     if (expression == null) {
       return new PushdownSplit(Optional.empty(), null);
@@ -829,48 +843,62 @@ public final class ParquetFilterBuilder {
       return combineAnd(splitNormalized(schema, and.getLeftExpression()),
           splitNormalized(schema, and.getRightExpression()));
     }
+    if (exp instanceof OrExpression or) {
+      return splitOr(schema, or);
+    }
+    return splitLeaf(schema, exp);
+  }
+
+  /**
+   * Splits an OR: when both branches translate exactly, the OR is pushed with no
+   * residual; otherwise it is pushed only when every branch admits a predicate,
+   * and the whole OR stays in the residual so admitted rows are rechecked in
+   * Java.
+   *
+   * @param schema
+   *          the Avro file schema
+   * @param orExpression
+   *          the OR expression
+   * @return the physical predicate and the residual expression
+   */
+  private static PushdownSplit splitOr(Schema schema, OrExpression orExpression) {
+    PushdownSplit left = splitNormalized(schema, orExpression.getLeftExpression());
+    if (left.predicate().isEmpty()) {
+      return new PushdownSplit(Optional.empty(), orExpression);
+    }
+    PushdownSplit right = splitNormalized(schema, orExpression.getRightExpression());
+    if (right.predicate().isEmpty()) {
+      return new PushdownSplit(Optional.empty(), orExpression);
+    }
+    FilterPredicate predicate = or(left.predicate().get(), right.predicate().get());
+    return left.residual() == null && right.residual() == null
+        ? new PushdownSplit(Optional.of(predicate), null)
+        : new PushdownSplit(Optional.of(predicate), orExpression);
+  }
+
+  /**
+   * Splits a leaf expression: the exact translation when it applies, otherwise a
+   * conservative physical predicate with the leaf kept as residual, so admitted
+   * rows are decoded and revalidated in Java (issue 359). A LIKE contributes a
+   * UTF-8 prefix range, a TIME comparison, BETWEEN, or IN contributes bounds in
+   * the column's physical units.
+   *
+   * @param schema
+   *          the Avro file schema
+   * @param exp
+   *          the leaf expression
+   * @return the physical predicate and the residual expression
+   */
+  private static PushdownSplit splitLeaf(Schema schema, Expression exp) {
     Optional<FilterPredicate> exact = tryBuild(schema, exp);
     if (exact.isPresent()) {
       return new PushdownSplit(exact, null);
     }
-    // Conservative predicates prune physically while the residual rechecks the
-    // original expression in Java (issue 359).
-    return conservativeSplit(schema, exp);
-  }
-
-  /**
-   * Splits an expression the exact translation cannot handle into a conservative
-   * physical predicate and the original expression as residual, in one bottom-up
-   * pass so planning stays linear in the number of expression nodes: rows the
-   * predicate admits are decoded and revalidated in Java. AND keeps whichever
-   * parts are present; an OR is pushed only when every branch admits a predicate;
-   * a leaf tries the exact translation once, then a UTF-8 prefix range, then TIME
-   * bounds in the column's physical units.
-   *
-   * @param schema
-   *          the Avro file schema
-   * @param expression
-   *          the normalized WHERE expression
-   * @return the physical predicate and the residual expression
-   */
-  private static PushdownSplit conservativeSplit(Schema schema, Expression expression) {
-    Expression exp = unwrap(expression);
-    if (exp instanceof AndExpression and) {
-      return combineAnd(conservativeSplit(schema, and.getLeftExpression()),
-          conservativeSplit(schema, and.getRightExpression()));
+    Optional<FilterPredicate> prefix = prefixPredicate(schema, exp);
+    if (prefix.isPresent()) {
+      return new PushdownSplit(prefix, exp);
     }
-    if (exp instanceof OrExpression or) {
-      PushdownSplit left = conservativeSplit(schema, or.getLeftExpression());
-      if (left.predicate().isEmpty()) {
-        return new PushdownSplit(Optional.empty(), or);
-      }
-      PushdownSplit right = conservativeSplit(schema, or.getRightExpression());
-      return right.predicate().isEmpty()
-          ? new PushdownSplit(Optional.empty(), or)
-          : new PushdownSplit(Optional.of(or(left.predicate().get(), right.predicate().get())), or);
-    }
-    Optional<FilterPredicate> leaf = conservativeLeaf(schema, exp);
-    return new PushdownSplit(leaf, exp);
+    return new PushdownSplit(timePredicate(schema, exp), exp);
   }
 
   /**
@@ -893,28 +921,6 @@ public final class ParquetFilterBuilder {
         ? right.residual()
         : right.residual() == null ? left.residual() : new AndExpression(left.residual(), right.residual());
     return new PushdownSplit(predicate, residual);
-  }
-
-  /**
-   * Builds the conservative physical predicate for one leaf expression: the exact
-   * translation once, then a LIKE prefix range, then TIME bounds.
-   *
-   * @param schema
-   *          the Avro file schema
-   * @param expression
-   *          the leaf expression
-   * @return the physical predicate, or empty when nothing applies
-   */
-  private static Optional<FilterPredicate> conservativeLeaf(Schema schema, Expression expression) {
-    Optional<FilterPredicate> exact = tryBuild(schema, expression);
-    if (exact.isPresent()) {
-      return exact;
-    }
-    Optional<FilterPredicate> prefix = prefixPredicate(schema, expression);
-    if (prefix.isPresent()) {
-      return prefix;
-    }
-    return timePredicate(schema, expression);
   }
 
   /**

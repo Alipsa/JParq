@@ -181,6 +181,11 @@ public final class AvroCoercions {
         return lit;
       }
     }
+    if (isTime(effective) && lit instanceof Time) {
+      // A TIME literal against a time-millis/time-micros column is already in the
+      // target temporal form; returning it avoids a failing numeric parse.
+      return lit;
+    }
     switch (effective.getType()) {
       case STRING, ENUM:
         return SqlText.valueOf(lit);
