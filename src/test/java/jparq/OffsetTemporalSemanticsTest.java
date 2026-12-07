@@ -34,7 +34,6 @@ import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import se.alipsa.jparq.engine.SqlComparisons;
-import se.alipsa.jparq.engine.function.DateTimeFunctions;
 import se.alipsa.jparq.helper.TemporalInterval;
 import se.alipsa.jparq.helper.TemporalValueType;
 
@@ -185,8 +184,8 @@ class OffsetTemporalSemanticsTest {
   }
 
   /**
-   * Checks timestamp-to-time casts keep offsets and JDBC getters convert
-   * instants.
+   * Checks timestamp-to-time casts keep offsets and JDBC TIME getters convert at
+   * the session displacement.
    *
    * @param connection
    *          open connection
@@ -206,12 +205,12 @@ class OffsetTemporalSemanticsTest {
       Timestamp timestamp = Timestamp.from(Instant.parse("2024-07-01T10:00:00Z"));
       assertEquals(timestamp, result.getTimestamp(4));
       assertEquals(new java.sql.Date(timestamp.getTime()), result.getDate(4));
-      assertEquals(DateTimeFunctions.toTime(timestamp), result.getTime(4));
       int displacement = result.getObject(7, OffsetTime.class).getOffset().getTotalSeconds();
+      assertEquals(Time.valueOf(LocalTime.of(10, 0).plusSeconds(displacement)), result.getTime(4));
       assertEquals(Time.valueOf(LocalTime.of(10, 0).plusSeconds(displacement)), result.getTime(5));
       Timestamp edge = Timestamp.from(result.getObject(6, OffsetDateTime.class).toInstant());
       assertEquals(new java.sql.Date(edge.getTime()), result.getDate(6));
-      assertEquals(DateTimeFunctions.toTime(edge), result.getTime(6));
+      assertEquals(Time.valueOf(LocalTime.of(10, 30).plusSeconds(displacement)), result.getTime(6));
     }
   }
 

@@ -882,6 +882,12 @@ intended, such as `CAST(end_ts - start_ts AS VARCHAR)`. NULL operands still prod
   `DISTINCT`, aggregates, and set operations; values that differ only below a millisecond compare equal.
 - `TIME` conversions, including `CAST(timestamp AS TIME)` and JDBC `getTime()`, use the local date 1970-01-01, so
   equality, hashing, and ordering depend on clock time alone.
+- `CAST(... AS TIME)`, JDBC `getTime()`, and `getObject(..., Time.class)` convert an `OffsetTime` and an
+  `OffsetDateTime` at the same instant to the current SQL session displacement before their clock fields are read,
+  as a cast to `TIME` without time zone requires, so equal instants produce equal values on every path;
+  `LOCALTIME` and `LOCALTIMESTAMP` contribute their own clock fields.
+- Milliseconds are kept where the target precision allows: `getTime()` and an explicit `CAST` precision keep them,
+  while `CAST(... AS TIME)` without a precision truncates to whole seconds (see the `CAST` default below).
 - Interval addition and subtraction keep milliseconds and wrap at midnight.
 - Stored `TIME` columns report JDBC `TIME` metadata and return `java.sql.Time` from `getObject()` and `getTime()`.
   `CAST(t AS VARCHAR)` returns `10:00:00` for a stored 10:00 clock value. `java.sql.Time.toString()` shows whole
