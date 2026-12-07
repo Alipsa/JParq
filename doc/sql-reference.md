@@ -760,9 +760,11 @@ JDBC types for arithmetic are derived before rows are read, including through de
   decimal arithmetic.
 - Exact decimal arithmetic is bounded at 1000 exact digits (integer plus fractional digits) per operand: binary
   arithmetic, `SUM`/`AVG` in window and non-window forms, `MOD`, `ROUND`, `TRUNC`, `ABS`, `CEIL`, and `FLOOR`,
-  including their rounding scales, which must be finite whole numbers within the bound and are checked and converted
-  in one parse on the unnarrowed argument. Operands beyond the bound, and any remaining `BigDecimal` arithmetic
-  failure, raise `SQLDataException` with SQLState `22003` instead of rescaling into multi-second, very large work
+  including their rounding scales, which must be numeric operands (#664: `BOOLEAN` is not a numeric operand) that
+  are finite whole numbers within the bound; each scale is checked and converted in one parse on the unnarrowed
+  argument, and a fractional scale is rejected as an invalid parameter value (22023) rather than an overflow.
+  Operands beyond the bound, non-finite or out-of-bound scales, and any remaining `BigDecimal` arithmetic failure,
+  raise `SQLDataException` with SQLState `22003` instead of rescaling into multi-second, very large work
   ([#362](https://github.com/Alipsa/JParq/issues/362)). The bound is
   conservative about representations rather than per-operation cost, so cheap operations on expanded operands such
   as `1e1500 * 2` are rejected as well. A zero counts as one digit of magnitude, and a zero whose exponent exceeds

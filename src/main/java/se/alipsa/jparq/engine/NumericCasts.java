@@ -1,8 +1,10 @@
 package se.alipsa.jparq.engine;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.sql.SQLDataException;
+import se.alipsa.jparq.helper.JdbcTypeMapper;
 
 /**
  * Shares numeric conversion and range validation across CAST, exact decimal
@@ -164,15 +166,18 @@ public final class NumericCasts {
    * wrap into a small {@code int} and silently change the result, and non-finite
    * values are rejected instead of narrowing to zero. Checking and converting
    * separately would parse the argument twice under different rules and could
-   * disagree.
+   * disagree. Only numeric operands are accepted, so a BOOLEAN or other
+   * non-numeric argument is rejected the way arithmetic rejects it instead of
+   * being coerced (#664).
    *
    * @param scale
    *          the unnarrowed rounding-scale argument, possibly null
    * @return the rounding scale, or null for null input
    * @throws IllegalArgumentException
-   *           if the scale is non-finite, beyond {@link #MAX_DECIMAL_DIGITS} in
-   *           absolute value, or not a whole number (22003), or numeric text
-   *           fails to parse (22018)
+   *           if the scale is non-finite or beyond {@link #MAX_DECIMAL_DIGITS} in
+   *           absolute value (22003), not a whole number (22023), numeric text
+   *           fails to parse (22018), or the argument is not a numeric operand
+   *           (42000), as for BOOLEAN
    */
   public static Integer toBoundedScale(Object scale) {
     if (scale == null) {
@@ -184,7 +189,7 @@ public final class NumericCasts {
         throw SqlExceptions.numericRangeFailure("DECIMAL arithmetic overflow: non-finite rounding scale");
       }
     }
-    BigDecimal value = toBigDecimal(scale);
+    BigDecimal value = toNumericOperand(scale);
     if (value.abs().compareTo(BigDecimal.valueOf(MAX_DECIMAL_DIGITS)) > 0) {
       throw SqlExceptions
           .numericRangeFailure("DECIMAL arithmetic overflow: rounding scale beyond " + MAX_DECIMAL_DIGITS);
@@ -192,8 +197,48 @@ public final class NumericCasts {
     try {
       return value.intValueExact();
     } catch (ArithmeticException failure) {
-      throw SqlExceptions.numericRangeFailure("DECIMAL arithmetic overflow: rounding scale is not a whole number");
+      throw SqlExceptions.invalidParameterValue("Rounding scale must be a whole number");
     }
+  }
+
+  /**
+   * Converts an arithmetic operand to a decimal without leaking unclassified
+   * parse errors, applying the numeric-operand rule: BOOLEAN is not a numeric
+   * operand and must be converted with an explicit CAST (#664). Numbers of any
+   * magnitude convert exactly, non-finite approximate values are classified as
+   * 22003 instead of reaching {@code BigDecimal.valueOf}'s raw parse error,
+   * numeric text follows the CAST rules (trimmed, classified as 22018 when
+   * invalid), and any other type is rejected by its SQL type name (#664).
+   *
+   * @param value
+   *          the non-null arithmetic operand
+   * @return the decimal value
+   * @throws IllegalArgumentException
+   *           if the text is not numeric (SQLState 22018), the approximate value
+   *           is NaN or infinite (SQLState 22003), or the operand type is not
+   *           numeric (SQLState 42000), as for BOOLEAN
+   */
+  public static BigDecimal toNumericOperand(Object value) {
+    if (value instanceof BigDecimal bd) {
+      return bd;
+    }
+    if (value instanceof BigInteger bi) {
+      return new BigDecimal(bi);
+    }
+    if (value instanceof Number num) {
+      if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
+        return BigDecimal.valueOf(num.longValue());
+      }
+      double doubleValue = num.doubleValue();
+      if (!Double.isFinite(doubleValue)) {
+        throw SqlExceptions.numericRangeFailure("Numeric value out of range: " + SqlExceptions.diagnosticValue(value));
+      }
+      return BigDecimal.valueOf(doubleValue);
+    }
+    if (value instanceof CharSequence text) {
+      return toBigDecimal(text);
+    }
+    throw SqlExceptions.syntaxFailure(JdbcTypeMapper.sqlTypeName(value) + " is not a numeric operand");
   }
 
 }

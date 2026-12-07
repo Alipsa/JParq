@@ -5,7 +5,6 @@ import static se.alipsa.jparq.engine.SqlExceptions.syntaxFailure;
 
 import java.io.IOException;
 import java.math.BigDecimal;
-import java.math.BigInteger;
 import java.math.MathContext;
 import java.sql.Date;
 import java.sql.SQLDataException;
@@ -3122,12 +3121,13 @@ public final class AggregateFunctions {
 
   /**
    * Converts a numeric operand to a decimal without leaking unclassified parse
-   * errors: numeric text follows the CAST rules (trimmed, classified as 22018
-   * when invalid), integers of any magnitude convert exactly, non-finite
-   * approximate values are classified as 22003 instead of reaching
-   * BigDecimal.valueOf's raw parse error, interval operands are reported as an
-   * unsupported feature (#365), and any other non-numeric type is rejected the
-   * way unary signs reject unsupported operand types (#361).
+   * errors, sharing the numeric-operand rules with the rounding-scale bound
+   * (#664): integers of any magnitude convert exactly, non-finite approximate
+   * values are classified as 22003 instead of reaching
+   * {@code BigDecimal.valueOf}'s raw parse error, numeric text follows the CAST
+   * rules, and any other non-numeric type is rejected by its SQL type name
+   * (42000), as for BOOLEAN. Interval operands are reported as an unsupported
+   * feature (#365).
    *
    * @param value
    *          non-null arithmetic or aggregate operand
@@ -3139,33 +3139,10 @@ public final class AggregateFunctions {
    *           operand type is not numeric (SQLState 42000), as for BOOLEAN
    */
   public static BigDecimal toBigDecimal(Object value) {
-    if (value instanceof BigDecimal bd) {
-      return bd;
-    }
-    if (value instanceof BigInteger bi) {
-      return new BigDecimal(bi);
-    }
-    if (value instanceof Number num) {
-      if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
-        return BigDecimal.valueOf(num.longValue());
-      }
-      double doubleValue = num.doubleValue();
-      if (!Double.isFinite(doubleValue)) {
-        // The accumulators keep non-finite approximate operands out of decimal
-        // accumulation, so this defensive branch classifies NaN and the
-        // infinities as numeric values out of range (22003) rather than
-        // leaking BigDecimal.valueOf's raw parse error.
-        throw SqlExceptions.numericRangeFailure("Numeric value out of range: " + SqlExceptions.diagnosticValue(value));
-      }
-      return BigDecimal.valueOf(doubleValue);
-    }
-    if (value instanceof CharSequence text) {
-      return NumericCasts.toBigDecimal(text);
-    }
     if (value instanceof TemporalInterval) {
       throw SqlExceptions.unsupportedFeature("SUM and AVG over INTERVAL values are not supported");
     }
-    throw syntaxFailure(JdbcTypeMapper.sqlTypeName(value) + " is not a numeric operand");
+    return NumericCasts.toNumericOperand(value);
   }
 
   private static int sqlTypeForClass(Class<?> cls) {

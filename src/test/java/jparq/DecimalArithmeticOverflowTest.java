@@ -216,17 +216,37 @@ class DecimalArithmeticOverflowTest {
   /**
    * Rejects rounding scales that are not finite or not whole numbers: a NaN
    * arriving from a function result such as ACOS(2) must not silently narrow to a
-   * zero scale, and a fractional scale must not silently truncate (#362 review).
+   * zero scale (22003), and a fractional scale must not silently truncate; it is
+   * a bad argument rather than an overflow, so it is classified 22023 (#362
+   * review).
    *
    * @throws Exception
    *           if opening a connection or execution fails
    */
   @Test
   void rejectsInvalidRoundingScales() throws Exception {
-    assertScaleFailure("SELECT ROUND(1.55, ACOS(2))", "non-finite");
-    assertScaleFailure("SELECT TRUNC(1.55, ACOS(2))", "non-finite");
-    assertScaleFailure("SELECT ROUND(1.55, 2.7)", "not a whole number");
-    assertScaleFailure("SELECT TRUNC(1.55, 2.7)", "not a whole number");
+    assertScaleFailure("SELECT ROUND(1.55, ACOS(2))", "22003", "non-finite");
+    assertScaleFailure("SELECT TRUNC(1.55, ACOS(2))", "22003", "non-finite");
+    assertScaleFailure("SELECT ROUND(1.55, 1.9)", "22023", "whole number");
+    assertScaleFailure("SELECT TRUNC(1.55, CAST(1.5 AS REAL))", "22023", "whole number");
+  }
+
+  /**
+   * Rejects non-numeric rounding scales the way arithmetic rejects them: BOOLEAN
+   * is not a numeric operand and must be converted with an explicit CAST (#664),
+   * and binary, date, and array arguments are named by their SQL type instead of
+   * leaking a parse failure or an identity hash (#362 review).
+   *
+   * @throws Exception
+   *           if opening a connection or execution fails
+   */
+  @Test
+  void rejectsNonNumericRoundingScales() throws Exception {
+    assertScaleFailure("SELECT ROUND(1.55, TRUE)", "42000", "BOOLEAN is not a numeric operand");
+    assertScaleFailure("SELECT TRUNC(1.55, FALSE)", "42000", "BOOLEAN is not a numeric operand");
+    assertScaleFailure("SELECT ROUND(1.55, X'01')", "42000", "VARBINARY is not a numeric operand");
+    assertScaleFailure("SELECT ROUND(1.55, DATE '2024-01-01')", "42000", "DATE is not a numeric operand");
+    assertScaleFailure("SELECT ROUND(1.55, ARRAY[1])", "42000", "ARRAY is not a numeric operand");
   }
 
   /**
@@ -256,13 +276,15 @@ class DecimalArithmeticOverflowTest {
    * Asserts the rounding-scale failure classification for one projection.
    *
    * @param sql
-   *          the projection that must fail with SQLState 22003
+   *          the projection that must fail
+   * @param expectedSqlState
+   *          the SQLState the failure must carry (22003, 22023, or 42000)
    * @param expectedMessage
    *          the message fragment identifying the scale failure
    * @throws Exception
    *           if opening a connection or execution fails
    */
-  private void assertScaleFailure(String sql, String expectedMessage) throws Exception {
+  private void assertScaleFailure(String sql, String expectedSqlState, String expectedMessage) throws Exception {
     try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
       SQLException failure = assertThrows(SQLException.class, () -> {
         try (var result = statement.executeQuery(sql)) {
@@ -271,8 +293,7 @@ class DecimalArithmeticOverflowTest {
           }
         }
       }, sql);
-      assertInstanceOf(SQLDataException.class, failure, sql);
-      assertEquals("22003", failure.getSQLState(), sql);
+      assertEquals(expectedSqlState, failure.getSQLState(), sql);
       assertTrue(failure.getMessage().contains(expectedMessage), failure.getMessage());
     }
   }
