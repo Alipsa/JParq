@@ -893,7 +893,8 @@ intended, such as `CAST(end_ts - start_ts AS VARCHAR)`. NULL operands still prod
   `CAST(t AS VARCHAR)` returns `10:00:00` for a stored 10:00 clock value. `java.sql.Time.toString()` shows whole
   seconds even when the value has milliseconds.
 - Stored `TIME` values outside the half-open range 00:00:00 to 24:00:00 raise `SQLDataException` with SQLState
-  `22008`.
+  `22008`. Rows excluded by a pushed-down `TIME` predicate are pruned before decoding and are therefore not
+  validated; see [predicate pushdown](parquet-and-hugging-face.md#predicate-pushdown).
 - `CAST` defaults to six fractional seconds for `TIMESTAMP` and zero for `TIME`; an explicit precision overrides the
   default. Casts truncate excess fractional digits before arithmetic.
 

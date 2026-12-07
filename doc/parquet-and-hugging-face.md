@@ -47,7 +47,11 @@ Predicate pushdown is enabled by default and can be disabled with `predicatePush
 - Date, timestamp, time, and exactly representable decimal literals
 
 `TIME` predicates on `time-micros` columns widen the literal bound to the enclosing millisecond, because stored
-sub-millisecond digits are truncated in comparisons; equality becomes a half-open millisecond range.
+sub-millisecond digits are truncated in comparisons; equality becomes a half-open millisecond range. Like `LIKE`
+prefixes, the comparison is still evaluated in Java: the physical predicate only prunes pages and row groups, and
+every admitted row is decoded and rechecked, so invalid stored times still raise 22008. Rows the physical predicate
+excludes outright — for example an equality excluding an out-of-range value — are never decoded and are not
+validated.
 
 `DISTINCT` queries can use pushed-down filters too.
 

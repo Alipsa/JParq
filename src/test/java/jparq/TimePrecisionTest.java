@@ -422,6 +422,58 @@ class TimePrecisionTest {
   }
 
   /**
+   * Keeps invalid stored times raising 22008 when TIME predicates are pushed: the
+   * physical predicate admits candidate rows for Java revalidation even when the
+   * TIME column is not projected. Only rows the physical predicate excludes
+   * outright skip validation, which equality does for out-of-range values.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if writing a fixture or opening a connection fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void invalidStoredTimesStayValidatedWithPushdown(boolean predicate, boolean projection) throws Exception {
+    Schema schema = SchemaBuilder.record("mixedclocks").fields().requiredInt("id").name("t")
+        .type(LogicalTypes.timeMillis().addToSchema(Schema.create(Schema.Type.INT))).noDefault().name("u")
+        .type(LogicalTypes.timeMicros().addToSchema(Schema.create(Schema.Type.LONG))).noDefault().endRecord();
+    write("mixedclocks", schema,
+        List.of(List.of(1, 36_000_000, 36_000_000_000L), List.of(2, -1, -1L), List.of(3, 86_400_000, 86_400_000_000L)));
+    try (var connection = connection(predicate, projection)) {
+      for (String column : List.of("t", "u")) {
+        for (String condition : List.of(" < TIME '10:00:00'", " > TIME '10:00:00'", " <> TIME '10:00:00'",
+            " <= TIME '10:00:00'", " >= TIME '10:00:00'")) {
+          var failure = assertThrows(SQLDataException.class,
+              () -> ids(connection, "SELECT id FROM mixedclocks WHERE " + column + condition));
+          assertEquals("22008", failure.getSQLState());
+        }
+        // The residual decodes the TIME column even when COUNT(*) does not project it.
+        var failure = assertThrows(SQLDataException.class,
+            () -> ids(connection, "SELECT COUNT(*) FROM mixedclocks WHERE " + column + " <> TIME '10:00:00'"));
+        assertEquals("22008", failure.getSQLState());
+      }
+      if (predicate) {
+        // Equality prunes out-of-range values before decode, so it matches the
+        // valid row without validating the others.
+        for (String column : List.of("t", "u")) {
+          assertEquals(List.of(1),
+              ids(connection, "SELECT id FROM mixedclocks WHERE " + column + " = TIME '10:00:00'"));
+        }
+      } else {
+        for (String column : List.of("t", "u")) {
+          assertThrows(SQLDataException.class,
+              () -> ids(connection, "SELECT id FROM mixedclocks WHERE " + column + " = TIME '10:00:00'"));
+        }
+      }
+    }
+  }
+
+  /**
    * Creates an expected JDBC time with a fraction independent of the converter.
    *
    * @param millis

@@ -309,8 +309,6 @@ public final class ParquetFilterBuilder {
         long units = AvroCoercions.timestampUnits(effective);
         coerced = BigDecimal.valueOf(seconds).multiply(BigDecimal.valueOf(units))
             .add(BigDecimal.valueOf(timestamp.getNanos()).multiply(BigDecimal.valueOf(units)).movePointLeft(9));
-      } else if (AvroCoercions.isTime(effective) && coerced instanceof Time time) {
-        return timePredicate(effective, col, op, time);
       }
       return switch (effective.getType()) {
         case INT -> {
@@ -349,13 +347,105 @@ public final class ParquetFilterBuilder {
   }
 
   /**
-   * Builds a TIME predicate in the column's physical units. Decoded TIME values
-   * carry millisecond precision, so a time-micros bound is widened to the
-   * enclosing millisecond: equality becomes a half-open range and each ordering
-   * operator shifts to the millisecond boundary its truncated comparison
-   * requires. A time-millis column stores milliseconds and compares directly.
+   * Builds a conservative physical predicate for a TIME comparison, BETWEEN, or
+   * IN against a TIME column. The caller keeps the original expression as the
+   * residual, so every row the predicate admits is decoded and rechecked in Java:
+   * stored times outside 00:00:00 to 24:00:00 still raise 22008 instead of
+   * matching or failing on their raw physical value. Rows the predicate excludes
+   * outright are pruned before decoding and are therefore not validated.
    * 
    * @param schema
+   *          the Avro file schema
+   * @param expression
+   *          the normalized WHERE expression
+   * @return the physical predicate, or empty when no TIME comparison applies
+   */
+  private static Optional<FilterPredicate> timePredicate(Schema schema, Expression expression) {
+    if (expression instanceof Between between && !between.isNot()) {
+      Optional<FilterPredicate> lower = timeComparison(schema,
+          new GreaterThanEquals(between.getLeftExpression(), between.getBetweenExpressionStart()));
+      Optional<FilterPredicate> upper = timeComparison(schema,
+          new MinorThanEquals(between.getLeftExpression(), between.getBetweenExpressionEnd()));
+      return lower.isPresent() && upper.isPresent() ? Optional.of(and(lower.get(), upper.get())) : Optional.empty();
+    }
+    if (expression instanceof InExpression in && !in.isNot()
+        && in.getRightExpression() instanceof ExpressionList<?> list && !list.isEmpty() && list.size() <= 20) {
+      Optional<FilterPredicate> disjunction = Optional.empty();
+      for (Expression value : list) {
+        Optional<FilterPredicate> member = timeComparison(schema, new EqualsTo(in.getLeftExpression(), value));
+        if (member.isEmpty()) {
+          return Optional.empty();
+        }
+        disjunction = disjunction.isPresent() ? Optional.of(or(disjunction.get(), member.get())) : member;
+      }
+      return disjunction;
+    }
+    return timeComparison(schema, expression);
+  }
+
+  /**
+   * Builds the physical predicate for one comparison between a TIME column and a
+   * TIME literal, in either operand order.
+   * 
+   * @param schema
+   *          the Avro file schema
+   * @param expression
+   *          the comparison expression
+   * @return the physical predicate, or empty when the comparison does not pit a
+   *         TIME column against a TIME literal
+   */
+  private static Optional<FilterPredicate> timeComparison(Schema schema, Expression expression) {
+    if (!(expression instanceof BinaryExpression be)) {
+      return Optional.empty();
+    }
+    Expression left = unwrap(be.getLeftExpression());
+    Expression right = unwrap(be.getRightExpression());
+    Column column;
+    BinaryExpression op = be;
+    Expression operand;
+    if (left instanceof Column col && !(right instanceof Column)) {
+      column = col;
+      operand = right;
+    } else if (right instanceof Column col && !(left instanceof Column)) {
+      column = col;
+      op = swap(be);
+      operand = left;
+    } else {
+      return Optional.empty();
+    }
+    Schema.Field field = findFieldCaseInsensitive(schema, column.getColumnName());
+    if (field == null) {
+      return Optional.empty();
+    }
+    Schema effective = AvroCoercions.effectiveSchema(field.schema());
+    if (!AvroCoercions.isTime(effective)) {
+      return Optional.empty();
+    }
+    Expression litExpr = unwrap(operand);
+    if (!isLiteral(litExpr)) {
+      return Optional.empty();
+    }
+    Object lit = LiteralConverter.toLiteral(litExpr);
+    if (!(litExpr instanceof StringValue)) {
+      try {
+        lit = new BigDecimal(litExpr.toString());
+      } catch (NumberFormatException ignored) {
+        /* Keep nonnumeric literals. */
+      }
+    }
+    Object coerced = AvroCoercions.coerceLiteral(lit, effective);
+    return coerced instanceof Time time ? timeBound(effective, field.name(), op, time) : Optional.empty();
+  }
+
+  /**
+   * Builds the physical predicate for a TIME comparison in the column's physical
+   * units. Decoded TIME values carry millisecond precision, so a time-micros
+   * bound is widened to the enclosing millisecond: equality becomes a half-open
+   * range and each ordering operator shifts to the millisecond boundary its
+   * truncated comparison requires. A time-millis column stores milliseconds and
+   * compares directly.
+   * 
+   * @param effective
    *          the effective TIME schema of the column
    * @param column
    *          the physical column name
@@ -366,17 +456,16 @@ public final class ParquetFilterBuilder {
    * @return the physical predicate, or empty when the physical type or operator
    *         is unsupported
    */
-  private static Optional<FilterPredicate> timePredicate(Schema schema, String column, BinaryExpression op, Time time) {
+  private static Optional<FilterPredicate> timeBound(Schema effective, String column, BinaryExpression op, Time time) {
+    // toLocalTime returns a LocalTime, so millis always lies within [0,
+    // 86_400_000).
     long millis = DateTimeFunctions.toLocalTime(time).toNanoOfDay() / 1_000_000L;
-    if (millis < 0 || millis >= 86_400_000L) {
-      return Optional.empty();
-    }
-    if (schema.getLogicalType() instanceof LogicalTypes.TimeMillis) {
-      return schema.getType() == Schema.Type.INT
+    if (effective.getLogicalType() instanceof LogicalTypes.TimeMillis) {
+      return effective.getType() == Schema.Type.INT
           ? Optional.ofNullable(buildInt(intColumn(column), op, (int) millis))
           : Optional.empty();
     }
-    if (schema.getType() != Schema.Type.LONG) {
+    if (effective.getType() != Schema.Type.LONG) {
       return Optional.empty();
     }
     var c = longColumn(column);
@@ -708,7 +797,13 @@ public final class ParquetFilterBuilder {
     if (exact.isPresent()) {
       return new PushdownSplit(exact, null);
     }
-    return new PushdownSplit(prefixPredicate(schema, exp), exp);
+    Optional<FilterPredicate> prefix = prefixPredicate(schema, exp);
+    if (prefix.isPresent()) {
+      return new PushdownSplit(prefix, exp);
+    }
+    // TIME predicates prune physically but keep the comparison as residual, so
+    // admitted rows are decoded and validated in Java (issue 359).
+    return new PushdownSplit(timePredicate(schema, exp), exp);
   }
 
   /**
