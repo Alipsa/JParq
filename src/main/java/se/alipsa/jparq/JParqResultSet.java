@@ -1951,11 +1951,14 @@ public class JParqResultSet extends ResultSetAdapter {
   }
 
   /**
-   * Converts offset timestamps and offset times at the same instant to the
-   * current SQL session displacement, like CAST(... AS TIME) and getObject(...,
-   * Time.class), before their clock fields are read (#357). The conversion runs
-   * under the owning execution's datetime snapshot, so changing the JVM default
-   * zone after execution cannot shift the displacement used for the conversion.
+   * Returns the value as JDBC TIME anchored at 1970-01-01; timestamp, local
+   * timestamp, local time, string and numeric values contribute their clock
+   * fields as-is. Offset timestamps and offset times at the same instant are
+   * converted to the current SQL session displacement, like CAST(... AS TIME) and
+   * getObject(..., Time.class), before their clock fields are read (#357). The
+   * conversion runs under the owning execution's datetime snapshot, so changing
+   * the JVM default zone after execution cannot shift the displacement used for
+   * the conversion.
    *
    * @param columnIndex
    *          one-based column index
@@ -1997,9 +2000,9 @@ public class JParqResultSet extends ResultSetAdapter {
    * milliseconds are those of {@link #getTime(int)}, anchored at 1970-01-01 in
    * the target zone through the legacy calendar classes, so a null or
    * default-time-zone calendar reproduces the plain getter exactly. Values that
-   * carry their own time zone, such as TIME WITH TIME ZONE, are returned
-   * unchanged because the calendar only applies to values that store no time zone
-   * information.
+   * carry their own time zone, such as TIME WITH TIME ZONE, are converted exactly
+   * as by {@link #getTime(int)}; the calendar is ignored because it only applies
+   * to values that store no time zone information.
    *
    * @param columnIndex
    *          one-based column index

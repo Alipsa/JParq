@@ -150,7 +150,7 @@ class CurrentTimeConversionTest {
    */
   @Test
   void castCurrentTimeToTime() throws Exception {
-    String sql = "SELECT CAST(CURRENT_TIME AS TIME) AS ct_time," + " CAST(CURRENT_TIME AS TIME(3)) AS ct_millis,"
+    String sql = "SELECT CAST(CURRENT_TIME AS TIME) AS ct_time, CAST(CURRENT_TIME AS TIME(3)) AS ct_millis,"
         + " CAST(CURRENT_TIMESTAMP AS TIME) AS ts_time, CURRENT_TIME AS ct";
     try (var connection = connection();
         var statement = connection.createStatement();
