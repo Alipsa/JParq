@@ -161,15 +161,17 @@ public class NumericFunctions {
     if (left == null || right == null) {
       return null;
     }
-    BigDecimal divisor = toBigDecimal(right);
-    if (divisor.compareTo(BigDecimal.ZERO) == 0) {
+    BigDecimal dividend = NumericCasts.toNumericOperand(left);
+    BigDecimal divisor = NumericCasts.toNumericOperand(right);
+    if (divisor.signum() == 0) {
       // Remainder by zero is NULL for any operand size, so this precedes the
       // digit bound to keep the rule magnitude-independent, matching
-      // AggregateFunctions.calculate.
+      // AggregateFunctions.calculate and the % operator. Both operands are
+      // parsed before this check, so an invalid dividend is still classified
+      // instead of being hidden by a zero divisor.
       return null;
     }
-    BigDecimal dividend = NumericCasts.toBoundedDecimal(toBigDecimal(left));
-    return dividend.remainder(NumericCasts.toBoundedDecimal(divisor));
+    return NumericCasts.toBoundedDecimal(dividend).remainder(NumericCasts.toBoundedDecimal(divisor));
   }
 
   private static Object powerFunction(List<Object> args) {

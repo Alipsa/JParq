@@ -225,10 +225,10 @@ class DecimalArithmeticOverflowTest {
    */
   @Test
   void rejectsInvalidRoundingScales() throws Exception {
-    assertScaleFailure("SELECT ROUND(1.55, ACOS(2))", "22003", "non-finite");
-    assertScaleFailure("SELECT TRUNC(1.55, ACOS(2))", "22003", "non-finite");
-    assertScaleFailure("SELECT ROUND(1.55, 1.9)", "22023", "whole number");
-    assertScaleFailure("SELECT TRUNC(1.55, CAST(1.5 AS REAL))", "22023", "whole number");
+    assertSqlFailure("SELECT ROUND(1.55, ACOS(2))", "22003", "out of range");
+    assertSqlFailure("SELECT TRUNC(1.55, ACOS(2))", "22003", "out of range");
+    assertSqlFailure("SELECT ROUND(1.55, 1.9)", "22023", "whole number");
+    assertSqlFailure("SELECT TRUNC(1.55, CAST(1.5 AS REAL))", "22023", "whole number");
   }
 
   /**
@@ -242,11 +242,49 @@ class DecimalArithmeticOverflowTest {
    */
   @Test
   void rejectsNonNumericRoundingScales() throws Exception {
-    assertScaleFailure("SELECT ROUND(1.55, TRUE)", "42000", "BOOLEAN is not a numeric operand");
-    assertScaleFailure("SELECT TRUNC(1.55, FALSE)", "42000", "BOOLEAN is not a numeric operand");
-    assertScaleFailure("SELECT ROUND(1.55, X'01')", "42000", "VARBINARY is not a numeric operand");
-    assertScaleFailure("SELECT ROUND(1.55, DATE '2024-01-01')", "42000", "DATE is not a numeric operand");
-    assertScaleFailure("SELECT ROUND(1.55, ARRAY[1])", "42000", "ARRAY is not a numeric operand");
+    assertSqlFailure("SELECT ROUND(1.55, TRUE)", "42000", "BOOLEAN is not a numeric operand");
+    assertSqlFailure("SELECT TRUNC(1.55, FALSE)", "42000", "BOOLEAN is not a numeric operand");
+    assertSqlFailure("SELECT ROUND(1.55, X'01')", "42000", "VARBINARY is not a numeric operand");
+    assertSqlFailure("SELECT ROUND(1.55, DATE '2024-01-01')", "42000", "DATE is not a numeric operand");
+    assertSqlFailure("SELECT ROUND(1.55, ARRAY[1])", "42000", "ARRAY is not a numeric operand");
+  }
+
+  /**
+   * Rejects an invalid MOD dividend even when the divisor is zero: the dividend
+   * is parsed before the zero-divisor rule, so MOD('abc', 0) classifies the
+   * invalid text (22018) and MOD(TRUE, 0) rejects BOOLEAN as a non-numeric
+   * operand (42000), matching the % operator instead of hiding the invalid
+   * operand behind a NULL (#362 review).
+   *
+   * @throws Exception
+   *           if opening a connection or execution fails
+   */
+  @Test
+  void rejectsInvalidModOperandsEvenWhenDivisorIsZero() throws Exception {
+    assertSqlFailure("SELECT MOD('abc', 0)", "22018", "numeric value");
+    assertSqlFailure("SELECT MOD(TRUE, 0)", "42000", "BOOLEAN is not a numeric operand");
+  }
+
+  /**
+   * Documents that the digit bound is per operand: an intermediate arithmetic
+   * result can exceed the bound and is returned as-is, then fails as the operand
+   * of the next operation (#362 review).
+   *
+   * @throws Exception
+   *           if opening a connection or execution fails
+   */
+  @Test
+  void allowsIntermediateResultsBeyondBoundThenFailsAsNextOperand() throws Exception {
+    try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery("SELECT 1e999 + 1e-1000")) {
+        assertTrue(result.next());
+        BigDecimal intermediate = (BigDecimal) result.getObject(1);
+        long digits = Math.max((long) intermediate.precision() - intermediate.scale(), 0)
+            + Math.max(intermediate.scale(), 0);
+        assertTrue(digits > 1000, "intermediate result should exceed the 1000-digit bound, got " + digits);
+      }
+    }
+    assertDecimalBoundFailure("SELECT 1e999 + 1e-1000 + 1");
   }
 
   /**
@@ -273,18 +311,19 @@ class DecimalArithmeticOverflowTest {
   }
 
   /**
-   * Asserts the rounding-scale failure classification for one projection.
+   * Asserts the failure classification of one projection by SQLState and message
+   * fragment.
    *
    * @param sql
    *          the projection that must fail
    * @param expectedSqlState
-   *          the SQLState the failure must carry (22003, 22023, or 42000)
+   *          the SQLState the failure must carry (22003, 22018, 22023, or 42000)
    * @param expectedMessage
-   *          the message fragment identifying the scale failure
+   *          the message fragment identifying the failure
    * @throws Exception
    *           if opening a connection or execution fails
    */
-  private void assertScaleFailure(String sql, String expectedSqlState, String expectedMessage) throws Exception {
+  private void assertSqlFailure(String sql, String expectedSqlState, String expectedMessage) throws Exception {
     try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
       SQLException failure = assertThrows(SQLException.class, () -> {
         try (var result = statement.executeQuery(sql)) {

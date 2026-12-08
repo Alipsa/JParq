@@ -183,12 +183,6 @@ public final class NumericCasts {
     if (scale == null) {
       return null;
     }
-    if (scale instanceof Double || scale instanceof Float) {
-      double doubleValue = ((Number) scale).doubleValue();
-      if (!Double.isFinite(doubleValue)) {
-        throw SqlExceptions.numericRangeFailure("DECIMAL arithmetic overflow: non-finite rounding scale");
-      }
-    }
     BigDecimal value = toNumericOperand(scale);
     if (value.abs().compareTo(BigDecimal.valueOf(MAX_DECIMAL_DIGITS)) > 0) {
       throw SqlExceptions
