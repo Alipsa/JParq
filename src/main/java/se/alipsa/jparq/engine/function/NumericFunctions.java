@@ -166,9 +166,13 @@ public class NumericFunctions {
     if (divisor.signum() == 0) {
       // Remainder by zero is NULL for any operand size, so this precedes the
       // digit bound to keep the rule magnitude-independent, matching
-      // AggregateFunctions.calculate and the % operator. Both operands are
-      // parsed before this check, so an invalid dividend is still classified
-      // instead of being hidden by a zero divisor.
+      // AggregateFunctions.calculate and the % operator for exact operands.
+      // Approximate operands take %'s floating-point branch instead (ACOS(2)
+      // % 0 -> NULL, ACOS(2) % 2 -> NaN) while MOD converts to BigDecimal and
+      // classifies non-finite operands as 22003 (#675 tracks the standard's
+      // exact-numeric-only rule). Both operands are parsed before this check,
+      // so an invalid dividend is still classified instead of being hidden by
+      // a zero divisor.
       return null;
     }
     return NumericCasts.toBoundedDecimal(dividend).remainder(NumericCasts.toBoundedDecimal(divisor));
