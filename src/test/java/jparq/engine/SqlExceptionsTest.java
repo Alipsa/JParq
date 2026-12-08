@@ -201,7 +201,7 @@ class SqlExceptionsTest {
    */
   @ParameterizedTest
   @ValueSource(strings = {
-      "42000", "42702", "42803", "22003", "22007", "22008", "22018", "22021", "2201W", "2201X"
+      "42000", "42702", "42803", "22003", "22007", "22008", "22018", "22021", "22023", "2201W", "2201X"
   })
   void wrappingRetainsSubqueryContext(String state) {
     SQLException classified = new SQLException("Inner query failed", state, 7);
@@ -714,7 +714,7 @@ class SqlExceptionsTest {
    */
   @ParameterizedTest
   @ValueSource(strings = {
-      "42000", "42702", "42803", "22003", "22007", "22008", "22018", "22021", "2201W", "2201X"
+      "42000", "42702", "42803", "22003", "22007", "22008", "22018", "22021", "22023", "2201W", "2201X"
   })
   void iterationRetainsSubqueryContext(String state) throws Exception {
     var schema = SchemaBuilder.record("Row").fields().requiredInt("id").endRecord();

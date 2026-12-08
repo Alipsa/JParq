@@ -3,6 +3,7 @@ package jparq.aggregate;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -38,6 +39,7 @@ import net.sf.jsqlparser.statement.select.AllColumns;
 import org.apache.avro.Schema;
 import org.junit.jupiter.api.Test;
 import se.alipsa.jparq.engine.MaterializedNames;
+import se.alipsa.jparq.engine.Operation;
 import se.alipsa.jparq.engine.SqlExceptions;
 import se.alipsa.jparq.engine.SqlParser;
 import se.alipsa.jparq.engine.function.AggregateFunctions;
@@ -304,5 +306,25 @@ class AggregateFunctionsHelperTest {
           String.valueOf(nonFinite));
       assertEquals("22003", SqlExceptions.findSqlStateFailure(failure).getSQLState(), failure.getMessage());
     }
+  }
+
+  /**
+   * Bounds the decimal arithmetic operands at the shared digit maximum,
+   * classifying operands beyond it as 22003 for numeric and numeric text operands
+   * while keeping normal decimal arithmetic exact, extreme zeros cheap, and
+   * division by zero NULL for any operand size (#362).
+   */
+  @Test
+  void boundsDecimalArithmeticOperands() {
+    assertEquals(new BigDecimal("3.75"),
+        AggregateFunctions.calculate(new BigDecimal("1.5"), new BigDecimal("2.25"), Operation.ADD));
+    assertEquals("22003", SqlExceptions.findSqlStateFailure(assertThrows(IllegalArgumentException.class,
+        () -> AggregateFunctions.calculate(new BigDecimal(BigInteger.ONE, -999999999), BigDecimal.ONE, Operation.ADD)))
+        .getSQLState());
+    assertEquals("22003", SqlExceptions.findSqlStateFailure(assertThrows(IllegalArgumentException.class,
+        () -> AggregateFunctions.calculate("1e20000000", "1", Operation.ADD))).getSQLState());
+    assertEquals(new BigDecimal("1"),
+        AggregateFunctions.calculate(new BigDecimal(BigInteger.ZERO, -2000), BigDecimal.ONE, Operation.ADD));
+    assertNull(AggregateFunctions.calculate(new BigDecimal(BigInteger.ONE, 2000), BigDecimal.ZERO, Operation.DIV));
   }
 }

@@ -5,7 +5,6 @@ import static se.alipsa.jparq.engine.SqlExceptions.syntaxFailure;
 
 import java.io.IOException;
 import java.math.BigDecimal;
-import java.math.BigInteger;
 import java.math.MathContext;
 import java.sql.Date;
 import java.sql.SQLDataException;
@@ -2947,7 +2946,9 @@ public final class AggregateFunctions {
       }
       trackType(value);
       if (!nonFinite.add(value)) {
-        sum = sum.add(toBigDecimal(value));
+        // Bound each input so the accumulation stays cheap (#362); the running
+        // sum only grows by bounded operands.
+        sum = sum.add(NumericCasts.toBoundedDecimal(toBigDecimal(value)));
       }
       seenValue = true;
     }
@@ -3008,7 +3009,9 @@ public final class AggregateFunctions {
       }
       trackType(value);
       if (!nonFinite.add(value)) {
-        sum = sum.add(toBigDecimal(value));
+        // Bound each input so the accumulation stays cheap (#362); the running
+        // sum only grows by bounded operands.
+        sum = sum.add(NumericCasts.toBoundedDecimal(toBigDecimal(value)));
       }
       count++;
     }
@@ -3118,12 +3121,13 @@ public final class AggregateFunctions {
 
   /**
    * Converts a numeric operand to a decimal without leaking unclassified parse
-   * errors: numeric text follows the CAST rules (trimmed, classified as 22018
-   * when invalid), integers of any magnitude convert exactly, non-finite
-   * approximate values are classified as 22003 instead of reaching
-   * BigDecimal.valueOf's raw parse error, interval operands are reported as an
-   * unsupported feature (#365), and any other non-numeric type is rejected the
-   * way unary signs reject unsupported operand types (#361).
+   * errors, sharing the numeric-operand rules with the rounding-scale bound
+   * (#664): integers of any magnitude convert exactly, non-finite approximate
+   * values are classified as 22003 instead of reaching
+   * {@code BigDecimal.valueOf}'s raw parse error, numeric text follows the CAST
+   * rules, and any other non-numeric type is rejected by its SQL type name
+   * (42000), as for BOOLEAN. Interval operands are reported as an unsupported
+   * feature (#365).
    *
    * @param value
    *          non-null arithmetic or aggregate operand
@@ -3135,33 +3139,10 @@ public final class AggregateFunctions {
    *           operand type is not numeric (SQLState 42000), as for BOOLEAN
    */
   public static BigDecimal toBigDecimal(Object value) {
-    if (value instanceof BigDecimal bd) {
-      return bd;
-    }
-    if (value instanceof BigInteger bi) {
-      return new BigDecimal(bi);
-    }
-    if (value instanceof Number num) {
-      if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
-        return BigDecimal.valueOf(num.longValue());
-      }
-      double doubleValue = num.doubleValue();
-      if (!Double.isFinite(doubleValue)) {
-        // The accumulators keep non-finite approximate operands out of decimal
-        // accumulation, so this defensive branch classifies NaN and the
-        // infinities as numeric values out of range (22003) rather than
-        // leaking BigDecimal.valueOf's raw parse error.
-        throw SqlExceptions.numericRangeFailure("Numeric value out of range: " + SqlExceptions.diagnosticValue(value));
-      }
-      return BigDecimal.valueOf(doubleValue);
-    }
-    if (value instanceof CharSequence text) {
-      return NumericCasts.toBigDecimal(text);
-    }
     if (value instanceof TemporalInterval) {
       throw SqlExceptions.unsupportedFeature("SUM and AVG over INTERVAL values are not supported");
     }
-    throw syntaxFailure(JdbcTypeMapper.sqlTypeName(value) + " is not a numeric operand");
+    return NumericCasts.toNumericOperand(value);
   }
 
   private static int sqlTypeForClass(Class<?> cls) {
@@ -3785,8 +3766,9 @@ public final class AggregateFunctions {
    * @throws IllegalArgumentException
    *           if an operand type is not numeric (42000), text conversion fails
    *           (22018), text exceeds the DOUBLE range (22003), BIGINT arithmetic
-   *           overflows (22003), or double arithmetic on finite operands produces
-   *           a non-finite result (22003)
+   *           overflows (22003), double arithmetic on finite operands produces a
+   *           non-finite result (22003), a decimal operand exceeds the exact
+   *           digit bound (22003), or decimal arithmetic overflows (22003)
    */
   public static Object calculate(Object leftVal, Object rightVal, Operation op) {
     return calculate(leftVal, rightVal, op, null);
@@ -3808,8 +3790,9 @@ public final class AggregateFunctions {
    * @throws IllegalArgumentException
    *           if an operand type is not numeric (42000), text conversion fails
    *           (22018), text exceeds the DOUBLE range (22003), BIGINT arithmetic
-   *           overflows (22003), or double arithmetic on finite operands produces
-   *           a non-finite result (22003)
+   *           overflows (22003), double arithmetic on finite operands produces a
+   *           non-finite result (22003), a decimal operand exceeds the exact
+   *           digit bound (22003), or decimal arithmetic overflows (22003)
    */
   public static Object calculate(Object leftVal, Object rightVal, Operation op, NumericType resultType) {
     if (leftVal == null || rightVal == null) {
@@ -3856,13 +3839,29 @@ public final class AggregateFunctions {
     }
     BigDecimal leftNum = toBigDecimal(leftVal);
     BigDecimal rightNum = toBigDecimal(rightVal);
-    return switch (op) {
-      case ADD -> leftNum.add(rightNum);
-      case SUB -> leftNum.subtract(rightNum);
-      case MUL -> leftNum.multiply(rightNum);
-      case DIV -> rightNum.compareTo(BigDecimal.ZERO) == 0 ? null : leftNum.divide(rightNum, MathContext.DECIMAL64);
-      case MOD -> rightNum.compareTo(BigDecimal.ZERO) == 0 ? null : leftNum.remainder(rightNum);
-    };
+    if ((op == Operation.DIV || op == Operation.MOD) && rightNum.signum() == 0) {
+      // Division and remainder by zero are NULL for any operand size, so this
+      // precedes the digit bound to keep the rule magnitude-independent,
+      // matching the DOUBLE and BIGINT branches.
+      return null;
+    }
+    leftNum = NumericCasts.toBoundedDecimal(leftNum);
+    rightNum = NumericCasts.toBoundedDecimal(rightNum);
+    try {
+      return switch (op) {
+        case ADD -> leftNum.add(rightNum);
+        case SUB -> leftNum.subtract(rightNum);
+        case MUL -> leftNum.multiply(rightNum);
+        case DIV -> leftNum.divide(rightNum, MathContext.DECIMAL64);
+        case MOD -> leftNum.remainder(rightNum);
+      };
+    } catch (ArithmeticException failure) {
+      // Defensive: the digit bounds above keep every operation cheap and
+      // representable, so this classifies any residual BigDecimal failure
+      // instead of leaking it unclassified (#362).
+      throw new IllegalArgumentException("DECIMAL arithmetic overflow",
+          new SQLDataException("DECIMAL arithmetic overflow", "22003", failure));
+    }
   }
 
   /**

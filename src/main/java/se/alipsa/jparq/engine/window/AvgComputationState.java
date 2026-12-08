@@ -3,6 +3,7 @@ package se.alipsa.jparq.engine.window;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.MathContext;
+import se.alipsa.jparq.engine.NumericCasts;
 
 final class AvgComputationState {
 
@@ -13,7 +14,9 @@ final class AvgComputationState {
     if (value == null) {
       return;
     }
-    sum = sum.add(toBigDecimal(value));
+    // Bound each input so the accumulation stays cheap (#362); the running
+    // sum only grows by bounded operands.
+    sum = sum.add(NumericCasts.toBoundedDecimal(toBigDecimal(value)));
     count++;
   }
 

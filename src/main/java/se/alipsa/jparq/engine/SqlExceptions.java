@@ -25,7 +25,7 @@ public final class SqlExceptions {
   public static final String OUTER_VALUE = "<outer value>";
   private static final int DIAGNOSTIC_VALUE_LIMIT = 64;
   private static final Set<String> CLASSIFIED_STATES = Set.of("21000", "42000", "42702", "42803", "22001", "22005",
-      "22003", "22007", "22008", "22018", "22021", "2201W", "2201X", "0A000", "54000", "HY024");
+      "22003", "22007", "22008", "22018", "22021", "22023", "2201W", "2201X", "0A000", "54000", "HY024");
   private static final Pattern CORRELATED_BINDING = Pattern
       .compile("__JPARQ_CORRELATED_VALUE\\s*\\(\\s*'[^']*'\\s*,\\s*\\d+\\s*\\)", Pattern.CASE_INSENSITIVE);
 
@@ -132,7 +132,7 @@ public final class SqlExceptions {
   }
 
   /**
-   * Creates an engine failure for numeric values outside the target range.
+   * Creates an engine failure for a numeric value outside the target range.
    *
    * @param message
    *          the diagnostic message
@@ -140,6 +140,18 @@ public final class SqlExceptions {
    */
   public static IllegalArgumentException numericRangeFailure(String message) {
     return new IllegalArgumentException(message, new SQLDataException(message, "22003"));
+  }
+
+  /**
+   * Creates an engine failure for an invalid parameter value, such as a
+   * fractional rounding scale, which is a bad argument rather than an overflow.
+   *
+   * @param message
+   *          the diagnostic message
+   * @return an engine exception carrying SQLState 22023
+   */
+  public static IllegalArgumentException invalidParameterValue(String message) {
+    return new IllegalArgumentException(message, new SQLDataException(message, "22023"));
   }
 
   /**
@@ -292,8 +304,8 @@ public final class SqlExceptions {
    * @param failure
    *          the exception or wrapper to inspect
    * @return the SQLState 21000, 42000, 42702, 42803, 22001, 22005, 22003, 22007,
-   *         22008, 22018, 22021, 2201W, 2201X, 0A000, 54000, or HY024 exception,
-   *         or null without a recognized state
+   *         22008, 22018, 22021, 22023, 2201W, 2201X, 0A000, 54000, or HY024
+   *         exception, or null without a recognized state
    */
   public static SQLException findSqlStateFailure(Throwable failure) {
     return findSqlStateFailure(causeChain(failure));

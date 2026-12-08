@@ -5,6 +5,7 @@ import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.util.List;
 import java.util.Random;
+import se.alipsa.jparq.engine.NumericCasts;
 
 /**
  * The numeric functions that are supported.
@@ -61,7 +62,7 @@ public class NumericFunctions {
     if (value == null) {
       return null;
     }
-    BigDecimal number = toBigDecimal(value);
+    BigDecimal number = NumericCasts.toBoundedDecimal(toBigDecimal(value));
     return op.apply(number);
   }
 
@@ -98,10 +99,10 @@ public class NumericFunctions {
     if (value == null) {
       return null;
     }
-    BigDecimal number = toBigDecimal(value);
+    BigDecimal number = NumericCasts.toBoundedDecimal(toBigDecimal(value));
     int scale = 0;
     if (args.size() > 1) {
-      Integer argScale = toInteger(args.get(1));
+      Integer argScale = NumericCasts.toBoundedScale(args.get(1));
       if (argScale == null) {
         return null;
       }
@@ -123,10 +124,10 @@ public class NumericFunctions {
     if (value == null) {
       return null;
     }
-    BigDecimal number = toBigDecimal(value);
+    BigDecimal number = NumericCasts.toBoundedDecimal(toBigDecimal(value));
     int scale = 0;
     if (args.size() > 1) {
-      Integer argScale = toInteger(args.get(1));
+      Integer argScale = NumericCasts.toBoundedScale(args.get(1));
       if (argScale == null) {
         return null;
       }
@@ -160,12 +161,21 @@ public class NumericFunctions {
     if (left == null || right == null) {
       return null;
     }
-    BigDecimal dividend = toBigDecimal(left);
-    BigDecimal divisor = toBigDecimal(right);
-    if (divisor.compareTo(BigDecimal.ZERO) == 0) {
+    BigDecimal dividend = NumericCasts.toNumericOperand(left);
+    BigDecimal divisor = NumericCasts.toNumericOperand(right);
+    if (divisor.signum() == 0) {
+      // Remainder by zero is NULL for any operand size, so this precedes the
+      // digit bound to keep the rule magnitude-independent, matching
+      // AggregateFunctions.calculate and the % operator for exact operands.
+      // Approximate operands take %'s floating-point branch instead (ACOS(2)
+      // % 0 -> NULL, ACOS(2) % 2 -> NaN) while MOD converts to BigDecimal and
+      // classifies non-finite operands as 22003 (#675 tracks the standard's
+      // exact-numeric-only rule). Both operands are parsed before this check,
+      // so an invalid dividend is still classified instead of being hidden by
+      // a zero divisor.
       return null;
     }
-    return dividend.remainder(divisor);
+    return NumericCasts.toBoundedDecimal(dividend).remainder(NumericCasts.toBoundedDecimal(divisor));
   }
 
   private static Object powerFunction(List<Object> args) {
