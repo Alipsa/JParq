@@ -2856,6 +2856,35 @@ public final class AggregateFunctions {
         observedType = value.getClass();
       }
     }
+
+    /**
+     * Folds one INTERVAL operand into the running sum of a SUM or AVG aggregate
+     * (#365), classifying an overflow of the interval components.
+     *
+     * @param running
+     *          the interval sum so far, or null for the first operand
+     * @param interval
+     *          the operand, not null
+     * @return the combined interval
+     */
+    TemporalInterval foldInterval(TemporalInterval running, TemporalInterval interval) {
+      try {
+        return running == null ? interval : running.plus(interval);
+      } catch (ArithmeticException overflow) {
+        throw SqlExceptions.numericRangeFailure(spec.type() + " over INTERVAL values overflows the interval range");
+      }
+    }
+
+    /**
+     * Rejects an operand that mixes the interval and non-interval domains of one
+     * SUM or AVG aggregate (#365).
+     *
+     * @throws IllegalArgumentException
+     *           carrying SQLState 42000
+     */
+    void rejectMixedOperandDomain() {
+      throw syntaxFailure(spec.type() + " cannot mix INTERVAL operands with other operand types");
+    }
   }
 
   private static final class CountAccumulator extends AggregateAccumulator {
@@ -2928,10 +2957,14 @@ public final class AggregateFunctions {
     }
   }
 
-  /** Accumulates numeric sums, promoting approximate inputs to DOUBLE. */
+  /**
+   * Accumulates numeric sums, promoting approximate inputs to DOUBLE, and folds
+   * INTERVAL operands into an interval sum (#365).
+   */
   private static final class SumAccumulator extends AggregateAccumulator {
     private BigDecimal sum = BigDecimal.ZERO;
     private final NonFiniteSum nonFinite = new NonFiniteSum();
+    private TemporalInterval intervalSum;
     private boolean seenValue = false;
 
     SumAccumulator(AggregateSpec spec) {
@@ -2943,6 +2976,18 @@ public final class AggregateFunctions {
       Object value = evaluate(eval, record);
       if (value == null) {
         return;
+      }
+      if (value instanceof TemporalInterval interval) {
+        if (observedType != null && observedType != TemporalInterval.class) {
+          rejectMixedOperandDomain();
+        }
+        trackType(value);
+        intervalSum = foldInterval(intervalSum, interval);
+        seenValue = true;
+        return;
+      }
+      if (intervalSum != null) {
+        rejectMixedOperandDomain();
       }
       trackType(value);
       if (!nonFinite.add(value)) {
@@ -2957,6 +3002,9 @@ public final class AggregateFunctions {
     Object result() {
       if (!seenValue) {
         return null;
+      }
+      if (intervalSum != null) {
+        return intervalSum;
       }
       Double nonFiniteSum = nonFinite.result();
       if (nonFiniteSum != null) {
@@ -2978,6 +3026,9 @@ public final class AggregateFunctions {
       if (type == null) {
         return Types.DOUBLE;
       }
+      if (type == TemporalInterval.class) {
+        return Types.OTHER;
+      }
       if (type == Byte.class || type == Short.class || type == Integer.class || type == Long.class) {
         return Types.BIGINT;
       }
@@ -2991,10 +3042,14 @@ public final class AggregateFunctions {
     }
   }
 
-  /** Averages numeric operands, carrying IEEE NaN and infinities through. */
+  /**
+   * Averages numeric operands, carrying IEEE NaN and infinities through, and
+   * averages INTERVAL operands by dividing their sum by the row count (#365).
+   */
   private static final class AvgAccumulator extends AggregateAccumulator {
     private BigDecimal sum = BigDecimal.ZERO;
     private final NonFiniteSum nonFinite = new NonFiniteSum();
+    private TemporalInterval intervalSum;
     private long count = 0L;
 
     AvgAccumulator(AggregateSpec spec) {
@@ -3006,6 +3061,18 @@ public final class AggregateFunctions {
       Object value = evaluate(eval, record);
       if (value == null) {
         return;
+      }
+      if (value instanceof TemporalInterval interval) {
+        if (observedType != null && observedType != TemporalInterval.class) {
+          rejectMixedOperandDomain();
+        }
+        trackType(value);
+        intervalSum = foldInterval(intervalSum, interval);
+        count++;
+        return;
+      }
+      if (intervalSum != null) {
+        rejectMixedOperandDomain();
       }
       trackType(value);
       if (!nonFinite.add(value)) {
@@ -3021,6 +3088,13 @@ public final class AggregateFunctions {
       if (count == 0L) {
         return null;
       }
+      if (intervalSum != null) {
+        try {
+          return intervalSum.dividedBy(count);
+        } catch (ArithmeticException overflow) {
+          throw SqlExceptions.numericRangeFailure("AVG over INTERVAL values overflows the interval range");
+        }
+      }
       Double nonFiniteSum = nonFinite.result();
       if (nonFiniteSum != null) {
         return nonFiniteSum / count;
@@ -3030,7 +3104,7 @@ public final class AggregateFunctions {
 
     @Override
     int sqlType() {
-      return Types.DOUBLE;
+      return observedType == TemporalInterval.class ? Types.OTHER : Types.DOUBLE;
     }
   }
 
@@ -3126,22 +3200,19 @@ public final class AggregateFunctions {
    * values are classified as 22003 instead of reaching
    * {@code BigDecimal.valueOf}'s raw parse error, numeric text follows the CAST
    * rules, and any other non-numeric type is rejected by its SQL type name
-   * (42000), as for BOOLEAN. Interval operands are reported as an unsupported
-   * feature (#365).
+   * (42000), as for BOOLEAN. INTERVAL operands never reach this method: SUM and
+   * AVG fold them into interval sums (#365), and binary arithmetic rejects them
+   * earlier as unsupported temporal arithmetic.
    *
    * @param value
    *          non-null arithmetic or aggregate operand
    * @return the decimal value
    * @throws IllegalArgumentException
    *           if the text is not numeric (SQLState 22018), the approximate value
-   *           is NaN or infinite (SQLState 22003), the operand is an interval
-   *           that SUM and AVG do not support yet (SQLState 0A000, #365), or the
-   *           operand type is not numeric (SQLState 42000), as for BOOLEAN
+   *           is NaN or infinite (SQLState 22003), or the operand type is not
+   *           numeric (SQLState 42000), as for BOOLEAN
    */
   public static BigDecimal toBigDecimal(Object value) {
-    if (value instanceof TemporalInterval) {
-      throw SqlExceptions.unsupportedFeature("SUM and AVG over INTERVAL values are not supported");
-    }
     return NumericCasts.toNumericOperand(value);
   }
 

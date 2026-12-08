@@ -4,6 +4,8 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.MathContext;
 import se.alipsa.jparq.engine.NumericCasts;
+import se.alipsa.jparq.engine.SqlExceptions;
+import se.alipsa.jparq.helper.TemporalInterval;
 
 final class AvgComputationState {
 
@@ -13,6 +15,9 @@ final class AvgComputationState {
   void add(Object value) {
     if (value == null) {
       return;
+    }
+    if (value instanceof TemporalInterval) {
+      throw SqlExceptions.unsupportedFeature("AVG window functions over INTERVAL values are not supported");
     }
     // Bound each input so the accumulation stays cheap (#362); the running
     // sum only grows by bounded operands.

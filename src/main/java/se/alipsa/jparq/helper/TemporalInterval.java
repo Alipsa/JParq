@@ -31,6 +31,8 @@ import java.util.regex.Pattern;
 public final class TemporalInterval implements Comparable<TemporalInterval> {
 
   private static final ZoneId UTC = ZoneId.of("UTC");
+  private static final long NANOS_PER_SECOND = 1_000_000_000L;
+  private static final long NANOS_PER_DAY = 86_400L * NANOS_PER_SECOND;
   private static final Map<String, BiFunction<String, Integer, TemporalInterval>> UNIT_PARSERS = createUnitParsers();
   private static final Set<String> UNSUPPORTED_UNITS = Set.of("week", "weeks", "quarter", "quarters", "millisecond",
       "milliseconds", "microsecond", "microseconds");
@@ -610,6 +612,41 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
   public TemporalInterval negate() {
     return new TemporalInterval(period.negated(), duration.negated(), temporalDifference, qualifier,
         fractionalPrecision);
+  }
+
+  /**
+   * Divides this interval by a positive count, as {@code AVG} over interval
+   * values does. The calendar component is divided into whole months and the day
+   * and time components into nanoseconds, each quotient truncated toward zero;
+   * the field range is retained and the fractional-second precision follows the
+   * quotient's own digits.
+   *
+   * @param divisor
+   *          the positive count
+   * @return the divided interval
+   * @throws IllegalArgumentException
+   *           if the divisor is not positive
+   * @throws ArithmeticException
+   *           if the month count or the second count of the quotient cannot be
+   *           represented
+   */
+  public TemporalInterval dividedBy(long divisor) {
+    if (divisor <= 0) {
+      throw new IllegalArgumentException("Interval divisor must be positive: " + divisor);
+    }
+    long months = period.toTotalMonths() / divisor;
+    long years = months / 12;
+    if (years > Integer.MAX_VALUE || years < Integer.MIN_VALUE) {
+      throw new ArithmeticException("Interval month count out of range");
+    }
+    BigDecimal totalNanos = BigDecimal.valueOf(period.getDays()).multiply(BigDecimal.valueOf(NANOS_PER_DAY))
+        .add(BigDecimal.valueOf(duration.getSeconds()).multiply(BigDecimal.valueOf(NANOS_PER_SECOND)))
+        .add(BigDecimal.valueOf(duration.getNano()));
+    BigDecimal averageNanos = totalNanos.divide(BigDecimal.valueOf(divisor), 0, RoundingMode.DOWN);
+    BigInteger[] quotient = averageNanos.toBigIntegerExact().divideAndRemainder(BigInteger.valueOf(NANOS_PER_SECOND));
+    Duration resultDuration = Duration.ofSeconds(quotient[0].longValueExact(), quotient[1].intValueExact());
+    return new TemporalInterval(Period.of((int) years, (int) (months % 12), 0), resultDuration, temporalDifference,
+        qualifier, durationPrecision(resultDuration));
   }
 
   /**
