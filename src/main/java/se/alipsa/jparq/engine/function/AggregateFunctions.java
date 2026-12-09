@@ -2858,18 +2858,17 @@ public final class AggregateFunctions {
     }
 
     /**
-     * Folds one INTERVAL operand into the running sum of a SUM or AVG aggregate
-     * (#365), classifying an overflow of the interval components.
+     * Materializes an exact interval total and classifies result overflow.
      *
-     * @param running
-     *          the interval sum so far, or null for the first operand
-     * @param interval
-     *          the operand, not null
-     * @return the combined interval
+     * @param total
+     *          accumulated interval components
+     * @param divisor
+     *          one for SUM or the operand count for AVG
+     * @return the sum or average
      */
-    TemporalInterval foldInterval(TemporalInterval running, TemporalInterval interval) {
+    TemporalInterval intervalResult(TemporalInterval.Accumulator total, long divisor) {
       try {
-        return running == null ? interval : running.plus(interval);
+        return total.result(divisor);
       } catch (ArithmeticException overflow) {
         throw SqlExceptions.numericRangeFailure(spec.type() + " over INTERVAL values overflows the interval range");
       }
@@ -2879,11 +2878,10 @@ public final class AggregateFunctions {
      * Rejects an operand that mixes the interval and non-interval domains of one
      * SUM or AVG aggregate (#365).
      *
-     * @throws IllegalArgumentException
-     *           carrying SQLState 42000
+     * @return the exception carrying SQLState 42000
      */
-    void rejectMixedOperandDomain() {
-      throw syntaxFailure(spec.type() + " cannot mix INTERVAL operands with other operand types");
+    IllegalArgumentException rejectMixedOperandDomain() {
+      return syntaxFailure(spec.type() + " cannot mix INTERVAL operands with other operand types");
     }
   }
 
@@ -2964,7 +2962,7 @@ public final class AggregateFunctions {
   private static final class SumAccumulator extends AggregateAccumulator {
     private BigDecimal sum = BigDecimal.ZERO;
     private final NonFiniteSum nonFinite = new NonFiniteSum();
-    private TemporalInterval intervalSum;
+    private TemporalInterval.Accumulator intervalSum;
     private boolean seenValue = false;
 
     SumAccumulator(AggregateSpec spec) {
@@ -2979,15 +2977,18 @@ public final class AggregateFunctions {
       }
       if (value instanceof TemporalInterval interval) {
         if (observedType != null && observedType != TemporalInterval.class) {
-          rejectMixedOperandDomain();
+          throw rejectMixedOperandDomain();
         }
         trackType(value);
-        intervalSum = foldInterval(intervalSum, interval);
+        if (intervalSum == null) {
+          intervalSum = new TemporalInterval.Accumulator();
+        }
+        intervalSum.add(interval);
         seenValue = true;
         return;
       }
       if (intervalSum != null) {
-        rejectMixedOperandDomain();
+        throw rejectMixedOperandDomain();
       }
       trackType(value);
       if (!nonFinite.add(value)) {
@@ -3004,7 +3005,7 @@ public final class AggregateFunctions {
         return null;
       }
       if (intervalSum != null) {
-        return intervalSum;
+        return intervalResult(intervalSum, 1);
       }
       Double nonFiniteSum = nonFinite.result();
       if (nonFiniteSum != null) {
@@ -3049,7 +3050,7 @@ public final class AggregateFunctions {
   private static final class AvgAccumulator extends AggregateAccumulator {
     private BigDecimal sum = BigDecimal.ZERO;
     private final NonFiniteSum nonFinite = new NonFiniteSum();
-    private TemporalInterval intervalSum;
+    private TemporalInterval.Accumulator intervalSum;
     private long count = 0L;
 
     AvgAccumulator(AggregateSpec spec) {
@@ -3064,15 +3065,18 @@ public final class AggregateFunctions {
       }
       if (value instanceof TemporalInterval interval) {
         if (observedType != null && observedType != TemporalInterval.class) {
-          rejectMixedOperandDomain();
+          throw rejectMixedOperandDomain();
         }
         trackType(value);
-        intervalSum = foldInterval(intervalSum, interval);
+        if (intervalSum == null) {
+          intervalSum = new TemporalInterval.Accumulator();
+        }
+        intervalSum.add(interval);
         count++;
         return;
       }
       if (intervalSum != null) {
-        rejectMixedOperandDomain();
+        throw rejectMixedOperandDomain();
       }
       trackType(value);
       if (!nonFinite.add(value)) {
@@ -3089,11 +3093,7 @@ public final class AggregateFunctions {
         return null;
       }
       if (intervalSum != null) {
-        try {
-          return intervalSum.dividedBy(count);
-        } catch (ArithmeticException overflow) {
-          throw SqlExceptions.numericRangeFailure("AVG over INTERVAL values overflows the interval range");
-        }
+        return intervalResult(intervalSum, count);
       }
       Double nonFiniteSum = nonFinite.result();
       if (nonFiniteSum != null) {

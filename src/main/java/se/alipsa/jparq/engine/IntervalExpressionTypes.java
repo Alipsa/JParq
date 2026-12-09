@@ -83,10 +83,7 @@ public final class IntervalExpressionTypes {
 
   /**
    * Resolves a common interval field range and precision without evaluating rows.
-   * SUM and AVG resolve their argument's declaration; an AVG declaration is
-   * marked with {@link IntervalType#implicitPrecision} because dividing the
-   * summed interval by the row count can need more fractional digits than the
-   * argument declaration carries.
+   * SUM, AVG, and AVERAGE retain their argument's field range and precision.
    *
    * @param expression
    *          expression to inspect
@@ -139,14 +136,8 @@ public final class IntervalExpressionTypes {
       if (List.of("MIN", "MAX").contains(name)) {
         return resolve(function.getParameters().getFirst(), columns, subqueries);
       }
-      if (List.of("SUM", "AVG").contains(name)) {
-        Schema declared = resolve(function.getParameters().getFirst(), columns, subqueries);
-        if (declared != null && "AVG".equals(name)) {
-          // AVG divides the summed interval by the row count, which can need
-          // more fractional digits than the operand declaration carries.
-          return IntervalType.implicitPrecision(copyWithProps(declared));
-        }
-        return declared;
+      if (List.of("SUM", "AVG", "AVERAGE").contains(name)) {
+        return resolve(function.getParameters().getFirst(), columns, subqueries);
       }
     }
     if (value instanceof IntervalExpression literal) {

@@ -136,8 +136,8 @@ class IntervalAggregateTest {
   }
 
   /**
-   * Sums and averages temporal differences exactly, truncating the average at
-   * nanosecond precision, and groups the results.
+   * Sums temporal differences and averages them at the operand precision,
+   * including grouped results.
    *
    * @throws Exception
    *           if query execution fails
@@ -147,14 +147,13 @@ class IntervalAggregateTest {
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
         var statement = connection.createStatement()) {
       assertInterval(statement, "SELECT SUM(ts2 - ts1) FROM small", Duration.ofDays(3).plusMillis(1), "3 00:00:00.001");
-      assertInterval(statement, "SELECT AVG(ts2 - ts1) FROM small", Duration.ofDays(1).plusNanos(333333),
-          "1 00:00:00.000333333");
+      assertInterval(statement, "SELECT AVG(ts2 - ts1) FROM small", Duration.ofDays(1), "1 00:00:00.000");
       try (var result = statement
           .executeQuery("SELECT grp, SUM(ts2 - ts1) AS s, AVG(ts2 - ts1) AS a FROM small GROUP BY grp ORDER BY grp")) {
         assertTrue(result.next());
         assertEquals(0, result.getInt(1));
         assertEquals("1 00:00:00.001", result.getString(2));
-        assertEquals("0 12:00:00.0005", result.getString(3));
+        assertEquals("0 12:00:00.000", result.getString(3));
         assertTrue(result.next());
         assertEquals(1, result.getInt(1));
         assertEquals("2 00:00:00.000", result.getString(2));
@@ -289,8 +288,8 @@ class IntervalAggregateTest {
   }
 
   /**
-   * Classifies an interval fold that exceeds the interval component range as a
-   * numeric range failure, for both SUM and AVG (#365).
+   * Classifies final sums that exceed the calendar or duration component range as
+   * numeric range failures (#365).
    *
    * @throws Exception
    *           if query execution fails
@@ -299,8 +298,8 @@ class IntervalAggregateTest {
   void classifiesIntervalFoldOverflow() throws Exception {
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
         var statement = connection.createStatement()) {
-      for (String sql : List.of("SELECT SUM(INTERVAL '999999999' DAY) FROM small",
-          "SELECT AVG(INTERVAL '999999999' DAY) FROM small")) {
+      for (String sql : List.of("SELECT SUM(INTERVAL '2147483647' YEAR) FROM small",
+          "SELECT SUM(INTERVAL '2500000000000000' HOUR) FROM small")) {
         var failure = assertThrows(SQLDataException.class, () -> {
           try (var result = statement.executeQuery(sql)) {
             assertTrue(result.next(), sql);
@@ -309,6 +308,105 @@ class IntervalAggregateTest {
         }, sql);
         assertEquals("22003", failure.getSQLState(), sql);
         assertTrue(failure.getMessage().contains("overflows the interval range"), failure::getMessage);
+      }
+    }
+  }
+
+  /**
+   * Checks that uneven averages contain only fields their declaration can show.
+   *
+   * @param unit
+   *          the interval qualifier
+   * @param first
+   *          first literal value
+   * @param second
+   *          second literal value
+   * @param expected
+   *          truncated average text
+   * @throws Exception
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "DAY,1,2,1", "HOUR,1,2,1", "MINUTE,1,2,1", "YEAR,1,2,1", "DAY,-1,0,0", "DAY TO HOUR,0 01,0 02,0 01",
+      "HOUR TO MINUTE,0:01,0:02,0:01", "'SECOND(2,3)',0.001,0.000,0.000", "'SECOND(2,3)',-0.001,0.000,0.000"
+  })
+  void truncatesUnevenAverages(String unit, String first, String second, String expected) throws Exception {
+    String average = "AVG(x)";
+    String from = " FROM (VALUES (INTERVAL '" + first + "' " + unit + "), (INTERVAL '" + second + "' " + unit
+        + ")) t(x)";
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement();
+        var result = statement
+            .executeQuery("SELECT " + average + ", " + average + " = INTERVAL '" + expected + "' " + unit + from)) {
+      assertTrue(result.next());
+      TemporalInterval value = result.getObject(1, TemporalInterval.class);
+      TemporalInterval literal = TemporalInterval.parse(expected, unit.startsWith("SECOND") ? "SECOND" : unit,
+          unit.startsWith("SECOND") ? 3 : null);
+      assertEquals(literal.period().toTotalMonths(), value.period().toTotalMonths());
+      assertEquals(literal.toDuration(), value.toDuration());
+      assertEquals(expected, result.getString(1));
+      assertTrue(result.getBoolean(2));
+      assertEquals(literal.fractionalPrecision(), value.fractionalPrecision());
+      assertEquals(literal.qualifier(), value.qualifier());
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Retains interval metadata for the AVG alias even when no rows contribute.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void retainsEmptyAverageAliasMetadata() throws Exception {
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      for (String suffix : List.of(" WHERE id > 99", " WHERE id > 99 GROUP BY grp", " WHERE id = 3")) {
+        try (var result = statement.executeQuery("SELECT AVERAGE(ts2 - ts1) FROM small" + suffix)) {
+          assertEquals(Types.OTHER, result.getMetaData().getColumnType(1));
+          assertEquals("INTERVAL", result.getMetaData().getColumnTypeName(1));
+          assertEquals(TemporalInterval.class.getName(), result.getMetaData().getColumnClassName(1));
+          if (!suffix.contains("GROUP BY")) {
+            assertTrue(result.next());
+            assertNull(result.getObject(1));
+          }
+          assertFalse(result.next());
+        }
+      }
+    }
+  }
+
+  /**
+   * Uses exact totals so cancellation and large averages succeed in either order.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void accumulatesIntervalsWithoutIntermediateOverflow() throws Exception {
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      for (String unit : List.of("DAY", "YEAR", "HOUR")) {
+        String amount = "HOUR".equals(unit) ? "2500000000000000" : "1500000000";
+        for (String middle : List.of(amount, "-" + amount)) {
+          String last = middle.startsWith("-") ? amount : "-" + amount;
+          String from = " FROM (VALUES (INTERVAL '" + amount + "' " + unit + "), (INTERVAL '" + middle + "' " + unit
+              + "), (INTERVAL '" + last + "' " + unit + ")) t(x)";
+          try (var result = statement.executeQuery("SELECT SUM(x), AVG(x)" + from)) {
+            assertTrue(result.next());
+            assertEquals(amount, result.getString(1));
+            assertEquals(new java.math.BigInteger(amount).divide(java.math.BigInteger.valueOf(3)).toString(),
+                result.getString(2));
+            assertFalse(result.next());
+          }
+        }
+        try (var result = statement.executeQuery("SELECT AVG(INTERVAL '" + amount + "' " + unit + ") FROM small")) {
+          assertTrue(result.next());
+          assertEquals(amount, result.getString(1));
+          assertFalse(result.next());
+        }
       }
     }
   }

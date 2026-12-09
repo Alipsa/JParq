@@ -205,6 +205,27 @@ class TemporalIntervalTest {
     assertTrue(sum.compareTo(right) > 0);
   }
 
+  /** Verifies division truncation, provenance, and invalid count handling. */
+  @Test
+  void dividesWithinDeclaredFields() {
+    for (String unit : java.util.List.of("YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND")) {
+      TemporalInterval divided = TemporalInterval.parse("3", unit).dividedBy(2);
+      assertEquals("1", divided.toString());
+      assertEquals(TemporalInterval.parse("1", unit).toDuration(), divided.toDuration());
+      assertEquals("0", TemporalInterval.parse("-1", unit).dividedBy(2).toString());
+    }
+    TemporalInterval fraction = TemporalInterval.parse("0.001", "SECOND", 3).dividedBy(2);
+    assertEquals(Duration.ZERO, fraction.duration());
+    assertEquals(3, fraction.fractionalPrecision());
+    TemporalInterval difference = TemporalInterval.between(LocalTime.NOON, LocalTime.of(12, 0, 3));
+    assertTrue(difference.dividedBy(2).isTemporalDifference());
+    assertThrows(IllegalArgumentException.class, () -> difference.dividedBy(0));
+    assertThrows(IllegalArgumentException.class, () -> difference.dividedBy(-1));
+    assertNull(new TemporalInterval.Accumulator().result(1));
+    TemporalInterval overflowing = TemporalInterval.of(Period.ofDays(1), Duration.ofSeconds(Long.MAX_VALUE));
+    assertThrows(ArithmeticException.class, () -> overflowing.dividedBy(1));
+  }
+
   @Test
   void convertsBetweenTemporalTypes() {
     TemporalInterval fromDates = TemporalInterval.between(LocalDate.of(2020, 1, 1), LocalDate.of(2020, 1, 3));

@@ -616,10 +616,8 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
 
   /**
    * Divides this interval by a positive count, as {@code AVG} over interval
-   * values does. The calendar component is divided into whole months and the day
-   * and time components into nanoseconds, each quotient truncated toward zero;
-   * the field range is retained and the fractional-second precision follows the
-   * quotient's own digits.
+   * values does. Quotients are truncated toward zero to the last declared field
+   * and the retained fractional-second precision.
    *
    * @param divisor
    *          the positive count
@@ -627,26 +625,82 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
    * @throws IllegalArgumentException
    *           if the divisor is not positive
    * @throws ArithmeticException
-   *           if the month count or the second count of the quotient cannot be
-   *           represented
+   *           if the second count of the quotient cannot be represented
    */
   public TemporalInterval dividedBy(long divisor) {
-    if (divisor <= 0) {
-      throw new IllegalArgumentException("Interval divisor must be positive: " + divisor);
+    Accumulator accumulator = new Accumulator();
+    accumulator.add(this);
+    return accumulator.result(divisor);
+  }
+
+  /**
+   * Accumulates exact interval totals, checking component ranges only on output.
+   */
+  public static final class Accumulator {
+    private BigInteger months = BigInteger.ZERO;
+    private BigInteger nanos = BigInteger.ZERO;
+    private IntervalQualifier qualifier;
+    private int precision;
+    private boolean temporalDifference;
+
+    /** Creates an empty interval accumulator. */
+    public Accumulator() {
+      // Totals start at zero; the first operand supplies the field range.
     }
-    long months = period.toTotalMonths() / divisor;
-    long years = months / 12;
-    if (years > Integer.MAX_VALUE || years < Integer.MIN_VALUE) {
-      throw new ArithmeticException("Interval month count out of range");
+
+    /**
+     * Adds an interval without narrowing intermediate totals.
+     *
+     * @param interval
+     *          the non-null operand
+     */
+    public void add(TemporalInterval interval) {
+      months = months.add(BigInteger.valueOf(interval.period.toTotalMonths()));
+      nanos = nanos.add(BigInteger.valueOf(interval.period.getDays()).multiply(BigInteger.valueOf(NANOS_PER_DAY)))
+          .add(BigInteger.valueOf(interval.duration.getSeconds()).multiply(BigInteger.valueOf(NANOS_PER_SECOND)))
+          .add(BigInteger.valueOf(interval.duration.getNano()));
+      qualifier = qualifier == null ? interval.qualifier : qualifier.common(interval.qualifier);
+      precision = Math.max(precision, interval.fractionalPrecision);
+      temporalDifference |= interval.temporalDifference;
     }
-    BigDecimal totalNanos = BigDecimal.valueOf(period.getDays()).multiply(BigDecimal.valueOf(NANOS_PER_DAY))
-        .add(BigDecimal.valueOf(duration.getSeconds()).multiply(BigDecimal.valueOf(NANOS_PER_SECOND)))
-        .add(BigDecimal.valueOf(duration.getNano()));
-    BigDecimal averageNanos = totalNanos.divide(BigDecimal.valueOf(divisor), 0, RoundingMode.DOWN);
-    BigInteger[] quotient = averageNanos.toBigIntegerExact().divideAndRemainder(BigInteger.valueOf(NANOS_PER_SECOND));
-    Duration resultDuration = Duration.ofSeconds(quotient[0].longValueExact(), quotient[1].intValueExact());
-    return new TemporalInterval(Period.of((int) years, (int) (months % 12), 0), resultDuration, temporalDifference,
-        qualifier, durationPrecision(resultDuration));
+
+    /**
+     * Produces a sum or average, truncating toward zero to the retained type.
+     *
+     * @param divisor
+     *          one for SUM, or the positive non-null operand count for AVG
+     * @return the interval result, or null if no operands were added
+     * @throws IllegalArgumentException
+     *           if the divisor is not positive
+     * @throws ArithmeticException
+     *           if the result's year or second count cannot be represented
+     */
+    public TemporalInterval result(long divisor) {
+      if (divisor <= 0) {
+        throw new IllegalArgumentException("Interval divisor must be positive: " + divisor);
+      }
+      if (qualifier == null) {
+        return null;
+      }
+      BigInteger count = BigInteger.valueOf(divisor);
+      BigInteger averageMonths = months.divide(count);
+      if (qualifier == IntervalQualifier.YEAR) {
+        averageMonths = averageMonths.divide(BigInteger.valueOf(12)).multiply(BigInteger.valueOf(12));
+      }
+      long unitNanos = switch (qualifier.trailing()) {
+        case 2 -> NANOS_PER_DAY;
+        case 3 -> 3_600L * NANOS_PER_SECOND;
+        case 4 -> 60L * NANOS_PER_SECOND;
+        default -> BigInteger.TEN.pow(9 - precision).longValueExact();
+      };
+      BigInteger unit = BigInteger.valueOf(unitNanos);
+      BigInteger averageNanos = nanos.divide(count.multiply(unit)).multiply(unit);
+      BigInteger[] seconds = averageNanos.divideAndRemainder(BigInteger.valueOf(NANOS_PER_SECOND));
+      Duration resultDuration = Duration.ofSeconds(seconds[0].longValueExact(), seconds[1].intValueExact());
+      BigInteger[] calendar = averageMonths.divideAndRemainder(BigInteger.valueOf(12));
+      return new TemporalInterval(Period.of(calendar[0].intValueExact(), calendar[1].intValueExact(), 0),
+          resultDuration, temporalDifference, qualifier, precision);
+    }
   }
 
   /**
