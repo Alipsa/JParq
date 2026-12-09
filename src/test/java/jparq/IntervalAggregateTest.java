@@ -389,7 +389,11 @@ class IntervalAggregateTest {
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
         var statement = connection.createStatement()) {
       for (String unit : List.of("DAY", "YEAR", "HOUR")) {
-        String amount = "HOUR".equals(unit) ? "2500000000000000" : "1500000000";
+        String amount = switch (unit) {
+          case "HOUR" -> "8000000000000";
+          case "YEAR" -> "900000000";
+          default -> "1500000000";
+        };
         for (String middle : List.of(amount, "-" + amount)) {
           String last = middle.startsWith("-") ? amount : "-" + amount;
           String from = " FROM (VALUES (INTERVAL '" + amount + "' " + unit + "), (INTERVAL '" + middle + "' " + unit
@@ -407,6 +411,78 @@ class IntervalAggregateTest {
           assertEquals(amount, result.getString(1));
           assertFalse(result.next());
         }
+      }
+    }
+  }
+
+  /**
+   * Keeps day-leading aggregate components and extraction consistent with
+   * literals.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void retainsCalendarDaysInAggregateResults() throws Exception {
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      for (String aggregate : List.of("SUM", "AVG")) {
+        String literal = "INTERVAL '1' DAY + INTERVAL '12' HOUR";
+        String source = "SUM".equals(aggregate)
+            ? "(VALUES (INTERVAL '1' DAY), (INTERVAL '12' HOUR)) t(x)"
+            : "(VALUES (INTERVAL '1 00' DAY TO HOUR), (INTERVAL '2 00' DAY TO HOUR)) t(x)";
+        String sql = "SELECT " + aggregate + "(x), EXTRACT(HOUR FROM " + aggregate + "(x)), EXTRACT(HOUR FROM "
+            + literal + ") FROM " + source;
+        try (var result = statement.executeQuery(sql)) {
+          assertTrue(result.next());
+          TemporalInterval expected = TemporalInterval.parse("1", "DAY").plus(TemporalInterval.parse("12", "HOUR"));
+          TemporalInterval actual = result.getObject(1, TemporalInterval.class);
+          assertEquals(expected.period(), actual.period());
+          assertEquals(expected.duration(), actual.duration());
+          assertEquals("1 12", result.getString(1));
+          assertEquals(12, result.getInt(2));
+          assertEquals(result.getInt(3), result.getInt(2));
+          assertFalse(result.next());
+        }
+      }
+      try (var result = statement.executeQuery("SELECT SUM(INTERVAL '1' DAY),"
+          + " EXTRACT(HOUR FROM SUM(INTERVAL '1' DAY)), EXTRACT(HOUR FROM INTERVAL '4' DAY) FROM small")) {
+        assertTrue(result.next());
+        assertEquals(java.time.Period.ofDays(4), result.getObject(1, TemporalInterval.class).period());
+        assertEquals(0, result.getInt(2));
+        assertEquals(result.getInt(3), result.getInt(2));
+      }
+    }
+  }
+
+  /**
+   * Rejects results outside the epoch comparison range before SELECT or HAVING
+   * can turn a failed comparison into NULL or a missing group.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void rejectsAggregateResultsOutsideComparisonRange() throws Exception {
+    try (var connection = openMtcars(true, true); var statement = connection.createStatement()) {
+      for (String sql : List.of(
+          "SELECT SUM(INTERVAL '999999999' DAY) > INTERVAL '1' DAY FROM mtcars a CROSS JOIN mtcars b",
+          "SELECT 1 FROM mtcars a CROSS JOIN mtcars b HAVING SUM(INTERVAL '999999999' DAY) > INTERVAL '1' DAY",
+          "SELECT SUM(INTERVAL '-999999999' DAY) FROM mtcars a CROSS JOIN mtcars b",
+          "SELECT AVG(INTERVAL '2500000000000000' HOUR) FROM mtcars")) {
+        var failure = assertThrows(SQLDataException.class, () -> {
+          try (var result = statement.executeQuery(sql)) {
+            assertTrue(result.next(), sql);
+            result.getObject(1);
+          }
+        }, sql);
+        assertEquals("22003", failure.getSQLState(), sql);
+        assertTrue(failure.getMessage().contains("overflows the interval range"), failure::getMessage);
+      }
+      try (var result = statement.executeQuery("SELECT SUM(INTERVAL '999999999' DAY) > INTERVAL '1' DAY FROM mtcars")) {
+        assertTrue(result.next());
+        assertTrue(result.getBoolean(1));
+        assertFalse(result.wasNull());
       }
     }
   }

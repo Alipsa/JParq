@@ -3,6 +3,7 @@ package se.alipsa.jparq.helper;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -615,9 +616,10 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
   }
 
   /**
-   * Divides this interval by a positive count, as {@code AVG} over interval
-   * values does. Quotients are truncated toward zero to the last declared field
-   * and the retained fractional-second precision.
+   * Convenience wrapper around {@link Accumulator} that divides this interval by
+   * a positive count. Aggregates use the accumulator directly. Quotients are
+   * truncated toward zero to the last declared field and the retained
+   * fractional-second precision.
    *
    * @param divisor
    *          the positive count
@@ -625,7 +627,7 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
    * @throws IllegalArgumentException
    *           if the divisor is not positive
    * @throws ArithmeticException
-   *           if the second count of the quotient cannot be represented
+   *           if the quotient exceeds the component or epoch comparison range
    */
   public TemporalInterval dividedBy(long divisor) {
     Accumulator accumulator = new Accumulator();
@@ -666,6 +668,9 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
 
     /**
      * Produces a sum or average, truncating toward zero to the retained type.
+     * Day-leading and mixed results keep whole days in the calendar component when
+     * they fit its integer field. Results must fit the epoch comparison range used
+     * by {@link TemporalInterval#toDuration()}.
      *
      * @param divisor
      *          one for SUM, or the positive non-null operand count for AVG
@@ -673,7 +678,7 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
      * @throws IllegalArgumentException
      *           if the divisor is not positive
      * @throws ArithmeticException
-     *           if the result's year or second count cannot be represented
+     *           if the result exceeds the component or epoch comparison range
      */
     public TemporalInterval result(long divisor) {
       if (divisor <= 0) {
@@ -695,11 +700,28 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
       };
       BigInteger unit = BigInteger.valueOf(unitNanos);
       BigInteger averageNanos = nanos.divide(count.multiply(unit)).multiply(unit);
+      int days = 0;
+      if (qualifier.leading() == IntervalQualifier.DAY.leading() || qualifier == IntervalQualifier.MIXED) {
+        BigInteger[] dayParts = averageNanos.divideAndRemainder(BigInteger.valueOf(NANOS_PER_DAY));
+        if (dayParts[0].bitLength() <= 31) {
+          days = dayParts[0].intValueExact();
+          averageNanos = dayParts[1];
+        }
+      }
       BigInteger[] seconds = averageNanos.divideAndRemainder(BigInteger.valueOf(NANOS_PER_SECOND));
       Duration resultDuration = Duration.ofSeconds(seconds[0].longValueExact(), seconds[1].intValueExact());
       BigInteger[] calendar = averageMonths.divideAndRemainder(BigInteger.valueOf(12));
-      return new TemporalInterval(Period.of(calendar[0].intValueExact(), calendar[1].intValueExact(), 0),
-          resultDuration, temporalDifference, qualifier, precision);
+      TemporalInterval result = new TemporalInterval(
+          Period.of(calendar[0].intValueExact(), calendar[1].intValueExact(), days), resultDuration, temporalDifference,
+          qualifier, precision);
+      try {
+        result.toDuration();
+      } catch (DateTimeException outOfRange) {
+        ArithmeticException overflow = new ArithmeticException("Interval result exceeds the epoch comparison range");
+        overflow.initCause(outOfRange);
+        throw overflow;
+      }
+      return result;
     }
   }
 

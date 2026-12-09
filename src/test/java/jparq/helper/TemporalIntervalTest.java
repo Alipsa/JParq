@@ -226,6 +226,51 @@ class TemporalIntervalTest {
     assertThrows(ArithmeticException.class, () -> overflowing.dividedBy(1));
   }
 
+  /** Preserves calendar days without splitting hour-leading intervals. */
+  @Test
+  void retainsAggregateDayComponents() {
+    for (String value : java.util.List.of("1 12", "-1 12")) {
+      TemporalInterval interval = TemporalInterval.parse(value, "DAY TO HOUR");
+      String sign = value.startsWith("-") ? "-" : "";
+      TemporalInterval expected = TemporalInterval.parse(sign + "1", "DAY")
+          .plus(TemporalInterval.parse(sign + "12", "HOUR"));
+      assertEquals(expected, interval.dividedBy(1));
+    }
+    TemporalInterval mixed = TemporalInterval.of(Period.of(1, 2, 3), Duration.ofHours(12));
+    assertEquals(mixed, mixed.dividedBy(1));
+    TemporalInterval hours = TemporalInterval.parse("36", "HOUR").dividedBy(1);
+    assertEquals(Period.ZERO, hours.period());
+    assertEquals(Duration.ofHours(36), hours.duration());
+    TemporalInterval.Accumulator days = new TemporalInterval.Accumulator();
+    days.add(TemporalInterval.parse("1500000000", "DAY"));
+    days.add(TemporalInterval.parse("1500000000", "DAY"));
+    assertEquals(Period.ZERO, days.result(1).period());
+    assertEquals(Duration.ofDays(3_000_000_000L), days.result(1).toDuration());
+  }
+
+  /**
+   * Checks final epoch boundaries while allowing arbitrarily large cancellation.
+   */
+  @Test
+  void checksAggregateComparisonRangeAfterCancellation() {
+    for (LocalDate boundary : java.util.List.of(LocalDate.MIN, LocalDate.MAX)) {
+      TemporalInterval.Accumulator total = new TemporalInterval.Accumulator();
+      long days = boundary.toEpochDay();
+      total.add(TemporalInterval.of(Period.ZERO, Duration.ofDays(days)));
+      assertEquals(Duration.ofDays(days), total.result(1).toDuration());
+      total.add(TemporalInterval.parse(days < 0 ? "-1" : "1", "DAY"));
+      assertThrows(ArithmeticException.class, () -> total.result(1));
+    }
+    TemporalInterval.Accumulator total = new TemporalInterval.Accumulator();
+    TemporalInterval large = TemporalInterval.of(Period.ZERO, Duration.ofSeconds(Long.MAX_VALUE));
+    total.add(large);
+    total.add(large);
+    total.add(large.negate());
+    total.add(large.negate());
+    total.add(TemporalInterval.parse("1", "HOUR"));
+    assertEquals(Duration.ofHours(1), total.result(1).toDuration());
+  }
+
   @Test
   void convertsBetweenTemporalTypes() {
     TemporalInterval fromDates = TemporalInterval.between(LocalDate.of(2020, 1, 1), LocalDate.of(2020, 1, 3));
