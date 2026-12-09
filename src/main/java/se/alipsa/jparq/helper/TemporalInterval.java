@@ -703,6 +703,8 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
       int days = 0;
       if (qualifier.leading() == IntervalQualifier.DAY.leading() || qualifier == IntervalQualifier.MIXED) {
         BigInteger[] dayParts = averageNanos.divideAndRemainder(BigInteger.valueOf(NANOS_PER_DAY));
+        // Larger day counts stay in Duration; EXTRACT must account for those days
+        // (#678).
         if (dayParts[0].bitLength() <= 31) {
           days = dayParts[0].intValueExact();
           averageNanos = dayParts[1];

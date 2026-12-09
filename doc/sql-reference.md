@@ -989,7 +989,8 @@ with SQLState `22008` because their era cannot round-trip through JDBC.
   months. Totals are accumulated exactly, so cancellation and large averages do not overflow
   intermediate components. Mixing interval and non-interval operands within one aggregate raises `42000`,
   and a final result that exceeds the component or epoch comparison range raises `22003`. Day-leading
-  results store whole days in the calendar component when they fit its integer field, matching interval literals.
+  results store whole days in the calendar component when they fit its integer field, matching single-field
+  DAY literals and interval addition.
   Window `SUM`/`AVG` over intervals remain unsupported (`0A000`,
   [#676](https://github.com/Alipsa/JParq/issues/676)).
 - Intervals keep their types through derived tables, CTEs, `VALUES`, `UNNEST`, `LATERAL` inputs, set operations,
