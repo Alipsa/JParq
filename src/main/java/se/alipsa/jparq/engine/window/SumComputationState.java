@@ -3,6 +3,8 @@ package se.alipsa.jparq.engine.window;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import se.alipsa.jparq.engine.NumericCasts;
+import se.alipsa.jparq.engine.SqlExceptions;
+import se.alipsa.jparq.helper.TemporalInterval;
 
 final class SumComputationState {
   private BigDecimal sum = BigDecimal.ZERO;
@@ -12,6 +14,9 @@ final class SumComputationState {
   void add(Object value) {
     if (value == null) {
       return;
+    }
+    if (value instanceof TemporalInterval) {
+      throw SqlExceptions.unsupportedFeature("SUM window functions over INTERVAL values are not supported");
     }
     if (!seenValue) {
       seenValue = true;

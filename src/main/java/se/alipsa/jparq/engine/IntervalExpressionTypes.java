@@ -83,6 +83,7 @@ public final class IntervalExpressionTypes {
 
   /**
    * Resolves a common interval field range and precision without evaluating rows.
+   * SUM, AVG, and AVERAGE retain their argument's field range and precision.
    *
    * @param expression
    *          expression to inspect
@@ -133,6 +134,9 @@ public final class IntervalExpressionTypes {
         return commonBranches(function.getParameters(), columns, subqueries);
       }
       if (List.of("MIN", "MAX").contains(name)) {
+        return resolve(function.getParameters().getFirst(), columns, subqueries);
+      }
+      if (List.of("SUM", "AVG", "AVERAGE").contains(name)) {
         return resolve(function.getParameters().getFirst(), columns, subqueries);
       }
     }

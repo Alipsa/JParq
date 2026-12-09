@@ -781,9 +781,12 @@ JDBC types for arithmetic are derived before rows are read, including through de
   `22003` when converted for floating-point arithmetic. Unsupported operand types for unary signs and binary
   arithmetic raise `42000`; `BOOLEAN` operands are rejected rather than coerced, so convert them with `CAST` first.
   Non-window aggregates `SUM` and `AVG` apply the same operand rules to their arguments; window forms follow a
-  separate path ([#666](https://github.com/Alipsa/JParq/issues/666)). `INTERVAL` arguments raise
-  `SQLFeatureNotSupportedException` with SQLState `0A000` because interval sums and averages are not implemented
-  yet ([#365](https://github.com/Alipsa/JParq/issues/365)).
+  separate path ([#666](https://github.com/Alipsa/JParq/issues/666)). `SUM` and `AVG` over `INTERVAL` arguments
+  fold and divide intervals and return an interval
+  ([#365](https://github.com/Alipsa/JParq/issues/365)); mixing `INTERVAL` with other operand types within one
+  aggregate raises `42000`, and a final result that overflows the interval range raises `22003`.
+  Window `SUM`/`AVG` over `INTERVAL` still raises `SQLFeatureNotSupportedException` with SQLState `0A000`
+  ([#676](https://github.com/Alipsa/JParq/issues/676)).
 
 ### Numeric casts
 
@@ -978,6 +981,18 @@ with SQLState `22008` because their era cannot round-trip through JDBC.
 - Parentheses, `CASE`, `COALESCE`, `NULLIF`, aggregates, navigation window functions, and scalar subqueries keep
   interval metadata even for empty inputs or all-NULL results. Datetime operands in those expressions also keep
   their declared type and precision when used in subtraction.
+- Non-window `SUM` and `AVG` over intervals fold the operands and return an interval: `AVG` divides the summed
+  calendar months and day/time nanoseconds by the row count, truncating toward zero to the last declared
+  field and the operand's fractional-second precision
+  ([#365](https://github.com/Alipsa/JParq/issues/365)). For example, `AVG` of `INTERVAL '1' DAY` over 32 rows is
+  `1`, and the average of `INTERVAL '1' YEAR` and three `INTERVAL '13' MONTH` values is `1-00`, twelve whole
+  months. Totals are accumulated exactly, so cancellation and large averages do not overflow
+  intermediate components. Mixing interval and non-interval operands within one aggregate raises `42000`,
+  and a final result that exceeds the component or epoch comparison range raises `22003`. Day-leading
+  results store whole days in the calendar component when they fit its integer field, matching single-field
+  DAY literals and interval addition.
+  Window `SUM`/`AVG` over intervals remain unsupported (`0A000`,
+  [#676](https://github.com/Alipsa/JParq/issues/676)).
 - Intervals keep their types through derived tables, CTEs, `VALUES`, `UNNEST`, `LATERAL` inputs, set operations,
   and scalar or predicate subqueries. Comparisons with intervals and `EXTRACT` work after materialization.
 - Implicit conversion of intervals to text is an error; see [implicit conversion](#character-and-binary-types).
@@ -1207,3 +1222,4 @@ These are known gaps relative to the SQL standard or expected behavior. Each is 
 | Quoted mixed-case physical Parquet columns fail to bind | [#479](https://github.com/Alipsa/JParq/issues/479) |
 | Equivalent correlation names are not rejected throughout the FROM clause | [#482](https://github.com/Alipsa/JParq/issues/482) |
 | Recursive CTEs expose no numeric declaration, so they cannot combine in `CASE` and `DISTINCT` numeric branches | [#565](https://github.com/Alipsa/JParq/issues/565) |
+| Window `SUM`/`AVG` over `INTERVAL` values is unsupported (`0A000`) | [#676](https://github.com/Alipsa/JParq/issues/676) |
