@@ -7,8 +7,12 @@
   and keep DISTINCT and ALL aggregate state independent. COUNT(ALL expression) now retains its operand and
   excludes NULL values in ordinary and window aggregates. Reject COUNT(DISTINCT *), star arguments to non-COUNT
   ordinary and window aggregates, UNIQUE modifiers, and ORDER BY inside ordinary aggregate calls during
-  preparation with SQLState 42000. Require a constant literal or bound parameter separator for STRING_AGG,
-  rejecting row-dependent and other separator expressions with SQLState 42000.
+  preparation with SQLState 42000.
+
+- **Behavior change:** STRING_AGG separators must now be character string literals, NULL, or parameters bound
+  to character strings or NULL. Reject numeric, date, and binary literals, row-dependent separators, and other
+  expressions with SQLState 42000. Previously accepted constant expressions such as CHR(10), CAST(', ' AS VARCHAR),
+  concatenation, and signed numbers are also rejected.
 
 - **Behavior change:** MIN and MAX now report the argument's declared type, class, and decimal bounds
   regardless of row count instead of OTHER or value-inferred bounds, so set operations consistently

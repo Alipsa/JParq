@@ -301,11 +301,11 @@ class DistinctAggregateTest {
   }
 
   /**
-   * Rejects row-dependent separators even for duplicates and empty inputs.
+   * Rejects non-character literals and separator expressions, including
+   * constants.
    *
    * @param sql
-   *          aggregate with a separator expression instead of a literal or
-   *          parameter
+   *          aggregate with an invalid separator literal or expression
    * @throws Exception
    *           if JDBC setup fails
    */
@@ -314,14 +314,18 @@ class DistinctAggregateTest {
       "SELECT STRING_AGG(DISTINCT x, sep) FROM (VALUES ('a',';'), ('a','/'), ('b','|')) t(x,sep)",
       "SELECT STRING_AGG(x, sep) FROM (VALUES ('a',';'), ('b','|')) t(x,sep)",
       "SELECT STRING_AGG(DISTINCT x, sep) FROM (VALUES ('a',';'), ('a','/')) t(x,sep) WHERE 1 = 0",
-      "SELECT STRING_AGG(DISTINCT CAST(cyl AS VARCHAR), CAST(gear AS VARCHAR)) FROM mtcars"
+      "SELECT STRING_AGG(DISTINCT CAST(cyl AS VARCHAR), CAST(gear AS VARCHAR)) FROM mtcars",
+      "SELECT STRING_AGG(model, CHR(10)) FROM mtcars", "SELECT STRING_AGG(model, CAST(', ' AS VARCHAR)) FROM mtcars",
+      "SELECT STRING_AGG(model, ', ' || '') FROM mtcars", "SELECT STRING_AGG(model, -1) FROM mtcars",
+      "SELECT STRING_AGG(model, 1) FROM mtcars", "SELECT STRING_AGG(model, DATE '2020-01-01') FROM mtcars",
+      "SELECT STRING_AGG(model, X'2C') FROM mtcars"
   })
-  void rejectsNonconstantSeparators(String sql) throws Exception {
+  void rejectsInvalidSeparators(String sql) throws Exception {
     try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
       var failure = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql));
       assertEquals("42000", failure.getSQLState());
       assertTrue(failure.getMessage().contains("STRING_AGG"));
-      assertTrue(failure.getMessage().contains("constant"));
+      assertTrue(failure.getMessage().contains("character string literal"));
       var executionFailure = assertThrows(SQLSyntaxErrorException.class, () -> statement.executeQuery(sql));
       assertEquals("42000", executionFailure.getSQLState());
     }
@@ -334,7 +338,7 @@ class DistinctAggregateTest {
    *           if JDBC execution fails
    */
   @Test
-  void supportsConstantSeparators() throws Exception {
+  void supportsCharacterAndNullSeparators() throws Exception {
     try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
       for (String separator : new String[]{
           "NULL", "''", "('')"
@@ -349,16 +353,33 @@ class DistinctAggregateTest {
       try (var prepared = connection
           .prepareStatement("SELECT STRING_AGG(DISTINCT x, ?) FROM (VALUES ('a'), ('a'), ('b')) t(x)")) {
         for (String separator : new String[]{
-            ",", "|"
+            ",", "|", null
         }) {
           prepared.setString(1, separator);
           try (var result = prepared.executeQuery()) {
             assertTrue(result.next());
-            assertEquals("a" + separator + "b", result.getString(1));
+            assertEquals("a" + (separator == null ? "" : separator) + "b", result.getString(1));
             assertFalse(result.next());
           }
         }
       }
+    }
+  }
+
+  /**
+   * Applies the character-only rule after a numeric parameter has been bound.
+   *
+   * @throws Exception
+   *           if JDBC setup fails
+   */
+  @Test
+  void rejectsNoncharacterSeparatorParameter() throws Exception {
+    try (var connection = DriverManager.getConnection(jdbcUrl);
+        var prepared = connection.prepareStatement("SELECT STRING_AGG(model, ?) FROM mtcars")) {
+      prepared.setInt(1, 1);
+      var failure = assertThrows(SQLSyntaxErrorException.class, prepared::executeQuery);
+      assertEquals("42000", failure.getSQLState());
+      assertTrue(failure.getMessage().contains("character string literal"));
     }
   }
 

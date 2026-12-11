@@ -550,9 +550,11 @@ unique non-NULL value once. Duplicate elimination applies to the evaluated expre
 aggregate and group, including grouping sets. NULL operands are ignored; empty inputs return zero for `COUNT`
 and NULL for the other aggregates. Omitting the modifier or using `ALL` includes duplicate values.
 `COUNT(DISTINCT *)` is invalid and raises SQLState `42000`; supply an expression instead.
-For `STRING_AGG(DISTINCT expr, separator)`, uniqueness applies to the value expression. The separator must
-be a constant literal (including NULL or an empty string) or a bound parameter; row-dependent separators and
-other separator expressions are rejected during preparation with SQLState `42000`. NULL means no separator.
+For `STRING_AGG(DISTINCT expr, separator)`, uniqueness applies to the value expression. For both `ALL` and
+`DISTINCT`, the separator must be a character string literal (including an empty string), NULL, or a parameter
+bound to a character string or NULL. Other literals and expressions, including constant expressions such as
+`CHR(10)`, `CAST(', ' AS VARCHAR)`, and `', ' || ''`, are rejected with SQLState `42000` during preparation
+(or execution after parameter binding). NULL means no separator.
 `ORDER BY` inside ordinary aggregate calls is rejected with SQLState `42000` until ordered aggregation is supported
 ([#682](https://github.com/Alipsa/JParq/issues/682)). `UNIQUE` modifiers are rejected with SQLState `42000`; use `DISTINCT`.
 Star arguments for ordinary and window aggregates other than `COUNT` are rejected during preparation with

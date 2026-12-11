@@ -1104,10 +1104,10 @@ public final class AggregateFunctions {
           throw new IllegalArgumentException("STRING_AGG requires two arguments (value, separator)");
         }
         Expression separator = unwrap(args.get(1));
-        if (!LiteralConverter.isLiteral(separator) && !(separator instanceof JdbcParameter)
-            && !(separator instanceof JdbcNamedParameter)) {
-          throw syntaxFailure(
-              "STRING_AGG requires a constant literal or parameter separator: " + SqlExceptions.describe(func));
+        if (!(separator instanceof StringValue) && !(separator instanceof NullValue)
+            && !(separator instanceof JdbcParameter) && !(separator instanceof JdbcNamedParameter)) {
+          throw syntaxFailure("STRING_AGG separator must be a character string literal, NULL, or a parameter: "
+              + SqlExceptions.describe(func));
         }
       } else if (args.size() != 1) {
         throw new IllegalArgumentException("Only single-argument aggregate functions are supported");
