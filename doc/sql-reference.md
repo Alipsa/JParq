@@ -542,6 +542,17 @@ SELECT a FROM employees e(a, b, c);                                 -- Parquet t
   the `NaN` and the infinities of their operands through as IEEE results, the way double arithmetic does. A sum of
   finite values that is not finite raises `SQLDataException` with SQLState `22003`.
 
+### DISTINCT aggregate operands
+
+Ordinary `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, and `STRING_AGG` accept `DISTINCT` before the value expression.
+For example, `COUNT(DISTINCT cyl)` counts unique non-NULL cylinder values, and `SUM(DISTINCT cyl)` sums each
+unique non-NULL value once. Duplicate elimination applies to the evaluated expression independently for each
+aggregate and group, including grouping sets. NULL operands are ignored; empty inputs return zero for `COUNT`
+and NULL for the other aggregates. Omitting the modifier or using `ALL` includes duplicate values.
+`COUNT(DISTINCT *)` is invalid and raises SQLState `42000`; supply an expression instead.
+For `STRING_AGG(DISTINCT expr, separator)`, uniqueness applies to the value expression.
+Window aggregates with `OVER` retain their existing restrictions on `DISTINCT`.
+
 ### DISTINCT and row limits on grouped results
 
 - Grouped and global aggregate queries apply `DISTINCT` to their projected result tuples, and apply `OFFSET`,
