@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.sql.SQLSyntaxErrorException;
@@ -376,10 +377,14 @@ class DistinctAggregateTest {
   void rejectsNoncharacterSeparatorParameter() throws Exception {
     try (var connection = DriverManager.getConnection(jdbcUrl);
         var prepared = connection.prepareStatement("SELECT STRING_AGG(model, ?) FROM mtcars")) {
-      prepared.setInt(1, 1);
-      var failure = assertThrows(SQLSyntaxErrorException.class, prepared::executeQuery);
-      assertEquals("42000", failure.getSQLState());
-      assertTrue(failure.getMessage().contains("character string literal"));
+      for (Number separator : new Number[]{
+          1, new BigDecimal("1.5")
+      }) {
+        prepared.setObject(1, separator);
+        var failure = assertThrows(SQLSyntaxErrorException.class, prepared::executeQuery);
+        assertEquals("42000", failure.getSQLState());
+        assertTrue(failure.getMessage().contains("parameter bound to a character string or NULL"));
+      }
     }
   }
 
