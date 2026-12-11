@@ -113,27 +113,6 @@ public final class IntervalCasts {
     }
   }
 
-  /**
-   * Parses character input or converts a compatible interval to the target
-   * fields.
-   *
-   * @param cast
-   *          interval CAST declaration
-   * @param value
-   *          evaluated source, possibly null
-   * @return interval value, or null for SQL NULL
-   * @throws IllegalArgumentException
-   *           carrying SQLState 22007 for invalid text, 22003 for overflow, or
-   *           42000 for an incompatible source type
-   */
-  public static TemporalInterval convert(CastExpression cast, Object value) {
-    Converter converter = compile(cast);
-    if (converter == null) {
-      throw SqlExceptions.syntaxFailure("An INTERVAL converter requires an INTERVAL target");
-    }
-    return converter.convert(value);
-  }
-
   /** Immutable interval conversion rules, compiled once per CAST expression. */
   public static final class Converter {
     private final Schema declaration;
@@ -186,14 +165,14 @@ public final class IntervalCasts {
         return result;
       } catch (ArithmeticException | DateTimeException failure) {
         String state = failure instanceof ArithmeticException ? "22003" : "22007";
-        throw new IllegalArgumentException("Invalid INTERVAL CAST value",
-            new SQLDataException("Invalid INTERVAL CAST value: " + failure.getMessage(), state, failure));
+        String message = "Invalid INTERVAL CAST value: " + failure.getMessage();
+        throw new IllegalArgumentException(message, new SQLDataException(message, state, failure));
       } catch (IllegalArgumentException failure) {
         if (failure.getCause() instanceof SQLException) {
           throw failure;
         }
-        throw new IllegalArgumentException("Invalid INTERVAL CAST value",
-            new SQLDataException("Invalid INTERVAL CAST value: " + failure.getMessage(), "22007", failure));
+        String message = "Invalid INTERVAL CAST value: " + failure.getMessage();
+        throw new IllegalArgumentException(message, new SQLDataException(message, "22007", failure));
       }
     }
 
@@ -258,7 +237,8 @@ public final class IntervalCasts {
       if (failure.getCause() instanceof SQLException sql && "22003".equals(sql.getSQLState())) {
         throw failure;
       }
-      throw new IllegalArgumentException("Invalid interval literal in character input: " + failure.getMessage());
+      throw new IllegalArgumentException("Invalid interval literal in character input: " + failure.getMessage(),
+          failure);
     }
   }
 

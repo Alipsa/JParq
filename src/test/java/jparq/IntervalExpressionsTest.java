@@ -10,7 +10,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.sql.DriverManager;
+import java.sql.SQLDataException;
 import java.sql.SQLException;
+import java.sql.SQLSyntaxErrorException;
 import java.sql.Types;
 import java.time.Duration;
 import org.apache.avro.Schema;
@@ -205,6 +207,59 @@ class IntervalExpressionsTest {
   })
   void rejectsMalformedFullLiterals(String input) throws Exception {
     assertState("22", "CAST('" + input.replace("'", "''") + "' AS INTERVAL DAY)");
+  }
+
+  /**
+   * Renders the CAST error context and its reason once at the JDBC boundary.
+   *
+   * @param expression
+   *          invalid CAST expression
+   * @param state
+   *          expected data exception SQLState
+   * @param reason
+   *          expected diagnostic detail
+   * @throws Exception
+   *           if connection setup fails
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "CAST('oops' AS INTERVAL DAY) | 22007 | Invalid character interval format",
+      "CAST(model AS INTERVAL DAY) FROM (VALUES ('oops')) t(model) | 22007 | Invalid character interval format",
+      "CAST('100' AS INTERVAL DAY) | 22003 | leading field exceeds its declared precision",
+      "CAST('1 24:00:00' AS INTERVAL DAY TO SECOND) | 22007 | 24:00:00",
+      "CAST('INTERVAL ''1'' DAY(2,3)' AS INTERVAL DAY) | 22007 | Fractional seconds precision"
+  })
+  void castErrorsRenderContextOnce(String expression, String state, String reason) throws Exception {
+    SQLDataException failure = assertThrows(SQLDataException.class, () -> queryText(expression));
+    assertEquals(state, failure.getSQLState());
+    String message = failure.getMessage();
+    String context = "Invalid INTERVAL CAST value";
+    assertTrue(message.contains(context), message);
+    assertEquals(message.indexOf(context), message.lastIndexOf(context), message);
+    assertTrue(message.contains(reason), message);
+    String detail = message.substring(message.indexOf(context));
+    assertEquals(detail.indexOf(reason), detail.lastIndexOf(reason), message);
+  }
+
+  /**
+   * Keeps the literal parser's original failure while reporting invalid character
+   * input as a data exception rather than the parser's syntax exception.
+   *
+   * @throws Exception
+   *           if connection setup fails
+   */
+  @Test
+  void invalidCharacterLiteralRetainsOriginalCause() throws Exception {
+    SQLDataException failure = assertThrows(SQLDataException.class,
+        () -> queryText("CAST('INTERVAL ''1'' DAY(2,3)' AS INTERVAL DAY)"));
+    assertEquals("22007", failure.getSQLState());
+    Throwable original = failure;
+    while (original != null && !(original instanceof SQLSyntaxErrorException)) {
+      original = original.getCause();
+    }
+    SQLSyntaxErrorException parserFailure = assertInstanceOf(SQLSyntaxErrorException.class, original);
+    assertEquals("42000", parserFailure.getSQLState());
+    assertTrue(parserFailure.getMessage().contains("only allowed on a SECOND field"));
   }
 
   /**
