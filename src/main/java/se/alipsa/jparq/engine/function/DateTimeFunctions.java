@@ -49,6 +49,7 @@ import net.sf.jsqlparser.expression.TimestampValue;
 import net.sf.jsqlparser.statement.create.table.ColDataType;
 import se.alipsa.jparq.engine.BooleanCasts;
 import se.alipsa.jparq.engine.DecimalCasts;
+import se.alipsa.jparq.engine.IntervalCasts;
 import se.alipsa.jparq.engine.NumericCastTarget;
 import se.alipsa.jparq.engine.NumericCasts;
 import se.alipsa.jparq.engine.ScalarExpressionSchemas;
@@ -1155,8 +1156,9 @@ public final class DateTimeFunctions {
         && DecimalCasts.isDecimalType(cast.getColDataType().getDataType())) {
       return castToBigDecimal(cast, value);
     }
-    if (cast != null && se.alipsa.jparq.engine.IntervalCasts.schema(cast) != null) {
-      return se.alipsa.jparq.engine.IntervalCasts.convert(cast, value);
+    IntervalCasts.Converter interval = cast == null ? null : IntervalCasts.compile(cast);
+    if (interval != null) {
+      return interval.convert(value);
     }
     if (cast == null || value == null) {
       return value;

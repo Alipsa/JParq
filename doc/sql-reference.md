@@ -993,10 +993,13 @@ with SQLState `22008` because their era cannot round-trip through JDBC.
 - `interval * numeric`, `numeric * interval`, and `interval / numeric` return intervals with the operand's
   fields and fractional precision. Results truncate toward zero at the last declared field. For example,
   `INTERVAL '5' DAY / 2` returns `2 DAY`, and `INTERVAL '1.000' SECOND / 3` returns `0.333 SECOND`.
-  Division by zero raises `22012`; overflow raises `22003`.
+  Division by zero raises `22012`; overflow, non-finite numeric operands, and numeric exponents beyond the
+  supported exact-decimal arithmetic bound raise `22003` before scaling runs.
 - `CAST(character_string AS INTERVAL qualifier)` parses character input into a `TemporalInterval`.
   For example, `CAST('1 02:03:04.5' AS INTERVAL DAY TO SECOND(3))` returns `1 02:03:04.500`.
-  Invalid text raises `22007`; values outside the target range or leading precision raise `22003`.
+  Character input may also contain a full interval literal, such as `INTERVAL '1' DAY`; a quoted character
+  literal alone is invalid. Invalid text raises `22007`; values outside the target range or leading precision
+  raise `22003`. Row evaluation reuses the CAST's compiled target fields and precision.
   CAST defaults to two leading digits and six fractional-second digits. Explicit fractional precision truncates
   excess digits. Casting compatible interval values changes the declared fields and truncates omitted fields.
   CAST retains interval metadata for NULLs and empty inputs.

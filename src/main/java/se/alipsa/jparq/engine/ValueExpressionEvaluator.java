@@ -87,6 +87,7 @@ public final class ValueExpressionEvaluator {
   private final Map<Expression, Optional<Schema>> intervalTypes = new IdentityHashMap<>();
   private final Map<Expression, Optional<Schema>> valueSchemas = new IdentityHashMap<>();
   private final Map<CastExpression, Optional<DateTimeFunctions.BinaryCast>> binaryCasts = new IdentityHashMap<>();
+  private final Map<CastExpression, Optional<IntervalCasts.Converter>> intervalCasts = new IdentityHashMap<>();
   private final Map<TranscodingFunction, CastExpression> convertCasts = new IdentityHashMap<>();
   private final Map<String, String> caseInsensitiveIndex;
   private final Schema schema;
@@ -691,8 +692,8 @@ public final class ValueExpressionEvaluator {
   }
 
   /**
-   * Converts a current row value using cached binary rules or the ordinary CAST
-   * path.
+   * Converts a current row value using cached interval or binary rules or the
+   * ordinary CAST path.
    *
    * @param cast
    *          stable CAST expression
@@ -703,6 +704,11 @@ public final class ValueExpressionEvaluator {
    *           if the conversion is invalid
    */
   private Object evaluateCast(CastExpression cast, Object value) {
+    IntervalCasts.Converter interval = intervalCasts
+        .computeIfAbsent(cast, shape -> Optional.ofNullable(IntervalCasts.compile(shape))).orElse(null);
+    if (interval != null) {
+      return interval.convert(value);
+    }
     DateTimeFunctions.BinaryCast binary = binaryCasts
         .computeIfAbsent(cast, shape -> Optional.ofNullable(DateTimeFunctions.compileBinaryCast(shape))).orElse(null);
     return binary == null ? DateTimeFunctions.castLiteral(cast, value) : binary.convert(value);
@@ -1389,7 +1395,7 @@ public final class ValueExpressionEvaluator {
    *           carrying SQLState 22012 for a zero divisor or 22003 for overflow
    */
   private static TemporalInterval scaleInterval(TemporalInterval interval, Number number, boolean divide) {
-    BigDecimal operand = NumericCasts.toBigDecimal(number);
+    BigDecimal operand = NumericCasts.toBoundedDecimal(NumericCasts.toNumericOperand(number));
     if (divide && operand.signum() == 0) {
       throw new IllegalArgumentException("Division by zero in INTERVAL arithmetic",
           new SQLDataException("Division by zero in INTERVAL arithmetic", "22012"));

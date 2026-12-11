@@ -1,5 +1,6 @@
 package se.alipsa.jparq.helper;
 
+import java.sql.SQLSyntaxErrorException;
 import java.util.Locale;
 
 /** SQL interval field ranges retained for text output and arithmetic. */
@@ -77,7 +78,7 @@ public enum IntervalQualifier {
     boolean incompatible = this == MIXED || other == MIXED ? this != other : (trailing < 2) != (other.trailing < 2);
     if (incompatible) {
       String message = "Incompatible INTERVAL families: " + this + " and " + other;
-      throw new IllegalArgumentException(message, new java.sql.SQLSyntaxErrorException(message, "42000"));
+      throw new IllegalArgumentException(message, new SQLSyntaxErrorException(message, "42000"));
     }
   }
 

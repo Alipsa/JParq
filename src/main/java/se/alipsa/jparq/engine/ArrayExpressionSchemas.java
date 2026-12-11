@@ -432,6 +432,7 @@ public final class ArrayExpressionSchemas {
       return left == null ? right : left;
     }
     if (IntervalType.matches(left) && IntervalType.matches(right)) {
+      IntervalType.qualifier(left).requireCompatible(IntervalType.qualifier(right));
       return IntervalType.common(left, right);
     }
     if (left.getType() == Schema.Type.RECORD && right.getType() == Schema.Type.RECORD) {

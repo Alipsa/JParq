@@ -6,7 +6,10 @@
   with SQLState 42000, including typed NULLs and empty inputs. Support interval multiplication by numeric values
   in either order and interval division by numeric values, retaining fields and precision and truncating toward
   zero. Report zero divisors as 22012 and overflow as 22003. Parse character-to-INTERVAL CAST values and retain
-  their interval types through prepared statements, CTEs, and empty results. Fixes #367.
+  their interval types through prepared statements, CTEs, and empty results. Accept full interval literals in
+  character CAST input, reuse compiled CAST targets across rows, bound numeric scaling exponents, classify
+  non-finite scaling operands as 22003, and reject incompatible interval families in ARRAY declarations.
+  Fixes #367.
 
 - Support DISTINCT operands for ordinary COUNT, SUM, AVG, MIN, MAX, and STRING_AGG, including grouped queries,
   grouping sets, HAVING, and ORDER BY (#366). Ignore NULL operands, compare structured values by content,
