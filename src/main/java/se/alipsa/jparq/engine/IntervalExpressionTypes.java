@@ -7,6 +7,7 @@ import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import net.sf.jsqlparser.expression.AnalyticExpression;
+import net.sf.jsqlparser.expression.BinaryExpression;
 import net.sf.jsqlparser.expression.CaseExpression;
 import net.sf.jsqlparser.expression.CastExpression;
 import net.sf.jsqlparser.expression.DateTimeLiteralExpression;
@@ -19,6 +20,8 @@ import net.sf.jsqlparser.expression.TimeKeyExpression;
 import net.sf.jsqlparser.expression.TimeValue;
 import net.sf.jsqlparser.expression.TimestampValue;
 import net.sf.jsqlparser.expression.operators.arithmetic.Addition;
+import net.sf.jsqlparser.expression.operators.arithmetic.Division;
+import net.sf.jsqlparser.expression.operators.arithmetic.Multiplication;
 import net.sf.jsqlparser.expression.operators.arithmetic.Subtraction;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.statement.select.ParenthesedSelect;
@@ -147,6 +150,14 @@ public final class IntervalExpressionTypes {
       TemporalInterval interval = DateTimeFunctions.toInterval(literal);
       return IntervalType.schema(interval.qualifier(), interval.fractionalPrecision());
     }
+    if (value instanceof CastExpression cast) {
+      return IntervalCasts.schema(cast);
+    }
+    if (value instanceof BinaryExpression binary && (value instanceof Multiplication || value instanceof Division)) {
+      Schema first = resolve(binary.getLeftExpression(), columns, subqueries);
+      Schema second = resolve(binary.getRightExpression(), columns, subqueries);
+      return first != null ? first : value instanceof Multiplication ? second : null;
+    }
     if (value instanceof Column column) {
       Schema schema = columns.apply(column);
       return IntervalType.matches(schema) ? JdbcTypeMapper.nonNullSchema(schema) : null;
@@ -174,6 +185,42 @@ public final class IntervalExpressionTypes {
       return arithmetic(addition.getLeftExpression(), addition.getRightExpression(), columns, subqueries);
     }
     return null;
+  }
+
+  /**
+   * Rejects incompatible interval arithmetic declarations before row evaluation.
+   *
+   * @param binary
+   *          arithmetic or other binary expression
+   * @param sources
+   *          scoped operand schema resolver
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 for incompatible operand declarations
+   */
+  public static void validateArithmetic(BinaryExpression binary, Function<Expression, Schema> sources) {
+    Operation operation = NumericExpressionTypes.operation(binary);
+    if (operation == null) {
+      return;
+    }
+    Schema left = sources.apply(binary.getLeftExpression());
+    Schema right = sources.apply(binary.getRightExpression());
+    boolean first = IntervalType.matches(left);
+    boolean second = IntervalType.matches(right);
+    if (!first && !second) {
+      return;
+    }
+    if (operation == Operation.ADD || operation == Operation.SUB) {
+      if (first && second) {
+        IntervalType.qualifier(left).requireCompatible(IntervalType.qualifier(right));
+      }
+      return;
+    }
+    Schema numeric = first ? right : left;
+    if (operation == Operation.MOD || first && second || operation == Operation.DIV && second || numeric != null
+        && numeric.getType() != Schema.Type.NULL && NumericExpressionTypes.numeric(numeric) == null) {
+      throw SqlExceptions
+          .syntaxFailure("INTERVAL arithmetic requires interval * numeric, numeric * interval, or interval / numeric");
+    }
   }
 
   /**
@@ -272,13 +319,20 @@ public final class IntervalExpressionTypes {
    *          input declarations
    * @param subqueries
    *          scalar declarations
-   * @return common interval declaration, or null for incompatible operands
+   * @return common interval declaration, or null when either operand is not an
+   *         interval
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 for incompatible interval families
    */
   private static Schema arithmetic(Expression left, Expression right, Function<Column, Schema> columns,
       Function<Select, Schema> subqueries) {
     Schema first = resolve(left, columns, subqueries);
     Schema second = resolve(right, columns, subqueries);
-    return first == null || second == null ? null : IntervalType.common(first, second);
+    if (first != null && second != null) {
+      IntervalType.qualifier(first).requireCompatible(IntervalType.qualifier(second));
+      return IntervalType.common(first, second);
+    }
+    return null;
   }
 
   /**

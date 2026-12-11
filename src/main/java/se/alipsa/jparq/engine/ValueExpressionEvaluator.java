@@ -1347,6 +1347,13 @@ public final class ValueExpressionEvaluator {
         return temporal;
       }
     }
+    if ((op == Operation.MUL || op == Operation.DIV) && leftVal instanceof TemporalInterval interval
+        && rightVal instanceof Number number) {
+      return scaleInterval(interval, number, op == Operation.DIV);
+    }
+    if (op == Operation.MUL && leftVal instanceof Number number && rightVal instanceof TemporalInterval interval) {
+      return scaleInterval(interval, number, false);
+    }
     if (DateTimeFunctions.isTemporal(leftVal) || DateTimeFunctions.isTemporal(rightVal)
         || leftVal instanceof TemporalInterval || rightVal instanceof TemporalInterval) {
       String operator = switch (op) {
@@ -1366,6 +1373,33 @@ public final class ValueExpressionEvaluator {
     NumericType rightType = numericType(right);
     NumericType resultType = leftType == null || rightType == null ? null : leftType.arithmetic(rightType, op);
     return AggregateFunctions.calculate(leftVal, rightVal, op, resultType);
+  }
+
+  /**
+   * Applies numeric interval scaling while preserving JDBC data error states.
+   *
+   * @param interval
+   *          the interval operand
+   * @param number
+   *          numeric multiplier or divisor
+   * @param divide
+   *          whether to divide rather than multiply
+   * @return the scaled interval
+   * @throws IllegalArgumentException
+   *           carrying SQLState 22012 for a zero divisor or 22003 for overflow
+   */
+  private static TemporalInterval scaleInterval(TemporalInterval interval, Number number, boolean divide) {
+    BigDecimal operand = NumericCasts.toBigDecimal(number);
+    if (divide && operand.signum() == 0) {
+      throw new IllegalArgumentException("Division by zero in INTERVAL arithmetic",
+          new SQLDataException("Division by zero in INTERVAL arithmetic", "22012"));
+    }
+    try {
+      return divide ? interval.dividedBy(operand) : interval.multipliedBy(operand);
+    } catch (ArithmeticException failure) {
+      throw new IllegalArgumentException("INTERVAL arithmetic overflow",
+          new SQLDataException("INTERVAL arithmetic overflow", "22003", failure));
+    }
   }
 
   /**

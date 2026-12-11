@@ -104,6 +104,7 @@ public final class SqlComparisons {
       return Long.compare(((Date) l).getTime(), ((Date) r).getTime());
     }
     if (l instanceof TemporalInterval li && r instanceof TemporalInterval ri) {
+      li.qualifier().requireCompatible(ri.qualifier());
       return li.compareTo(ri);
     }
     if (l instanceof Number && r instanceof TemporalInterval || l instanceof TemporalInterval && r instanceof Number) {
