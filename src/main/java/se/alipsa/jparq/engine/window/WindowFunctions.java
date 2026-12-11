@@ -649,6 +649,11 @@ public final class WindowFunctions {
     if (!WINDOW_ONLY_FUNCTION_NAMES.contains(upper) && !AGGREGATE_WINDOW_FUNCTION_NAMES.contains(upper)) {
       throw SqlExceptions.syntaxFailure("Unsupported window function: " + name);
     }
+    if (AGGREGATE_WINDOW_FUNCTION_NAMES.contains(upper) && !"COUNT".equals(upper)
+        && analytic.getExpression() instanceof AllColumns) {
+      throw SqlExceptions
+          .syntaxFailure("Star is only valid as the sole argument of COUNT: " + SqlExceptions.describe(analytic));
+    }
     if ((analytic.isDistinct() || analytic.isUnique()) && !"COUNT".equalsIgnoreCase(name)) {
       throw new IllegalArgumentException(
           name + " does not support DISTINCT or UNIQUE modifiers: " + SqlExceptions.describe(analytic));

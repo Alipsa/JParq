@@ -1093,7 +1093,7 @@ public final class AggregateFunctions {
     } else {
       args = parameters(func);
       if (args.stream().anyMatch(AllColumns.class::isInstance)) {
-        throw syntaxFailure("Star arguments are only valid for COUNT: " + SqlExceptions.describe(func));
+        throw syntaxFailure("Star is only valid as the sole argument of COUNT: " + SqlExceptions.describe(func));
       }
       if (args.isEmpty()) {
         throw new IllegalArgumentException(
@@ -1102,6 +1102,12 @@ public final class AggregateFunctions {
       if (type == AggregateType.STRING_AGG) {
         if (args.size() != 2) {
           throw new IllegalArgumentException("STRING_AGG requires two arguments (value, separator)");
+        }
+        Expression separator = unwrap(args.get(1));
+        if (!LiteralConverter.isLiteral(separator) && !(separator instanceof JdbcParameter)
+            && !(separator instanceof JdbcNamedParameter)) {
+          throw syntaxFailure(
+              "STRING_AGG requires a constant literal or parameter separator: " + SqlExceptions.describe(func));
         }
       } else if (args.size() != 1) {
         throw new IllegalArgumentException("Only single-argument aggregate functions are supported");

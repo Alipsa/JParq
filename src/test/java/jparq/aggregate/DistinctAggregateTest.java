@@ -301,22 +301,106 @@ class DistinctAggregateTest {
   }
 
   /**
-   * Uses the last non-NULL separator among rows contributing first occurrences.
-   * Duplicate rows cannot change the separator used for the entire result.
+   * Rejects row-dependent separators even for duplicates and empty inputs.
+   *
+   * @param sql
+   *          aggregate with a separator expression instead of a literal or
+   *          parameter
+   * @throws Exception
+   *           if JDBC setup fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT STRING_AGG(DISTINCT x, sep) FROM (VALUES ('a',';'), ('a','/'), ('b','|')) t(x,sep)",
+      "SELECT STRING_AGG(x, sep) FROM (VALUES ('a',';'), ('b','|')) t(x,sep)",
+      "SELECT STRING_AGG(DISTINCT x, sep) FROM (VALUES ('a',';'), ('a','/')) t(x,sep) WHERE 1 = 0",
+      "SELECT STRING_AGG(DISTINCT CAST(cyl AS VARCHAR), CAST(gear AS VARCHAR)) FROM mtcars"
+  })
+  void rejectsNonconstantSeparators(String sql) throws Exception {
+    try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
+      var failure = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql));
+      assertEquals("42000", failure.getSQLState());
+      assertTrue(failure.getMessage().contains("STRING_AGG"));
+      assertTrue(failure.getMessage().contains("constant"));
+      var executionFailure = assertThrows(SQLSyntaxErrorException.class, () -> statement.executeQuery(sql));
+      assertEquals("42000", executionFailure.getSQLState());
+    }
+  }
+
+  /**
+   * Keeps literal NULL and empty separators and parameterized separator reuse.
    *
    * @throws Exception
    *           if JDBC execution fails
    */
   @Test
-  void keepsSeparatorFromContributingRows() throws Exception {
-    String sql = "SELECT STRING_AGG(DISTINCT x, sep) FROM "
-        + "(VALUES ('a',';'), ('a','/'), ('b','|'), ('b','!'), ('c',NULL)) t(x,sep)";
-    try (var connection = DriverManager.getConnection(jdbcUrl);
-        var statement = connection.createStatement();
-        var result = statement.executeQuery(sql)) {
-      assertTrue(result.next());
-      assertEquals("a|b|c", result.getString(1));
-      assertFalse(result.next());
+  void supportsConstantSeparators() throws Exception {
+    try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
+      for (String separator : new String[]{
+          "NULL", "''", "('')"
+      }) {
+        try (var result = statement
+            .executeQuery("SELECT STRING_AGG(DISTINCT x, " + separator + ") FROM (VALUES ('a'), ('a'), ('b')) t(x)")) {
+          assertTrue(result.next());
+          assertEquals("ab", result.getString(1));
+          assertFalse(result.next());
+        }
+      }
+      try (var prepared = connection
+          .prepareStatement("SELECT STRING_AGG(DISTINCT x, ?) FROM (VALUES ('a'), ('a'), ('b')) t(x)")) {
+        for (String separator : new String[]{
+            ",", "|"
+        }) {
+          prepared.setString(1, separator);
+          try (var result = prepared.executeQuery()) {
+            assertTrue(result.next());
+            assertEquals("a" + separator + "b", result.getString(1));
+            assertFalse(result.next());
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Rejects invalid window stars before execution, naming the aggregate.
+   *
+   * @param function
+   *          window aggregate function
+   * @param argument
+   *          plain or qualified star argument
+   * @throws Exception
+   *           if JDBC setup fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "SUM,*", "AVG,*", "MIN,t.*", "MAX,t.*"
+  })
+  void rejectsWindowStarArguments(String function, String argument) throws Exception {
+    String sql = "SELECT " + function + "(" + argument + ") OVER () FROM (VALUES (1), (2)) t(x)";
+    try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
+      var failure = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql));
+      assertEquals("42000", failure.getSQLState());
+      assertTrue(failure.getMessage().contains(function));
+      assertTrue(failure.getMessage().contains("sole argument of COUNT"));
+      var executionFailure = assertThrows(SQLSyntaxErrorException.class, () -> statement.executeQuery(sql));
+      assertEquals("42000", executionFailure.getSQLState());
+    }
+  }
+
+  /**
+   * Explains why a star cannot follow another operand even for COUNT itself.
+   *
+   * @throws Exception
+   *           if JDBC setup fails
+   */
+  @Test
+  void explainsCountWithMultipleStarArguments() throws Exception {
+    try (var connection = DriverManager.getConnection(jdbcUrl)) {
+      var failure = assertThrows(SQLSyntaxErrorException.class,
+          () -> connection.prepareStatement("SELECT COUNT(x, *) FROM (VALUES (1)) t(x)"));
+      assertEquals("42000", failure.getSQLState());
+      assertTrue(failure.getMessage().contains("sole argument of COUNT"));
     }
   }
 
