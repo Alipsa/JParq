@@ -64,7 +64,8 @@ public final class ScalarExpressionSchemas {
   public static Schema resolve(Expression expression, Predicate<String> columns) {
     CastExpression cast = CastExpressions.asCast(expression, columns);
     if (cast != null && cast.getColDataType() != null) {
-      return declaredSchema(cast.getColDataType().getDataType());
+      Schema interval = IntervalCasts.schema(cast);
+      return interval == null ? declaredSchema(cast.getColDataType().getDataType()) : interval;
     }
     Schema nativeTimestamp = nativeTimestampConditional(expression);
     if (nativeTimestamp != null) {
@@ -227,7 +228,8 @@ public final class ScalarExpressionSchemas {
   }
 
   /**
-   * Rejects a known binary/nonbinary comparison independently of returned rows.
+   * Rejects incompatible binary or interval-family comparisons independently of
+   * rows.
    *
    * @param left
    *          left operand
@@ -250,10 +252,13 @@ public final class ScalarExpressionSchemas {
    * @param second
    *          right operand schema, possibly unknown
    * @throws IllegalArgumentException
-   *           if known binary and nonbinary operands are mixed, carrying SQLState
-   *           42000
+   *           if binary and nonbinary operands or interval families are mixed,
+   *           carrying SQLState 42000
    */
   public static void validateBinaryComparison(Schema first, Schema second) {
+    if (IntervalType.matches(first) && IntervalType.matches(second)) {
+      IntervalType.qualifier(first).requireCompatible(IntervalType.qualifier(second));
+    }
     int leftType = JdbcTypeMapper.mapSchemaToJdbcType(first);
     int rightType = JdbcTypeMapper.mapSchemaToJdbcType(second);
     boolean leftBinary = JdbcTypeMapper.isBinaryType(leftType);

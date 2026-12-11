@@ -207,6 +207,10 @@ public final class ArrayExpressionSchemas {
       Schema right = resolve(concat.getRightExpression(), columns, scalarSchemas);
       return isCharacter(left) || isCharacter(right) ? Schema.create(Schema.Type.STRING) : null;
     }
+    Schema interval = IntervalExpressionTypes.resolve(expression, columns, scalarSchemas);
+    if (interval != null) {
+      return interval;
+    }
     if (expression instanceof BinaryExpression binary && NumericExpressionTypes.operation(expression) != null) {
       Schema first = resolve(binary.getLeftExpression(), columns, scalarSchemas);
       Schema second = resolve(binary.getRightExpression(), columns, scalarSchemas);
@@ -426,6 +430,10 @@ public final class ArrayExpressionSchemas {
     }
     if (left == null || right == null || left.equals(right)) {
       return left == null ? right : left;
+    }
+    if (IntervalType.matches(left) && IntervalType.matches(right)) {
+      IntervalType.qualifier(left).requireCompatible(IntervalType.qualifier(right));
+      return IntervalType.common(left, right);
     }
     if (left.getType() == Schema.Type.RECORD && right.getType() == Schema.Type.RECORD) {
       return StructArrayTypes.common(left, right);

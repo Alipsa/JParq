@@ -1,5 +1,6 @@
 package se.alipsa.jparq.helper;
 
+import java.sql.SQLSyntaxErrorException;
 import java.util.Locale;
 
 /** SQL interval field ranges retained for text output and arithmetic. */
@@ -62,6 +63,23 @@ public enum IntervalQualifier {
       name = name.substring(0, name.length() - 1);
     }
     return valueOf(name);
+  }
+
+  /**
+   * Rejects operations between the SQL year-month and day-time families. Legacy
+   * mixed declarations are compatible only with other mixed declarations.
+   *
+   * @param other
+   *          the other operand's declaration
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 for incompatible interval families
+   */
+  public void requireCompatible(IntervalQualifier other) {
+    boolean incompatible = this == MIXED || other == MIXED ? this != other : (trailing < 2) != (other.trailing < 2);
+    if (incompatible) {
+      String message = "Incompatible INTERVAL families: " + this + " and " + other;
+      throw new IllegalArgumentException(message, new SQLSyntaxErrorException(message, "42000"));
+    }
   }
 
   /**

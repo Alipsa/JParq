@@ -49,6 +49,7 @@ import net.sf.jsqlparser.expression.TimestampValue;
 import net.sf.jsqlparser.statement.create.table.ColDataType;
 import se.alipsa.jparq.engine.BooleanCasts;
 import se.alipsa.jparq.engine.DecimalCasts;
+import se.alipsa.jparq.engine.IntervalCasts;
 import se.alipsa.jparq.engine.NumericCastTarget;
 import se.alipsa.jparq.engine.NumericCasts;
 import se.alipsa.jparq.engine.ScalarExpressionSchemas;
@@ -687,9 +688,12 @@ public final class DateTimeFunctions {
    * @param right
    *          the right operand
    * @return the resulting value or {@code null} if no temporal addition applies
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 for incompatible interval families
    */
   public static Object plus(Object left, Object right) {
     if (left instanceof TemporalInterval li && right instanceof TemporalInterval ri) {
+      li.qualifier().requireCompatible(ri.qualifier());
       return li.plus(ri);
     }
     if (left instanceof TemporalInterval li) {
@@ -713,9 +717,12 @@ public final class DateTimeFunctions {
    *         interval offset, or {@code null} if not a supported temporal
    *         subtraction, including TIME paired with DATE or TIMESTAMP; internal
    *         differences support comparison, extraction, and JDBC interval values
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 for incompatible interval families
    */
   public static Object minus(Object left, Object right) {
     if (left instanceof TemporalInterval li && right instanceof TemporalInterval ri) {
+      li.qualifier().requireCompatible(ri.qualifier());
       return li.minus(ri);
     }
     if (right instanceof TemporalInterval ri) {
@@ -1148,6 +1155,10 @@ public final class DateTimeFunctions {
     if (cast != null && cast.getColDataType() != null
         && DecimalCasts.isDecimalType(cast.getColDataType().getDataType())) {
       return castToBigDecimal(cast, value);
+    }
+    IntervalCasts.Converter interval = cast == null ? null : IntervalCasts.compile(cast);
+    if (interval != null) {
+      return interval.convert(value);
     }
     if (cast == null || value == null) {
       return value;

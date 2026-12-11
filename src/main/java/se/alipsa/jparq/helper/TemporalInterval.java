@@ -616,6 +616,36 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
   }
 
   /**
+   * Multiplies an interval, truncating toward zero to its last declared field.
+   *
+   * @param factor
+   *          exact numeric multiplier
+   * @return the scaled interval with the same fields and precision
+   * @throws ArithmeticException
+   *           if the result exceeds the interval range
+   */
+  public TemporalInterval multipliedBy(BigDecimal factor) {
+    Accumulator accumulator = new Accumulator();
+    accumulator.add(this);
+    return accumulator.result(factor, BigDecimal.ONE);
+  }
+
+  /**
+   * Divides an interval, truncating toward zero to its last declared field.
+   *
+   * @param divisor
+   *          exact numeric divisor, which may be negative
+   * @return the scaled interval with the same fields and precision
+   * @throws ArithmeticException
+   *           if the divisor is zero or the result exceeds the interval range
+   */
+  public TemporalInterval dividedBy(BigDecimal divisor) {
+    Accumulator accumulator = new Accumulator();
+    accumulator.add(this);
+    return accumulator.result(BigDecimal.ONE, divisor);
+  }
+
+  /**
    * Convenience wrapper around {@link Accumulator} that divides this interval by
    * a positive count. Aggregates use the accumulator directly. Quotients are
    * truncated toward zero to the last declared field and the retained
@@ -633,6 +663,17 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
     Accumulator accumulator = new Accumulator();
     accumulator.add(this);
     return accumulator.result(divisor);
+  }
+
+  /**
+   * Computes exact day-time nanoseconds without a calendar anchor.
+   *
+   * @return total day-time nanoseconds
+   */
+  private BigInteger totalNanos() {
+    return BigInteger.valueOf(period.getDays()).multiply(BigInteger.valueOf(NANOS_PER_DAY))
+        .add(BigInteger.valueOf(duration.getSeconds()).multiply(BigInteger.valueOf(NANOS_PER_SECOND)))
+        .add(BigInteger.valueOf(duration.getNano()));
   }
 
   /**
@@ -684,14 +725,29 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
       if (divisor <= 0) {
         throw new IllegalArgumentException("Interval divisor must be positive: " + divisor);
       }
+      return result(BigDecimal.ONE, BigDecimal.valueOf(divisor));
+    }
+
+    /**
+     * Scales totals directly in units of the last field, avoiding intermediate
+     * rounding for repeating quotients.
+     *
+     * @param multiplier
+     *          exact multiplier
+     * @param divisor
+     *          nonzero divisor
+     * @return the scaled interval, or null for an empty accumulator
+     * @throws ArithmeticException
+     *           if division by zero or interval overflow occurs
+     */
+    private TemporalInterval result(BigDecimal multiplier, BigDecimal divisor) {
       if (qualifier == null) {
         return null;
       }
-      BigInteger count = BigInteger.valueOf(divisor);
-      BigInteger averageMonths = months.divide(count);
-      if (qualifier == IntervalQualifier.YEAR) {
-        averageMonths = averageMonths.divide(BigInteger.valueOf(12)).multiply(BigInteger.valueOf(12));
-      }
+      BigDecimal monthUnit = qualifier == IntervalQualifier.YEAR ? BigDecimal.valueOf(12) : BigDecimal.ONE;
+      BigInteger averageMonths = new BigDecimal(months).multiply(multiplier)
+          .divide(divisor.multiply(monthUnit), 0, RoundingMode.DOWN).toBigIntegerExact()
+          .multiply(monthUnit.toBigIntegerExact());
       long unitNanos = switch (qualifier.trailing()) {
         case 2 -> NANOS_PER_DAY;
         case 3 -> 3_600L * NANOS_PER_SECOND;
@@ -699,7 +755,8 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
         default -> BigInteger.TEN.pow(9 - precision).longValueExact();
       };
       BigInteger unit = BigInteger.valueOf(unitNanos);
-      BigInteger averageNanos = nanos.divide(count.multiply(unit)).multiply(unit);
+      BigInteger averageNanos = new BigDecimal(nanos).multiply(multiplier)
+          .divide(divisor.multiply(new BigDecimal(unit)), 0, RoundingMode.DOWN).toBigIntegerExact().multiply(unit);
       int days = 0;
       if (qualifier.leading() == IntervalQualifier.DAY.leading() || qualifier == IntervalQualifier.MIXED) {
         BigInteger[] dayParts = averageNanos.divideAndRemainder(BigInteger.valueOf(NANOS_PER_DAY));
@@ -769,8 +826,23 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
     return Duration.between(base.atZone(UTC), end.atZone(UTC));
   }
 
+  /**
+   * Compares same-family intervals by total months or exact day-time nanoseconds.
+   * Legacy mixed values retain their calendar-anchor ordering.
+   *
+   * @param other
+   *          the interval to compare
+   * @return a negative value, zero, or a positive value according to interval
+   *         order
+   */
   @Override
   public int compareTo(TemporalInterval other) {
+    if (qualifier.trailing() < 2 && other.qualifier.trailing() < 2) {
+      return Long.compare(period.toTotalMonths(), other.period.toTotalMonths());
+    }
+    if (qualifier.leading() >= 2 && other.qualifier.leading() >= 2) {
+      return totalNanos().compareTo(other.totalNanos());
+    }
     return this.toDuration().compareTo(other.toDuration());
   }
 

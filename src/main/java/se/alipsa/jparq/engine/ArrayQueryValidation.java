@@ -250,6 +250,7 @@ public final class ArrayQueryValidation {
       /** {@inheritDoc} */
       @Override
       public <S> Void visit(CastExpression cast, S context) {
+        IntervalCasts.validate(cast, operand -> scalarOperand(operand, scope));
         ScalarExpressionSchemas.validateBinaryCast(cast, operand -> scalarOperand(operand, scope));
         return super.visit(cast, context);
       }
@@ -341,6 +342,11 @@ public final class ArrayQueryValidation {
           ScalarExpressionSchemas.validateBinaryComparison(binary.getLeftExpression(), binary.getRightExpression(),
               operand -> scalarOperand(operand, scope));
         }
+        Operation operation = NumericExpressionTypes.operation(binary);
+        IntervalExpressionTypes.validateArithmetic(binary,
+            operand -> operation == Operation.ADD || operation == Operation.SUB
+                ? IntervalExpressionTypes.resolve(operand, scope.columns(), nested -> projectedValue(nested, scope))
+                : scalarOperand(operand, scope));
         return super.visitBinaryExpression(binary, context);
       }
     });

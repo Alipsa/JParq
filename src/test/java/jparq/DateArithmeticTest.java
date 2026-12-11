@@ -124,8 +124,7 @@ class DateArithmeticTest {
   @ParameterizedTest
   @ValueSource(strings = {
       "d + 1", "DATE '2024-01-01' + 1", "1 + d", "d - 1", "1 - d", "d * 2", "d / 2", "d + d",
-      "(d - d) + INTERVAL '1 day'", "INTERVAL '1 day' + (d - d)", "(d - d) - INTERVAL '1 day'",
-      "(d - d) * INTERVAL '1 day'", "d - '2024-01-01'"
+      "(d - d) + INTERVAL '1 day'", "INTERVAL '1 day' + (d - d)", "(d - d) - INTERVAL '1 day'", "d - '2024-01-01'"
   })
   void unsupportedArithmeticRaisesSqlException(String expression) throws Exception {
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);

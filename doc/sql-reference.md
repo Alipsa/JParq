@@ -985,6 +985,25 @@ with SQLState `22008` because their era cannot round-trip through JDBC.
 | Numeric values that cannot be represented, including digit-only day values outside the supported range | `22003` |
 | Unsupported qualifiers (`YEAR TO MONTH`, `WEEK`, `QUARTER`, `MILLISECOND`, `MICROSECOND`, including plurals, in both literal forms) and expression operands such as `INTERVAL (1+1) DAY` | `0A000` (`SQLFeatureNotSupportedException`); see [#352](https://github.com/Alipsa/JParq/issues/352) |
 
+**Arithmetic, comparisons, and CAST**
+
+- Year-month intervals (`YEAR`, `MONTH`, `YEAR TO MONTH`) and day-time intervals (`DAY` through `SECOND`)
+  are separate SQL type families. Comparing, adding, or subtracting across families raises `42000`, including
+  zero-valued operands, typed NULLs, and empty queries. Same-family operations combine their declared fields.
+- `interval * numeric`, `numeric * interval`, and `interval / numeric` return intervals with the operand's
+  fields and fractional precision. Results truncate toward zero at the last declared field. For example,
+  `INTERVAL '5' DAY / 2` returns `2 DAY`, and `INTERVAL '1.000' SECOND / 3` returns `0.333 SECOND`.
+  Division by zero raises `22012`; overflow, non-finite numeric operands, and numeric exponents beyond the
+  supported exact-decimal arithmetic bound raise `22003` before scaling runs.
+- `CAST(character_string AS INTERVAL qualifier)` parses character input into a `TemporalInterval`.
+  For example, `CAST('1 02:03:04.5' AS INTERVAL DAY TO SECOND(3))` returns `1 02:03:04.500`.
+  Character input may also contain a full interval literal, such as `INTERVAL '1' DAY`; a quoted character
+  literal alone is invalid. Invalid text raises `22007`; values outside the target range or leading precision
+  raise `22003`. Row evaluation reuses the CAST's compiled target fields and precision.
+  CAST defaults to two leading digits and six fractional-second digits. Explicit fractional precision truncates
+  excess digits. Casting compatible interval values changes the declared fields and truncates omitted fields.
+  CAST retains interval metadata for NULLs and empty inputs.
+
 **Values and JDBC**
 
 - Intervals are returned as immutable `se.alipsa.jparq.helper.TemporalInterval` objects from `getObject()` and

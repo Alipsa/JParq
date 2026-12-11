@@ -9,6 +9,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.*;
 
 import java.nio.ByteBuffer;
+import java.sql.SQLDataException;
+import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
@@ -29,6 +31,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import se.alipsa.jparq.engine.IntervalCasts;
 import se.alipsa.jparq.engine.ScalarExpressionSchemas;
 import se.alipsa.jparq.engine.SqlExceptions;
 import se.alipsa.jparq.engine.ValueExpressionEvaluator;
@@ -82,7 +85,7 @@ class ValueExpressionEvaluatorTest {
     convert.setExpression(new Column("INTEGER"));
     IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
         () -> evaluator.eval(convert, nullNoteRecord));
-    assertEquals("42000", assertInstanceOf(java.sql.SQLException.class, error.getCause()).getSQLState());
+    assertEquals("42000", assertInstanceOf(SQLException.class, error.getCause()).getSQLState());
     assertTrue(error.getMessage().contains("Ambiguous CONVERT arguments"));
   }
 
@@ -105,6 +108,58 @@ class ValueExpressionEvaluatorTest {
     IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> local.eval(analytic, row));
     assertEquals("Analytic functions require precomputed window state: LAG(" + SqlExceptions.OUTER_VALUE
         + ") OVER (ORDER BY salary)", error.getMessage());
+  }
+
+  /**
+   * Reuses interval CAST setup while converting different character and NULL
+   * rows.
+   *
+   * @throws Exception
+   *           if the expression cannot be parsed
+   */
+  @Test
+  void reusesCompiledIntervalCastAcrossRows() throws Exception {
+    CastExpression cast = (CastExpression) CCJSqlParserUtil.parseExpression("CAST(note AS INTERVAL DAY)");
+    var row = new GenericData.Record(schema);
+    var values = new ValueExpressionEvaluator(schema);
+    try (var declarations = mockStatic(IntervalCasts.class, CALLS_REAL_METHODS)) {
+      row.put("note", "1");
+      assertEquals("1", values.eval(cast, row).toString());
+      declarations.clearInvocations();
+      row.put("note", "INTERVAL '2' DAY");
+      assertEquals("2", values.eval(cast, row).toString());
+      row.put("note", null);
+      assertNull(values.eval(cast, row));
+      row.put("note", "3");
+      assertEquals("3", values.eval(cast, row).toString());
+      declarations.verify(() -> IntervalCasts.compile(cast), never());
+      declarations.verify(() -> IntervalCasts.schema(cast), never());
+    }
+  }
+
+  /**
+   * Rejects non-finite numeric column operands as interval arithmetic overflow.
+   *
+   * @param expression
+   *          interval scaling expression
+   * @throws Exception
+   *           if the expression cannot be parsed
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "INTERVAL '1' DAY * n", "n * INTERVAL '1' DAY", "INTERVAL '1' DAY / n"
+  })
+  void rejectsNonFiniteIntervalOperands(String expression) throws Exception {
+    Schema input = SchemaBuilder.record("Numbers").fields().requiredDouble("n").endRecord();
+    GenericRecord row = new GenericData.Record(input);
+    var values = new ValueExpressionEvaluator(input);
+    Expression parsed = CCJSqlParserUtil.parseExpression(expression);
+    for (Number number : List.of(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Float.NaN,
+        Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+      row.put("n", number);
+      IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> values.eval(parsed, row));
+      assertEquals("22003", assertInstanceOf(SQLDataException.class, error.getCause()).getSQLState());
+    }
   }
 
   /**

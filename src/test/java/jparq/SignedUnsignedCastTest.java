@@ -99,7 +99,7 @@ class SignedUnsignedCastTest {
    */
   @ParameterizedTest
   @ValueSource(strings = {
-      "FOOBAR", "JSON", "INTERVAL DAY"
+      "FOOBAR", "JSON"
   })
   void unrecognizedTargetsAreRejected(String target) throws Exception {
     assertRejected("42000", "Invalid data type for CAST", "SELECT CAST('1' AS " + target + ")");
