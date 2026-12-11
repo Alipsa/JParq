@@ -535,7 +535,8 @@ public final class AggregateFunctions {
     }
 
     /**
-     * Creates an aggregate specification with the default ALL behavior.
+     * Creates an aggregate specification with the default ALL behavior, retaining
+     * compatibility with callers of the original public constructor.
      *
      * @param type
      *          aggregate function type
@@ -1077,6 +1078,13 @@ public final class AggregateFunctions {
     if (type == null) {
       return null;
     }
+    if (func.getOrderByElements() != null && !func.getOrderByElements().isEmpty()) {
+      throw syntaxFailure("ORDER BY inside aggregate calls is not supported: " + SqlExceptions.describe(func));
+    }
+    if (func.isUnique()) {
+      throw syntaxFailure(
+          "UNIQUE aggregate modifiers are not supported; use DISTINCT: " + SqlExceptions.describe(func));
+    }
     boolean countStar = false;
     List<Expression> args = List.of();
 
@@ -1084,6 +1092,9 @@ public final class AggregateFunctions {
       countStar = true;
     } else {
       args = parameters(func);
+      if (args.stream().anyMatch(AllColumns.class::isInstance)) {
+        throw syntaxFailure("Star arguments are only valid for COUNT: " + SqlExceptions.describe(func));
+      }
       if (args.isEmpty()) {
         throw new IllegalArgumentException(
             "Aggregate function " + SqlExceptions.describe(func) + " requires an argument");

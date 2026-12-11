@@ -194,7 +194,7 @@ class DistinctAggregateTest {
    */
   @ParameterizedTest
   @ValueSource(strings = {
-      "SELECT COUNT(DISTINCT cyl) + COUNT(cyl) - COUNT(cyl) FROM mtcars " + "HAVING COUNT(cyl) > COUNT(DISTINCT cyl)",
+      "SELECT COUNT(DISTINCT cyl) + COUNT(cyl) - COUNT(cyl) FROM mtcars HAVING COUNT(cyl) > COUNT(DISTINCT cyl)",
       "WITH c AS (SELECT COUNT(DISTINCT cyl) AS n FROM mtcars) SELECT n FROM c",
       "SELECT (SELECT COUNT(DISTINCT cyl) FROM mtcars)",
       "SELECT n FROM (SELECT COUNT(DISTINCT cyl) AS n FROM mtcars) t",
@@ -218,7 +218,7 @@ class DistinctAggregateTest {
    */
   @Test
   void aggregatesDistinctIntervals() throws Exception {
-    String sql = "SELECT COUNT(DISTINCT v), EXTRACT(DAY FROM SUM(DISTINCT v)), " + "EXTRACT(DAY FROM AVG(DISTINCT v)) "
+    String sql = "SELECT COUNT(DISTINCT v), EXTRACT(DAY FROM SUM(DISTINCT v)), EXTRACT(DAY FROM AVG(DISTINCT v)) "
         + "FROM (VALUES (INTERVAL '1' DAY), (INTERVAL '1' DAY), (INTERVAL '3' DAY)) t(v)";
     try (var connection = DriverManager.getConnection(jdbcUrl);
         var statement = connection.createStatement();
@@ -234,16 +234,118 @@ class DistinctAggregateTest {
   /**
    * Rejects DISTINCT * with an actionable syntax error during preparation.
    *
+   * @param sql
+   *          query with an invalid DISTINCT star argument
    * @throws Exception
    *           if the connection cannot be opened
    */
-  @Test
-  void rejectsDistinctStar() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT COUNT(DISTINCT *) FROM mtcars", "SELECT COUNT(DISTINCT t.*) FROM mtcars t"
+  })
+  void rejectsDistinctStar(String sql) throws Exception {
     try (var connection = DriverManager.getConnection(jdbcUrl)) {
-      var failure = assertThrows(SQLSyntaxErrorException.class,
-          () -> connection.prepareStatement("SELECT COUNT(DISTINCT *) FROM mtcars"));
+      var failure = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql));
       assertEquals("42000", failure.getSQLState());
       assertTrue(failure.getMessage().contains("DISTINCT"));
+    }
+  }
+
+  /**
+   * Rejects aggregate syntax that would otherwise be silently ignored or fail
+   * late.
+   *
+   * @param sql
+   *          query containing an unsupported modifier or star argument
+   * @param function
+   *          function that must be named in the error message
+   * @throws Exception
+   *           if JDBC setup fails
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "SELECT STRING_AGG(DISTINCT CAST(cyl AS VARCHAR), ',' ORDER BY cyl DESC) FROM mtcars|STRING_AGG",
+      "SELECT STRING_AGG(DISTINCT CAST(cyl AS VARCHAR), ',' ORDER BY mpg) FROM mtcars|STRING_AGG",
+      "SELECT STRING_AGG(CAST(cyl AS VARCHAR), ',' ORDER BY cyl DESC) FROM mtcars|STRING_AGG",
+      "SELECT SUM(DISTINCT *) FROM mtcars|SUM", "SELECT SUM(*) FROM mtcars|SUM",
+      "SELECT AVG(DISTINCT *) FROM mtcars|AVG", "SELECT MIN(DISTINCT t.*) FROM mtcars t|MIN",
+      "SELECT MAX(*) FROM mtcars|MAX", "SELECT STRING_AGG(DISTINCT *, ',') FROM mtcars|STRING_AGG",
+      "SELECT COUNT(UNIQUE cyl) FROM mtcars|COUNT", "SELECT SUM(UNIQUE cyl) FROM mtcars|SUM",
+      "SELECT cyl FROM mtcars GROUP BY cyl HAVING COUNT(UNIQUE mpg) > 0|COUNT"
+  })
+  void rejectsUnsupportedAggregateSyntax(String sql, String function) throws Exception {
+    try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
+      var failure = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql));
+      assertEquals("42000", failure.getSQLState());
+      assertTrue(failure.getMessage().contains(function));
+      var executionFailure = assertThrows(SQLSyntaxErrorException.class, () -> statement.executeQuery(sql));
+      assertEquals("42000", executionFailure.getSQLState());
+    }
+  }
+
+  /**
+   * Counts unique Parquet string values as well as numeric values.
+   *
+   * @throws Exception
+   *           if JDBC execution fails
+   */
+  @Test
+  void countsDistinctPhysicalStrings() throws Exception {
+    try (var connection = DriverManager.getConnection(jdbcUrl);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT COUNT(DISTINCT model) FROM mtcars")) {
+      assertTrue(result.next());
+      assertEquals(32, result.getLong(1));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Uses the last non-NULL separator among rows contributing first occurrences.
+   * Duplicate rows cannot change the separator used for the entire result.
+   *
+   * @throws Exception
+   *           if JDBC execution fails
+   */
+  @Test
+  void keepsSeparatorFromContributingRows() throws Exception {
+    String sql = "SELECT STRING_AGG(DISTINCT x, sep) FROM "
+        + "(VALUES ('a',';'), ('a','/'), ('b','|'), ('b','!'), ('c',NULL)) t(x,sep)";
+    try (var connection = DriverManager.getConnection(jdbcUrl);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(sql)) {
+      assertTrue(result.next());
+      assertEquals("a|b|c", result.getString(1));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * COUNT(ALL expression) in windows excludes NULLs, while COUNT(*) includes
+   * them.
+   *
+   * @param window
+   *          window partition or frame specification
+   * @throws Exception
+   *           if JDBC execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "", "PARTITION BY g", "ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
+  })
+  void windowCountAllExcludesNulls(String window) throws Exception {
+    String sql = "SELECT COUNT(ALL x) OVER (" + window + "), COUNT(x) OVER (" + window + "), COUNT(*) OVER (" + window
+        + ") FROM (VALUES (1,1,1), (2,1,NULL)) t(id,g,x)";
+    try (var connection = DriverManager.getConnection(jdbcUrl);
+        var statement = connection.prepareStatement(sql);
+        var result = statement.executeQuery()) {
+      for (int i = 0; i < 2; i++) {
+        assertTrue(result.next());
+        assertEquals(1, result.getLong(1));
+        assertEquals(1, result.getLong(2));
+        assertEquals(2, result.getLong(3));
+      }
+      assertFalse(result.next());
     }
   }
 

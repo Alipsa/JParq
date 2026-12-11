@@ -730,8 +730,8 @@ public final class WindowFunctions {
       return;
     }
     if ("COUNT".equalsIgnoreCase(name)) {
-      boolean countStar = analytic.isAllColumns() || analytic.getExpression() instanceof AllColumns;
       Expression argument = analytic.getExpression();
+      boolean countStar = argument == null && analytic.isAllColumns() || argument instanceof AllColumns;
       if (!countStar && argument == null) {
         throw new IllegalArgumentException(
             "COUNT requires an argument expression unless COUNT(*) is specified: " + SqlExceptions.describe(analytic));

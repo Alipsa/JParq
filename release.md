@@ -5,7 +5,8 @@
 - Support DISTINCT operands for ordinary COUNT, SUM, AVG, MIN, MAX, and STRING_AGG, including grouped queries,
   grouping sets, HAVING, and ORDER BY (#366). Ignore NULL operands, compare structured values by content,
   and keep DISTINCT and ALL aggregate state independent. COUNT(ALL expression) now retains its operand and
-  excludes NULL values. Reject COUNT(DISTINCT *) with SQLState 42000.
+  excludes NULL values in ordinary and window aggregates. Reject COUNT(DISTINCT *), star arguments to other
+  aggregates, UNIQUE modifiers, and ORDER BY inside ordinary aggregate calls during preparation with SQLState 42000.
 
 - **Behavior change:** MIN and MAX now report the argument's declared type, class, and decimal bounds
   regardless of row count instead of OTHER or value-inferred bounds, so set operations consistently
