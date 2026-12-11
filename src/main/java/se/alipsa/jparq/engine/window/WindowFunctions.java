@@ -649,6 +649,11 @@ public final class WindowFunctions {
     if (!WINDOW_ONLY_FUNCTION_NAMES.contains(upper) && !AGGREGATE_WINDOW_FUNCTION_NAMES.contains(upper)) {
       throw SqlExceptions.syntaxFailure("Unsupported window function: " + name);
     }
+    if (AGGREGATE_WINDOW_FUNCTION_NAMES.contains(upper) && !"COUNT".equals(upper)
+        && analytic.getExpression() instanceof AllColumns) {
+      throw SqlExceptions
+          .syntaxFailure("Star is only valid as the sole argument of COUNT: " + SqlExceptions.describe(analytic));
+    }
     if ((analytic.isDistinct() || analytic.isUnique()) && !"COUNT".equalsIgnoreCase(name)) {
       throw new IllegalArgumentException(
           name + " does not support DISTINCT or UNIQUE modifiers: " + SqlExceptions.describe(analytic));
@@ -730,8 +735,8 @@ public final class WindowFunctions {
       return;
     }
     if ("COUNT".equalsIgnoreCase(name)) {
-      boolean countStar = analytic.isAllColumns() || analytic.getExpression() instanceof AllColumns;
       Expression argument = analytic.getExpression();
+      boolean countStar = argument == null && analytic.isAllColumns() || argument instanceof AllColumns;
       if (!countStar && argument == null) {
         throw new IllegalArgumentException(
             "COUNT requires an argument expression unless COUNT(*) is specified: " + SqlExceptions.describe(analytic));

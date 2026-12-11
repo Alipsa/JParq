@@ -268,8 +268,8 @@ class AggregateFunctionsHelperTest {
         "STRING_AGG requires two arguments");
 
     Function sumDistinct = (Function) CCJSqlParserUtil.parseExpression("SUM(DISTINCT hp)");
-    assertThrows(IllegalArgumentException.class, () -> aggregateSpec(sumDistinct, "distinct_disallowed"),
-        "Distinct aggregates should be rejected");
+    assertTrue(aggregateSpec(sumDistinct, "distinct_sum").distinct(), "DISTINCT should be retained in the plan");
+    assertFalse(aggregateSpec(validStringAgg, "all_values").distinct(), "ALL should remain the default");
 
     Function emptySum = new Function();
     emptySum.setName("SUM");
@@ -285,8 +285,8 @@ class AggregateFunctionsHelperTest {
     countStarWithArgs.setParameters(countArgs);
     AggregateFunctions.AggregateSpec countSpec = aggregateSpec(countStarWithArgs, "count_star_args");
     assertNotNull(countSpec);
-    assertTrue(countSpec.countStar(), "COUNT(*) should be detected even if parameters are present");
-    assertTrue(countSpec.arguments().isEmpty(), "COUNT(*) should not retain arguments");
+    assertFalse(countSpec.countStar(), "The parser also uses allColumns for COUNT(ALL expression)");
+    assertEquals(1, countSpec.arguments().size(), "COUNT(ALL expression) should retain its operand");
   }
 
   /**

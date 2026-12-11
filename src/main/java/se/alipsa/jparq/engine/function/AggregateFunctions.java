@@ -494,8 +494,11 @@ public final class AggregateFunctions {
    *          projection label exposed to JDBC
    * @param countStar
    *          true when representing COUNT(*)
+   * @param distinct
+   *          whether duplicate non-NULL operands are eliminated
    */
-  public record AggregateSpec(AggregateType type, List<Expression> arguments, String label, boolean countStar) {
+  public record AggregateSpec(AggregateType type, List<Expression> arguments, String label, boolean countStar,
+      boolean distinct) {
     /**
      * Canonical constructor enforcing invariant constraints for an aggregate
      * specification.
@@ -508,11 +511,18 @@ public final class AggregateFunctions {
      *          projection label exposed to JDBC
      * @param countStar
      *          true when representing COUNT(*)
+     * @param distinct
+     *          whether duplicate non-NULL operands are eliminated
+     * @throws IllegalArgumentException
+     *           if the arguments are missing or COUNT(DISTINCT *) is requested
      */
     public AggregateSpec {
       Objects.requireNonNull(type, "type");
       Objects.requireNonNull(label, "label");
       arguments = arguments == null ? List.of() : List.copyOf(arguments);
+      if (countStar && distinct) {
+        throw syntaxFailure("COUNT(DISTINCT *) is invalid; DISTINCT requires an expression");
+      }
       if (type == AggregateType.COUNT && countStar) {
         if (!arguments.isEmpty()) {
           throw new IllegalArgumentException("COUNT(*) cannot have arguments");
@@ -522,6 +532,23 @@ public final class AggregateFunctions {
           throw new IllegalArgumentException("Aggregate function " + type + " requires arguments");
         }
       }
+    }
+
+    /**
+     * Creates an aggregate specification with the default ALL behavior, retaining
+     * compatibility with callers of the original public constructor.
+     *
+     * @param type
+     *          aggregate function type
+     * @param arguments
+     *          function argument expressions (empty for COUNT(*))
+     * @param label
+     *          projection label exposed to JDBC
+     * @param countStar
+     *          true when representing COUNT(*)
+     */
+    public AggregateSpec(AggregateType type, List<Expression> arguments, String label, boolean countStar) {
+      this(type, arguments, label, countStar, false);
     }
 
     /**
@@ -1030,11 +1057,11 @@ public final class AggregateFunctions {
    */
   private static boolean isCountStar(Function function) {
     List<Expression> args = parameters(function);
-    return function.isAllColumns() || args.size() == 1 && args.getFirst() instanceof AllColumns;
+    return args.isEmpty() && function.isAllColumns() || args.size() == 1 && args.getFirst() instanceof AllColumns;
   }
 
   /**
-   * Build an aggregate specification from a function expression.
+   * Builds an aggregate specification, retaining the DISTINCT operand modifier.
    *
    * @param func
    *          function expression to analyze
@@ -1042,16 +1069,22 @@ public final class AggregateFunctions {
    *          projection label for the aggregate
    * @return aggregate specification or {@code null} when the function is not a
    *         supported aggregate
+   * @throws IllegalArgumentException
+   *           if the function has invalid arguments or contains a nested
+   *           aggregate
    */
   public static AggregateSpec aggregateSpec(Function func, String label) {
     AggregateType type = AggregateType.from(func.getName());
     if (type == null) {
       return null;
     }
-    if (func.isDistinct()) {
-      throw new IllegalArgumentException("DISTINCT aggregates are not supported yet");
+    if (func.getOrderByElements() != null && !func.getOrderByElements().isEmpty()) {
+      throw syntaxFailure("ORDER BY inside aggregate calls is not supported: " + SqlExceptions.describe(func));
     }
-
+    if (func.isUnique()) {
+      throw syntaxFailure(
+          "UNIQUE aggregate modifiers are not supported; use DISTINCT: " + SqlExceptions.describe(func));
+    }
     boolean countStar = false;
     List<Expression> args = List.of();
 
@@ -1059,6 +1092,9 @@ public final class AggregateFunctions {
       countStar = true;
     } else {
       args = parameters(func);
+      if (args.stream().anyMatch(AllColumns.class::isInstance)) {
+        throw syntaxFailure("Star is only valid as the sole argument of COUNT: " + SqlExceptions.describe(func));
+      }
       if (args.isEmpty()) {
         throw new IllegalArgumentException(
             "Aggregate function " + SqlExceptions.describe(func) + " requires an argument");
@@ -1066,6 +1102,12 @@ public final class AggregateFunctions {
       if (type == AggregateType.STRING_AGG) {
         if (args.size() != 2) {
           throw new IllegalArgumentException("STRING_AGG requires two arguments (value, separator)");
+        }
+        Expression separator = unwrap(args.get(1));
+        if (!(separator instanceof StringValue) && !(separator instanceof NullValue)
+            && !(separator instanceof JdbcParameter) && !(separator instanceof JdbcNamedParameter)) {
+          throw syntaxFailure("STRING_AGG separator must be a character string literal, NULL, "
+              + "or a parameter bound to a character string or NULL: " + SqlExceptions.describe(func));
         }
       } else if (args.size() != 1) {
         throw new IllegalArgumentException("Only single-argument aggregate functions are supported");
@@ -1075,7 +1117,7 @@ public final class AggregateFunctions {
     if (args.stream().anyMatch(argument -> !aggregateFunctions(argument).isEmpty())) {
       throw syntaxFailure("Nested aggregate functions are not supported: " + SqlExceptions.describe(func));
     }
-    return new AggregateSpec(type, args, label, countStar);
+    return new AggregateSpec(type, args, label, countStar, func.isDistinct());
   }
 
   /**
@@ -1316,7 +1358,7 @@ public final class AggregateFunctions {
 
   private static boolean containsEquivalentAggregate(List<AggregateSpec> specs, AggregateSpec candidate) {
     for (AggregateSpec spec : specs) {
-      if (spec.type() != candidate.type()) {
+      if (spec.type() != candidate.type() || spec.distinct() != candidate.distinct()) {
         continue;
       }
       if (spec.countStar() != candidate.countStar()) {
@@ -2806,10 +2848,16 @@ public final class AggregateFunctions {
 
   private abstract static class AggregateAccumulator {
     final AggregateSpec spec;
+    private final Set<Object> distinctValues;
     Class<?> observedType;
 
     AggregateAccumulator(AggregateSpec spec) {
       this.spec = spec;
+      // MIN and MAX are duplicate-insensitive and retain operand declarations
+      // and interval tie handling without storing a duplicate set.
+      distinctValues = spec.distinct() && spec.type() != AggregateType.MIN && spec.type() != AggregateType.MAX
+          ? new HashSet<>()
+          : null;
     }
 
     static AggregateAccumulator create(AggregateSpec spec) {
@@ -2849,6 +2897,18 @@ public final class AggregateFunctions {
 
     Object evaluate(ValueExpressionEvaluator eval, GenericRecord record, Expression argument) {
       return argument == null ? null : eval.eval(argument, record);
+    }
+
+    /**
+     * Excludes NULL operands and duplicates using the same content keys as SQL
+     * DISTINCT and GROUP BY. Each accumulator owns its keys for one grouping set.
+     *
+     * @param value
+     *          evaluated aggregate operand
+     * @return whether the operand contributes to this aggregate
+     */
+    boolean accepts(Object value) {
+      return value != null && (distinctValues == null || distinctValues.add(RelationalKeys.value(value)));
     }
 
     void trackType(Object value) {
@@ -2899,7 +2959,7 @@ public final class AggregateFunctions {
         return;
       }
       Object value = evaluate(eval, record);
-      if (value != null) {
+      if (accepts(value)) {
         trackType(value);
         count++;
       }
@@ -2972,7 +3032,7 @@ public final class AggregateFunctions {
     @Override
     void add(ValueExpressionEvaluator eval, GenericRecord record) {
       Object value = evaluate(eval, record);
-      if (value == null) {
+      if (!accepts(value)) {
         return;
       }
       if (value instanceof TemporalInterval interval) {
@@ -3060,7 +3120,7 @@ public final class AggregateFunctions {
     @Override
     void add(ValueExpressionEvaluator eval, GenericRecord record) {
       Object value = evaluate(eval, record);
-      if (value == null) {
+      if (!accepts(value)) {
         return;
       }
       if (value instanceof TemporalInterval interval) {
@@ -3166,7 +3226,7 @@ public final class AggregateFunctions {
     void add(ValueExpressionEvaluator eval, GenericRecord record) {
       List<Expression> arguments = spec.arguments();
       Object value = evaluate(eval, record, arguments.getFirst());
-      if (value == null) {
+      if (!accepts(value)) {
         return;
       }
       if (arguments.size() > 1) {
@@ -3712,7 +3772,7 @@ public final class AggregateFunctions {
       }
       for (int i = 0; i < plan.specs().size(); i++) {
         AggregateSpec spec = plan.specs().get(i);
-        if (spec.type() != type) {
+        if (spec.type() != type || spec.distinct() != func.isDistinct()) {
           continue;
         }
         if (spec.countStar() != (type == AggregateType.COUNT && isCountStar(func))) {
