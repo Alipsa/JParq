@@ -2,6 +2,10 @@
 
 ### 1.4.0
 
+- **Behavior change:** Reject numeric-to-`DATE`, `TIME`, and `TIMESTAMP` casts with SQLState `42000`
+  instead of interpreting numbers as epoch milliseconds. This includes datetime aliases, zone clauses,
+  cast-style `CONVERT`, typed numeric NULLs, and numeric prepared-statement parameters (#370).
+
 - **Behavior change:** Fixed-width character casts now pad short results with spaces. Boolean-to-character
   casts use `TRUE` and `FALSE` and reject insufficient target lengths with SQLState `22018` (#369).
   Character comparisons now use PAD SPACE semantics, including joins, DISTINCT, set operations, grouping,
