@@ -1149,9 +1149,11 @@ public final class DateTimeFunctions {
    *           (SQLState 42000) or the target is not a recognized CAST data type
    *           (42000) or the rounded value exceeds the target's range or
    *           precision (SQLState 22003), or numeric input is invalid or
-   *           non-finite (SQLState 22018), or temporal input has invalid format
-   *           (22007) or out-of-range fields (22008), or a non-character interval
-   *           operand is used implicitly as text (42000), carried by the cause
+   *           non-finite or Boolean text does not fit its target (SQLState
+   *           22018), or a character target would truncate numeric, datetime, or
+   *           interval text (22001), or temporal input has invalid format (22007)
+   *           or out-of-range fields (22008), or a non-character interval operand
+   *           is used implicitly as text (42000), carried by the cause
    */
   public static Object castLiteral(CastExpression cast, Object value) {
     if (cast != null && cast.getColDataType() != null
@@ -1358,6 +1360,18 @@ public final class DateTimeFunctions {
     return nanos / unit * unit;
   }
 
+  /**
+   * Converts character CAST input, padding fixed-width targets by code points.
+   *
+   * @param cast
+   *          character target declaration
+   * @param value
+   *          source value
+   * @return converted text, or null for SQL NULL
+   * @throws IllegalArgumentException
+   *           carrying SQLState 22018 if Boolean text does not fit, or 22001 if
+   *           numeric, datetime, or interval text does not fit
+   */
   private static String castToString(CastExpression cast, Object value) {
     String text = SqlText.cast(value);
     if (text == null) {
@@ -1365,11 +1379,20 @@ public final class DateTimeFunctions {
     }
     Integer length = firstIntegerArgument(cast);
     String target = normalizeTypeName(cast.getColDataType().getDataType());
-    if (length == null && ("char".equals(target) || "character".equals(target) || "nchar".equals(target)
-        || "nationalcharacter".equals(target) || "nationalchar".equals(target))) {
+    boolean fixed = "char".equals(target) || "character".equals(target) || "nchar".equals(target)
+        || "nationalcharacter".equals(target) || "nationalchar".equals(target);
+    if (length == null && fixed) {
       length = 1;
     }
-    if (length != null && length >= 0 && text.codePointCount(0, text.length()) > length) {
+    if (length == null || length < 0) {
+      return text;
+    }
+    int characters = text.codePointCount(0, text.length());
+    if (characters > length) {
+      if (value instanceof Boolean) {
+        throw new IllegalArgumentException("Character cast cannot represent " + text + " in " + length + " characters",
+            new SQLDataException("Invalid character value for cast", "22018"));
+      }
       if (value instanceof Number || value instanceof TemporalAccessor || value instanceof java.util.Date
           || value instanceof TemporalInterval) {
         throw new IllegalArgumentException("Character cast would truncate a numeric, datetime, or interval value",
@@ -1377,7 +1400,7 @@ public final class DateTimeFunctions {
       }
       return text.substring(0, text.offsetByCodePoints(0, length));
     }
-    return text;
+    return fixed ? text + " ".repeat(length - characters) : text;
   }
 
   /**

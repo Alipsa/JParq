@@ -2,6 +2,9 @@
 
 ### 1.4.0
 
+- **Behavior change:** Fixed-width character casts now pad short results with spaces. Boolean-to-character
+  casts use `TRUE` and `FALSE` and reject insufficient target lengths with SQLState `22018` (#369).
+
 - **Behavior change:** Reject comparison, addition, and subtraction between year-month and day-time intervals
   with SQLState 42000, including typed NULLs and empty inputs. Support interval multiplication by numeric values
   in either order and interval division by numeric values, retaining fields and precision and truncating toward

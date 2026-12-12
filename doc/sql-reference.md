@@ -869,6 +869,9 @@ window arithmetic, and `COALESCE` outside CASE.
 - Casting numeric, datetime, or interval values to a character type raises `SQLDataException` with SQLState `22001`
   when the text does not fit the requested length.
 - `CHAR`, `CHARACTER`, and `NCHAR` without a length mean length 1.
+- Fixed-width character casts pad short results on the right with spaces to the requested character length.
+- Boolean-to-character casts produce `TRUE` or `FALSE`; a target too short for the complete word raises
+  SQLState `22018`. SQL NULL remains NULL, including a Boolean UNKNOWN value.
 - Character-source casts keep their truncation behavior.
 - The standard `NATIONAL CHARACTER`, `NATIONAL CHAR`, and `NATIONAL CHARACTER VARYING` spellings behave like
   `NCHAR`/`NVARCHAR`.

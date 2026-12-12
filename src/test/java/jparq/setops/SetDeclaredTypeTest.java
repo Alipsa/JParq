@@ -156,7 +156,10 @@ class SetDeclaredTypeTest {
               } else {
                 assertEquals(className, value.getClass().getName(), sql);
                 if (expression.contains("NATIONAL")) {
-                  assertEquals(expression.contains("123") ? "123" : "abcde", value, sql);
+                  String expected = expression.contains("123")
+                      ? (expression.contains("VARYING") ? "123" : "123  ")
+                      : "abcde";
+                  assertEquals(expected, value, sql);
                 }
               }
               assertFalse(result.next(), sql);
