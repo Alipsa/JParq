@@ -2737,6 +2737,9 @@ public class JParqPreparedStatement implements PreparedStatement {
    *         {@code left > right}
    */
   private int compareSetValues(Object left, Object right) {
+    if (left instanceof CharSequence && right instanceof CharSequence) {
+      return SqlComparisons.typedCompare(left, right);
+    }
     if (left instanceof Number lNum && right instanceof Number rNum) {
       return SqlComparisons.compareNumbers(lNum, rNum);
     }

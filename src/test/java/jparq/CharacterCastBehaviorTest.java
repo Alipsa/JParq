@@ -169,7 +169,7 @@ class CharacterCastBehaviorTest {
   }
 
   /**
-   * Checks literal, derived-column, and physical-row execution.
+   * Checks literal, derived-column, and literal projection over a physical input.
    *
    * @param operand
    *          SQL input expression

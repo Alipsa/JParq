@@ -63,6 +63,13 @@ import se.alipsa.jparq.helper.TemporalInterval;
  */
 public final class DateTimeFunctions {
 
+  /**
+   * Fixed-width character targets, shared by dispatch and default-length
+   * handling.
+   */
+  private static final Set<String> FIXED_CHARACTER_TARGETS = Set.of("char", "character", "nchar", "nationalcharacter",
+      "nationalchar");
+
   private static final DateTimeFormatter SQL_DATE = DateTimeFormatter.ofPattern("uuuu-M-d", Locale.ROOT)
       .withResolverStyle(ResolverStyle.STRICT);
   private static final DateTimeFormatter SQL_TIME = new DateTimeFormatterBuilder().appendPattern("H:m[:s]")
@@ -1196,12 +1203,13 @@ public final class DateTimeFunctions {
     if (target != null) {
       return NumericCasts.convert(value, target, colType.toString());
     }
+    if (FIXED_CHARACTER_TARGETS.contains(normalized)) {
+      return castToString(cast, value);
+    }
     return switch (normalized) {
       case "boolean", "bool" -> BooleanCasts.toBoolean(value);
-      case "char", "character", "nchar", "nationalcharacter", "nationalchar", "varchar", "charactervarying", "nvarchar",
-          "nationalcharactervarying", "string" ->
-        castToString(cast, value);
-      case "text", "clob", "characterlargeobject", "nclob", "nationalcharacterlargeobject" -> SqlText.cast(value);
+      case "varchar", "charactervarying", "nvarchar", "nationalcharactervarying", "string" -> castToString(cast, value);
+      case "text", "clob", "characterlargeobject", "nclob", "nationalcharacterlargeobject" -> characterCastText(value);
       case "binary", "varbinary", "binaryvarying", "blob", "binarylargeobject" ->
         compileBinaryCast(cast).convert(value);
       default -> unsupportedCastTarget(normalized, dataType, value);
@@ -1373,14 +1381,13 @@ public final class DateTimeFunctions {
    *           numeric, datetime, or interval text does not fit
    */
   private static String castToString(CastExpression cast, Object value) {
-    String text = SqlText.cast(value);
+    String text = characterCastText(value);
     if (text == null) {
       return null;
     }
     Integer length = firstIntegerArgument(cast);
     String target = normalizeTypeName(cast.getColDataType().getDataType());
-    boolean fixed = "char".equals(target) || "character".equals(target) || "nchar".equals(target)
-        || "nationalcharacter".equals(target) || "nationalchar".equals(target);
+    boolean fixed = FIXED_CHARACTER_TARGETS.contains(target);
     if (length == null && fixed) {
       length = 1;
     }
@@ -1401,6 +1408,18 @@ public final class DateTimeFunctions {
       return text.substring(0, text.offsetByCodePoints(0, length));
     }
     return fixed ? text + " ".repeat(length - characters) : text;
+  }
+
+  /**
+   * Spells scalar Booleans for explicit character CAST without changing JDBC text
+   * rendering.
+   *
+   * @param value
+   *          source value, possibly null
+   * @return SQL Boolean spelling or the ordinary character CAST representation
+   */
+  private static String characterCastText(Object value) {
+    return value instanceof Boolean bool ? (bool ? "TRUE" : "FALSE") : SqlText.cast(value);
   }
 
   /**

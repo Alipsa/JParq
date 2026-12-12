@@ -59,7 +59,7 @@ public final class SqlText {
   /**
    * Converts a value for an explicit character CAST, preserving SQL NULL. Binary
    * inputs are decoded as UTF-8; reference arrays retain their element text
-   * across materialization. Boolean values use the SQL spellings TRUE and FALSE.
+   * across materialization.
    *
    * @param value
    *          SQL value to convert
@@ -70,9 +70,6 @@ public final class SqlText {
    *           if binary data is not valid UTF-8, carrying SQLState 22021
    */
   public static String cast(Object value) {
-    if (value instanceof Boolean bool) {
-      return bool ? "TRUE" : "FALSE";
-    }
     if (value instanceof byte[] bytes) {
       return decodeBinary(ByteBuffer.wrap(bytes));
     }

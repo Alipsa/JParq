@@ -4,6 +4,9 @@
 
 - **Behavior change:** Fixed-width character casts now pad short results with spaces. Boolean-to-character
   casts use `TRUE` and `FALSE` and reject insufficient target lengths with SQLState `22018` (#369).
+  Character comparisons now use PAD SPACE semantics, including joins, DISTINCT, set operations, grouping,
+  and window partitions; trailing U+0020 spaces do not distinguish equal text. LIKE retains its pattern rules,
+  and JDBC Boolean scalar and array rendering retain their existing lowercase spelling.
 
 - **Behavior change:** Reject comparison, addition, and subtraction between year-month and day-time intervals
   with SQLState 42000, including typed NULLs and empty inputs. Support interval multiplication by numeric values

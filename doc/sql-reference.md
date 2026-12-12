@@ -876,6 +876,14 @@ window arithmetic, and `COALESCE` outside CASE.
 - The standard `NATIONAL CHARACTER`, `NATIONAL CHAR`, and `NATIONAL CHARACTER VARYING` spellings behave like
   `NCHAR`/`NVARCHAR`.
 
+**Character comparisons**
+
+The default character collation uses PAD SPACE: shorter operands are compared as if extended with U+0020 spaces.
+Trailing spaces therefore do not distinguish character equality, joins, DISTINCT, set operations, GROUP BY, or
+window partitions. This applies to both fixed-width and varying-width character values. Only U+0020 is padding;
+tabs and nonbreaking spaces remain significant. Returned values retain their spaces, and LIKE matches the actual
+characters without padding either operand.
+
 **Binary values**
 
 - Hex literals (`X'41'`, `0x41`) and JDBC `setBytes`/`setObject(ByteBuffer)` parameters return `byte[]`. Hex

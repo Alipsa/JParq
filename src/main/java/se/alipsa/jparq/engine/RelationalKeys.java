@@ -125,8 +125,9 @@ public final class RelationalKeys {
 
   /**
    * Builds a value key without boxing already compatible scalar integers again.
-   * Decimal keys always ignore scale. Structured values still snapshot and
-   * normalize their nested contents.
+   * Character keys ignore trailing U+0020 spaces under PAD SPACE. Decimal keys
+   * always ignore scale. Structured values still snapshot and normalize their
+   * nested contents.
    *
    * @param value
    *          the scalar or structured value
@@ -177,7 +178,7 @@ public final class RelationalKeys {
       return Collections.unmodifiableMap(fields);
     }
     if (value instanceof EnumSymbol symbol) {
-      return symbol.toString();
+      return PadSpaceCollation.key(symbol.toString());
     }
     if (value instanceof Fixed fixed) {
       return value(fixed.bytes());
@@ -191,6 +192,6 @@ public final class RelationalKeys {
       copy.get(bytes);
       return ByteBuffer.wrap(bytes).asReadOnlyBuffer();
     }
-    return value instanceof CharSequence text ? text.toString() : value;
+    return value instanceof CharSequence text ? PadSpaceCollation.key(text.toString()) : value;
   }
 }

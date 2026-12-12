@@ -1029,7 +1029,10 @@ public final class JoinRecordReader implements RecordReader, ColumnMappingProvid
       if (leftValue == null || rightValue == null) {
         return false;
       }
-      if (!Objects.equals(leftValue, rightValue)) {
+      boolean equal = leftValue instanceof CharSequence && rightValue instanceof CharSequence
+          ? SqlComparisons.typedCompare(leftValue, rightValue) == 0
+          : Objects.equals(leftValue, rightValue);
+      if (!equal) {
         return false;
       }
     }
