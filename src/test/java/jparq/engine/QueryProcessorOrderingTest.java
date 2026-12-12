@@ -185,7 +185,7 @@ class QueryProcessorOrderingTest {
    * @return the join schema
    */
   private static Schema usingJoinSchema() {
-    Schema schema = Schema.createRecord("join_record", null, null, false);
+    final Schema schema = Schema.createRecord("join_record", null, null, false);
     List<Schema.Field> fields = new ArrayList<>();
     fields.add(new Schema.Field("id", Schema.create(Schema.Type.INT), null, null));
     fields.add(new Schema.Field("a__v", Schema.create(Schema.Type.INT), null, null));

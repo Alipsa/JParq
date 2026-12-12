@@ -258,8 +258,8 @@ class WindowFunctionScopeTest {
         "SELECT model, ROW_NUMBER() OVER w AS rn FROM mtcars WHERE cyl = ? WINDOW w AS (ORDER BY mpg) ORDER BY rn",
         "Named windows are not supported: w");
     assertRejectedAtPreparation(pushdown,
-        "SELECT mpg, ROW_NUMBER() OVER w AS rn FROM mtcars WHERE CURRENT_DATE IS NOT NULL WINDOW w AS (ORDER BY mpg DESC)"
-            + " ORDER BY rn LIMIT 3",
+        "SELECT mpg, ROW_NUMBER() OVER w AS rn FROM mtcars WHERE CURRENT_DATE IS NOT NULL"
+            + " WINDOW w AS (ORDER BY mpg DESC) ORDER BY rn LIMIT 3",
         "Named windows are not supported: w");
   }
 
@@ -341,9 +341,8 @@ class WindowFunctionScopeTest {
       // leak into the nested scope.
       assertEquals(List.of(32),
           columns(connection, "SELECT COUNT(*) FROM mtcars WHERE cyl IN (SELECT ROW_NUMBER() OVER () FROM mtcars b)"));
-      assertEquals(3, rows(connection,
-          "SELECT cyl FROM mtcars GROUP BY cyl HAVING COUNT(*) > (SELECT MAX(x.rn) - 30 FROM (SELECT ROW_NUMBER() OVER ()"
-              + " AS rn FROM mtcars) x)"));
+      assertEquals(3, rows(connection, "SELECT cyl FROM mtcars GROUP BY cyl HAVING COUNT(*) >"
+          + " (SELECT MAX(x.rn) - 30 FROM (SELECT ROW_NUMBER() OVER () AS rn FROM mtcars) x)"));
       assertEquals(List.of(366), columns(connection,
           "SELECT COUNT(*) FROM mtcars a JOIN mtcars b ON a.cyl = b.cyl AND EXISTS (SELECT ROW_NUMBER() OVER () FROM"
               + " mtcars c)"));
@@ -356,8 +355,8 @@ class WindowFunctionScopeTest {
               + " rn FROM t)"));
       assertEquals(List.of(32), columns(connection,
           "SELECT COUNT(*) FROM mtcars WHERE cyl < ANY (SELECT ROW_NUMBER() OVER () FROM mtcars b)"));
-      assertEquals(List.of(32), columns(connection,
-          "SELECT COUNT(*) FROM mtcars WHERE cyl IN (SELECT rn FROM (SELECT ROW_NUMBER() OVER () AS rn FROM mtcars) x)"));
+      assertEquals(List.of(32), columns(connection, "SELECT COUNT(*) FROM mtcars WHERE cyl IN"
+          + " (SELECT rn FROM (SELECT ROW_NUMBER() OVER () AS rn FROM mtcars) x)"));
       // A parenthesized plain select is not a set operation, so its ORDER BY is
       // accepted, not rejected. The clause is silently dropped until #412 is
       // fixed, so only the row count is pinned, not any ordering.

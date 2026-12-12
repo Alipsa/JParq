@@ -564,8 +564,10 @@ public final class DateTimeFunctions {
    * value/unit pairs in a single string. Expression operands are evaluated with
    * row context by the value evaluator and are rejected here.
    *
+   * <p>
    * Fractional seconds beyond a declared seconds precision are truncated to the
    * declared digits, matching the standard's interval literal rules.
+   * </p>
    *
    * @param expr
    *          the interval expression
@@ -583,7 +585,6 @@ public final class DateTimeFunctions {
     if (expr == null) {
       return TemporalInterval.of(Period.ZERO, Duration.ZERO);
     }
-    IntervalQualifier qualifier = expr.getIntervalQualifier();
     String unit = intervalUnit(expr);
     if (expr.getExpression() != null) {
       String message = "Unsupported interval expression operand: " + SqlExceptions.describe(expr);
@@ -597,6 +598,7 @@ public final class DateTimeFunctions {
         && expr.getParameter() != null && expr.getParameter().replace("'", "").matches("[+-]?\\d*\\.\\d+")) {
       throw SqlExceptions.syntaxFailure("Fractional fields require SECOND in an INTERVAL literal: " + expr);
     }
+    IntervalQualifier qualifier = expr.getIntervalQualifier();
     rejectFractionalQualifier(qualifier, expr);
     Integer precision = qualifier == null ? null : qualifier.getFractionalSecondsPrecision();
     try {
