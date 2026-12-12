@@ -20,11 +20,12 @@ import se.alipsa.jparq.helper.TemporalInterval;
  * SQL value comparisons shared by the expression evaluators.
  *
  * <p>
- * Comparisons follow SQL-style type coercion rules. A {@code null} return value
- * represents SQL UNKNOWN, used for NULL operands and for values that cannot be
- * compared. Floating-point values use one total order, matching PostgreSQL and
- * DuckDB: {@code -Infinity < every finite value < +Infinity < NaN}, where NaN
- * equals NaN and {@code -0.0} equals {@code 0.0}.
+ * Character operands use the default PAD SPACE collation. Comparisons follow
+ * SQL-style type coercion rules. A {@code null} return value represents SQL
+ * UNKNOWN, used for NULL operands and for values that cannot be compared.
+ * Floating-point values use one total order, matching PostgreSQL and DuckDB:
+ * {@code -Infinity < every finite value < +Infinity < NaN}, where NaN equals
+ * NaN and {@code -0.0} equals {@code 0.0}.
  * </p>
  */
 public final class SqlComparisons {
@@ -55,6 +56,9 @@ public final class SqlComparisons {
   public static int typedCompare(Object l, Object r) {
     if (l instanceof Number ln && r instanceof Number rn) {
       return compareNumbers(ln, rn);
+    }
+    if (l instanceof CharSequence left && r instanceof CharSequence right) {
+      return PadSpaceCollation.compare(left.toString(), right.toString());
     }
     if (l instanceof Boolean && r instanceof Boolean) {
       return Boolean.compare((Boolean) l, (Boolean) r);

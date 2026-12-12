@@ -136,6 +136,24 @@ public final class JSqlParserSupport {
 
       /** {@inheritDoc} */
       @Override
+      public <S> Void visit(TableFunction function, S context) {
+        expressions.visitClause(StatementExpressionVisitor.Clause.TABLE_FUNCTION, () -> {
+          if (function.getFunction() != null) {
+            function.getFunction().accept(getExpressionVisitor(), context);
+          }
+          if (function.getRowsFromFunctions() != null) {
+            for (Function rowsFrom : function.getRowsFromFunctions()) {
+              if (rowsFrom != null) {
+                rowsFrom.accept(getExpressionVisitor(), context);
+              }
+            }
+          }
+        });
+        return null;
+      }
+
+      /** {@inheritDoc} */
+      @Override
       public <S> Void visitJoins(Collection<Join> joins, S context) {
         if (joins != null) {
           for (Join join : joins) {
@@ -161,24 +179,6 @@ public final class JSqlParserSupport {
             }
           }
         }
-        return null;
-      }
-
-      /** {@inheritDoc} */
-      @Override
-      public <S> Void visit(TableFunction function, S context) {
-        expressions.visitClause(StatementExpressionVisitor.Clause.TABLE_FUNCTION, () -> {
-          if (function.getFunction() != null) {
-            function.getFunction().accept(getExpressionVisitor(), context);
-          }
-          if (function.getRowsFromFunctions() != null) {
-            for (Function rowsFrom : function.getRowsFromFunctions()) {
-              if (rowsFrom != null) {
-                rowsFrom.accept(getExpressionVisitor(), context);
-              }
-            }
-          }
-        });
         return null;
       }
     };

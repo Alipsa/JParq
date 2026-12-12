@@ -388,7 +388,17 @@ public final class ParquetFilterBuilder {
         case BOOLEAN -> coerced instanceof Boolean bool
             ? Optional.ofNullable(buildBoolean(booleanColumn(col), op, bool))
             : Optional.empty();
-        case STRING -> Optional.ofNullable(buildBinary(binaryColumn(col), op, Binary.fromString(coerced.toString())));
+        case STRING -> switch (op.getStringExpression()) {
+          case "=" -> {
+            String key = PadSpaceCollation.key(coerced.toString());
+            var column = binaryColumn(col);
+            FilterPredicate range = and(gtEq(column, Binary.fromString(key)), lt(column, Binary.fromString(key + "!")));
+            yield Optional.of(and(range, userDefined(column, new CharacterPredicate(key, "="))));
+          }
+          case "<>", "!=", "<", ">", "<=", ">=" -> Optional
+              .of(userDefined(binaryColumn(col), new CharacterPredicate(coerced.toString(), op.getStringExpression())));
+          default -> Optional.empty();
+        };
         default -> Optional.empty();
       };
     } catch (ArithmeticException | NumberFormatException exception) {
@@ -769,30 +779,6 @@ public final class ParquetFilterBuilder {
       case "=" -> eq(c, v);
       case "<>", "!=" -> and(notEq(c, v), notEq(c, null));
       default -> null; // no ordering for booleans
-    };
-  }
-
-  /**
-   * Build a binary (string-backed) predicate for the given operator and value.
-   *
-   * @param c
-   *          the Parquet binary column
-   * @param op
-   *          the binary operator
-   * @param v
-   *          the literal value as Binary
-   * @return FilterPredicate, or null if the operator is unsupported
-   */
-  private static FilterPredicate buildBinary(org.apache.parquet.filter2.predicate.Operators.BinaryColumn c,
-      BinaryExpression op, Binary v) {
-    return switch (op.getStringExpression()) {
-      case "=" -> eq(c, v);
-      case "<>", "!=" -> and(notEq(c, v), notEq(c, null));
-      case "<" -> lt(c, v);
-      case ">" -> gt(c, v);
-      case "<=" -> ltEq(c, v);
-      case ">=" -> gtEq(c, v);
-      default -> null;
     };
   }
 

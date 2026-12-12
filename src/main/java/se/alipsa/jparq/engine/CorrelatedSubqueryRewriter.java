@@ -692,7 +692,7 @@ public final class CorrelatedSubqueryRewriter {
       String column = matcher.group(2);
       String normalizedQualifier = normalizeIdentifier(qualifier);
       Object value = valueResolver.apply(normalizedQualifier, column);
-      String literal = toSqlLiteral(value);
+      final String literal = toSqlLiteral(value);
       columns.add(column);
       refs.add(new QualifiedColumn(normalizedQualifier, column));
       if (value instanceof CorrelatedBindings.Reference reference) {
