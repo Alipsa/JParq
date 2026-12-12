@@ -56,6 +56,11 @@ validated.
 
 `DISTINCT` queries can use pushed-down filters too.
 
+Character comparisons use the same PAD SPACE collation in Parquet record filtering and Java evaluation.
+Binary min/max statistics cannot safely represent that collation, so character comparison predicates retain
+row groups and pages when pruning would rely on those bounds. Dictionary and record filtering still apply
+the SQL comparison. LIKE prefix ranges still use binary statistics and retain the exact pattern check in Java.
+
 ### Evaluated in Java instead
 
 - `ILIKE`, escaped patterns, and prefixes containing `_`

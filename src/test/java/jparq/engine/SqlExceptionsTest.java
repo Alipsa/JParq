@@ -473,9 +473,10 @@ class SqlExceptionsTest {
         leakCases(List.of("SELECT (SELECT n.cyl FROM nosuchtable n WHERE n.cyl = m.cyl) FROM mtcars m",
             "SELECT m.cyl FROM mtcars m WHERE m.cyl IN (SELECT n.cyl FROM nosuchtable n WHERE n.cyl = m.cyl)",
             "SELECT m.cyl FROM mtcars m, LATERAL (SELECT n.cyl FROM nosuchtable n WHERE n.cyl = m.cyl) l"), false),
-        leakCases(List.of(
-            "SELECT * FROM (SELECT (SELECT n.cyl FROM nosuchtable n WHERE n.cyl = m.cyl) c FROM mtcars m) x",
-            "SELECT * FROM (SELECT m.cyl FROM mtcars m WHERE EXISTS (SELECT 1 FROM nosuchtable n WHERE n.cyl = m.cyl)) x"),
+        leakCases(
+            List.of("SELECT * FROM (SELECT (SELECT n.cyl FROM nosuchtable n WHERE n.cyl = m.cyl) c FROM mtcars m) x",
+                "SELECT * FROM (SELECT m.cyl FROM mtcars m WHERE EXISTS"
+                    + " (SELECT 1 FROM nosuchtable n WHERE n.cyl = m.cyl)) x"),
             true));
   }
 
