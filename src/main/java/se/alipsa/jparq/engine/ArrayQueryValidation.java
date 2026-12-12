@@ -407,8 +407,7 @@ public final class ArrayQueryValidation {
    * @return numeric type, or null for nonnumeric or unresolved operands
    */
   private static NumericType numericOperand(Expression expression, Scope scope) {
-    return NumericExpressionTypes.resolve(expression,
-        column -> NumericExpressionTypes.numeric(scope.columns().apply(column)),
+    return NumericExpressionTypes.resolveWithSchemas(expression, scope.columns(),
         nested -> projectedValue(nested, scope));
   }
 

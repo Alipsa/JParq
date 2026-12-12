@@ -27,6 +27,7 @@ import org.apache.avro.generic.GenericRecord;
 import se.alipsa.jparq.engine.function.DateTimeFunctions;
 import se.alipsa.jparq.helper.IntervalType;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
+import se.alipsa.jparq.helper.TemporalInterval;
 import se.alipsa.jparq.helper.TemporalValueType;
 
 /**
@@ -148,6 +149,8 @@ public final class AvroCoercions {
 
   /**
    * Coerces a literal value to match the target schema type where possible.
+   * Interval operands retain their type against numeric targets so comparisons
+   * reject incompatible types instead of parsing a single interval field.
    *
    * @param lit
    *          the literal value
@@ -171,7 +174,10 @@ public final class AvroCoercions {
         throw SqlExceptions.syntaxFailure("Cannot compare binary and nonbinary operands");
       }
     }
-    if (IntervalType.matches(effective)) {
+    if (IntervalType.matches(effective)
+        || lit instanceof TemporalInterval && NumericExpressionTypes.numeric(effective) != null) {
+      // Preserve interval types so comparison validation can reject numeric or
+      // character partners instead of parsing a single-field interval as a number.
       return lit;
     }
     if (effective.getLogicalType() instanceof LogicalTypes.Decimal) {

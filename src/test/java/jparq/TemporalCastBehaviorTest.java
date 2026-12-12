@@ -4,10 +4,21 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import java.math.BigDecimal;
 import java.nio.file.Path;
+import java.sql.Date;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.sql.Types;
 import java.util.List;
+import org.apache.avro.LogicalTypes;
+import org.apache.avro.Schema;
+import org.apache.avro.SchemaBuilder;
+import org.apache.avro.generic.GenericData;
+import org.apache.avro.generic.GenericRecord;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.parquet.avro.AvroParquetWriter;
+import org.apache.parquet.hadoop.util.HadoopOutputFile;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -38,7 +49,8 @@ class TemporalCastBehaviorTest {
   void rejectsKnownNumericSources(String target) throws Exception {
     try (var connection = DriverManager.getConnection(url())) {
       for (String source : List.of("5", "-5", "5.25", "5e2", "CAST(5 AS BIGINT)", "CAST(5 AS REAL)",
-          "CAST(5 AS DOUBLE)", "CAST(NULL AS INTEGER)", "CAST(NULL AS DECIMAL)", "cyl", "mpg", "cyl + 1")) {
+          "CAST(5 AS DOUBLE)", "CAST(NULL AS INTEGER)", "CAST(NULL AS DECIMAL)", "cyl", "mpg", "cyl + 1",
+          "CONVERT(INTEGER, cyl)", "CONVERT(cyl, INTEGER)", "CONVERT(DECIMAL, cyl)")) {
         String cast = "CAST(" + source + " AS " + target + ")";
         for (String sql : List.of("SELECT " + cast + " FROM mtcars", "SELECT " + cast + " FROM mtcars WHERE 1=0",
             "SELECT CASE WHEN 1=1 THEN NULL ELSE " + cast + " END FROM mtcars")) {
@@ -143,6 +155,111 @@ class TemporalCastBehaviorTest {
           assertNull(result.getObject(1));
         }
       }
+    }
+  }
+
+  /**
+   * DATE differences are numeric even when no rows or branches are evaluated.
+   *
+   * @param target
+   *          datetime target declaration
+   * @param directory
+   *          temporary fixture directory
+   * @throws Exception
+   *           if fixture creation or connection creation fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "DATE", "TIME", "TIMESTAMP"
+  })
+  void rejectsDateDifferencesDuringPreparation(String target, @TempDir Path directory) throws Exception {
+    writeTemporalFixture(directory);
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      for (String source : List.of("d - d", "d - DATE '2020-01-01'", "DATE '2020-01-01' - d", "(d - d) + 1",
+          "COALESCE(d - d, 0)", "CONVERT(INTEGER, d - d)")) {
+        String cast = "CAST(" + source + " AS " + target + ")";
+        for (String sql : List.of("SELECT " + cast + " FROM temporal", "SELECT " + cast + " FROM temporal WHERE 1=0",
+            "SELECT CASE WHEN 1=1 THEN NULL ELSE " + cast + " END FROM temporal",
+            "SELECT CAST(x AS " + target + ") FROM (SELECT " + source + " AS x FROM temporal) t WHERE 1=0",
+            "SELECT CAST((SELECT " + source + " FROM temporal WHERE id=1) AS " + target + ")")) {
+          assertEquals("42000",
+              assertThrows(SQLException.class, () -> connection.prepareStatement(sql), sql).getSQLState(), sql);
+        }
+      }
+    }
+  }
+
+  /**
+   * Physical DATE and timestamp columns retain temporal decoding through CAST.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @param directory
+   *          temporary fixture directory
+   * @throws Exception
+   *           if fixture creation or query execution fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void castsStoredTemporalColumns(boolean predicate, boolean projection, @TempDir Path directory) throws Exception {
+    writeTemporalFixture(directory);
+    String database = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown="
+        + projection;
+    try (var connection = DriverManager.getConnection(database);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT CAST(d AS TIMESTAMP), CAST(ts_millis AS DATE), "
+            + "CAST(ts_micros AS DATE) FROM temporal ORDER BY id")) {
+      assertTrue(result.next());
+      assertEquals(Timestamp.valueOf("2024-02-29 00:00:00"), result.getObject(1));
+      assertEquals(Date.valueOf("2024-02-29").toLocalDate(),
+          assertInstanceOf(Date.class, result.getObject(2)).toLocalDate());
+      assertEquals(Date.valueOf("2024-02-29").toLocalDate(),
+          assertInstanceOf(Date.class, result.getObject(3)).toLocalDate());
+      assertTrue(result.next());
+      for (int column = 1; column <= 3; column++) {
+        assertNull(result.getObject(column));
+        assertTrue(result.wasNull());
+      }
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Writes temporal logical types using their physical integer representations,
+   * followed by a row containing SQL NULLs.
+   *
+   * @param directory
+   *          temporary fixture directory
+   * @throws Exception
+   *           if the fixture cannot be written
+   */
+  private static void writeTemporalFixture(Path directory) throws Exception {
+    Schema nil = Schema.create(Schema.Type.NULL);
+    Schema schema = SchemaBuilder.record("temporal").fields().requiredInt("id").name("d")
+        .type(Schema.createUnion(nil, LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT)))).noDefault()
+        .name("ts_millis")
+        .type(Schema.createUnion(nil, LogicalTypes.timestampMillis().addToSchema(Schema.create(Schema.Type.LONG))))
+        .noDefault().name("ts_micros")
+        .type(Schema.createUnion(nil, LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG))))
+        .noDefault().endRecord();
+    var file = new org.apache.hadoop.fs.Path(directory.resolve("temporal.parquet").toUri());
+    var configuration = new Configuration(false);
+    try (var writer = AvroParquetWriter.<GenericRecord>builder(HadoopOutputFile.fromPath(file, configuration))
+        .withSchema(schema).withConf(configuration).build()) {
+      var row = new GenericData.Record(schema);
+      row.put("id", 1);
+      row.put("d", (int) Date.valueOf("2024-02-29").toLocalDate().toEpochDay());
+      var timestamp = Timestamp.valueOf("2024-02-29 12:34:56.123456").toInstant();
+      row.put("ts_millis", timestamp.toEpochMilli());
+      row.put("ts_micros", timestamp.getEpochSecond() * 1_000_000 + timestamp.getNano() / 1000);
+      writer.write(row);
+      var nulls = new GenericData.Record(schema);
+      nulls.put("id", 2);
+      writer.write(nulls);
     }
   }
 

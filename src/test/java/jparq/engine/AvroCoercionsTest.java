@@ -21,11 +21,28 @@ import org.apache.avro.generic.GenericRecord;
 import org.junit.jupiter.api.Test;
 import se.alipsa.jparq.engine.AvroCoercions;
 import se.alipsa.jparq.engine.Identifier;
+import se.alipsa.jparq.engine.SqlComparisons;
 import se.alipsa.jparq.engine.SqlExceptions;
 import se.alipsa.jparq.helper.TemporalInterval;
 
 /** Unit tests for {@link AvroCoercions}. */
 class AvroCoercionsTest {
+
+  /**
+   * A single-field interval cannot become a number during comparison coercion.
+   */
+  @Test
+  void numericCoercionPreservesIntervalTypes() {
+    TemporalInterval interval = TemporalInterval.parse("7", "DAY");
+    for (Schema schema : java.util.List.of(Schema.create(Schema.Type.INT), Schema.create(Schema.Type.LONG),
+        Schema.create(Schema.Type.FLOAT), Schema.create(Schema.Type.DOUBLE),
+        LogicalTypes.decimal(10, 0).addToSchema(Schema.create(Schema.Type.BYTES)))) {
+      Object coerced = AvroCoercions.coerceLiteral(interval, schema);
+      assertSame(interval, coerced);
+      var failure = assertThrows(IllegalArgumentException.class, () -> SqlComparisons.typedCompare(29L, coerced));
+      assertEquals("42000", SqlExceptions.findSqlStateFailure(failure).getSQLState());
+    }
+  }
 
   /**
    * Rejects text coercion and temporal fallback text without losing provenance.
