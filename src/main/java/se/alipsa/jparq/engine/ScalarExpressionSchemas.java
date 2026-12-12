@@ -20,6 +20,7 @@ import net.sf.jsqlparser.expression.TimestampValue;
 import net.sf.jsqlparser.schema.Column;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
+import se.alipsa.jparq.NumericType;
 import se.alipsa.jparq.engine.function.DateTimeFunctions;
 import se.alipsa.jparq.helper.IntervalType;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
@@ -199,6 +200,47 @@ public final class ScalarExpressionSchemas {
     if (IntervalType.matches(source) || type != Types.NULL && type != Types.OTHER
         && !JdbcTypeMapper.isCharacterType(type) && !JdbcTypeMapper.isBinaryType(type)) {
       throw SqlExceptions.syntaxFailure("Binary CAST requires a character or binary operand");
+    }
+  }
+
+  /**
+   * Identifies datetime CAST targets, including explicit zone clauses and
+   * aliases.
+   *
+   * @param cast
+   *          SQL CAST declaration
+   * @return whether the target is a datetime type
+   */
+  public static boolean isTemporalCast(CastExpression cast) {
+    if (cast.isDate() || cast.isTime() || cast.isTimeStamp()) {
+      return true;
+    }
+    String type = cast.getColDataType() == null ? null : cast.getColDataType().getDataType();
+    return switch (normalizeTypeName(type)) {
+      case "date", "time", "timestamp", "datetime", "timewithouttimezone", "timestampwithouttimezone",
+          "timewithtimezone", "timestampwithtimezone" ->
+        true;
+      default -> false;
+    };
+  }
+
+  /**
+   * Rejects numeric-to-datetime casts before rows or conditional branches
+   * execute. Unknown parameter types are checked when their values are evaluated.
+   *
+   * @param cast
+   *          SQL CAST declaration
+   * @param sources
+   *          scoped operand numeric type resolver
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 if the source is numeric
+   */
+  public static void validateTemporalCast(CastExpression cast, Function<Expression, NumericType> sources) {
+    if (!isTemporalCast(cast)) {
+      return;
+    }
+    if (sources.apply(cast.getLeftExpression()) != null) {
+      throw SqlExceptions.syntaxFailure("Cannot cast a numeric operand to a datetime type");
     }
   }
 

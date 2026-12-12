@@ -672,25 +672,39 @@ public class DateTimeFunctionsTest {
   }
 
   // Additional tests for toTimestamp, toDate, toTime
+  /**
+   * Verifies timestamp helper conversion and rejects numeric SQL timestamp casts.
+   */
   @Test
   void testToTimestampWithNumber() {
     long millis = 1672531200000L; // 2023-01-01 00:00:00 UTC
     Timestamp expected = new Timestamp(millis);
-    assertEquals(expected, DateTimeFunctions.castLiteral(createCastExpression("TIMESTAMP"), millis));
+    assertEquals(expected, DateTimeFunctions.toTimestamp(millis));
+    var failure = assertThrows(IllegalArgumentException.class,
+        () -> DateTimeFunctions.castLiteral(createCastExpression("TIMESTAMP"), millis));
+    assertEquals("42000", SqlExceptions.findSqlStateFailure(failure).getSQLState());
   }
 
+  /** Verifies date helper conversion and rejects numeric SQL date casts. */
   @Test
   void testToDateWithNumber() {
     long millis = 1672531200000L; // 2023-01-01
     Date expected = new Date(millis);
-    assertEquals(expected, DateTimeFunctions.castLiteral(createCastExpression("DATE"), millis));
+    assertEquals(expected, DateTimeFunctions.toDate(millis));
+    var failure = assertThrows(IllegalArgumentException.class,
+        () -> DateTimeFunctions.castLiteral(createCastExpression("DATE"), millis));
+    assertEquals("42000", SqlExceptions.findSqlStateFailure(failure).getSQLState());
   }
 
+  /** Verifies time helper conversion and rejects numeric SQL time casts. */
   @Test
   void testToTimeWithNumber() {
     long millis = 37800000L; // 10:30:00
     Time expected = new Time(millis);
-    assertEquals(expected, DateTimeFunctions.castLiteral(createCastExpression("TIME"), millis));
+    assertEquals(expected, DateTimeFunctions.toTime(millis));
+    var failure = assertThrows(IllegalArgumentException.class,
+        () -> DateTimeFunctions.castLiteral(createCastExpression("TIME"), millis));
+    assertEquals("42000", SqlExceptions.findSqlStateFailure(failure).getSQLState());
   }
 
   @Test

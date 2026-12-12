@@ -17,6 +17,7 @@ import net.sf.jsqlparser.expression.ExtractExpression;
 import net.sf.jsqlparser.expression.LongValue;
 import net.sf.jsqlparser.expression.NullValue;
 import net.sf.jsqlparser.expression.SignedExpression;
+import net.sf.jsqlparser.expression.TranscodingFunction;
 import net.sf.jsqlparser.expression.operators.arithmetic.Addition;
 import net.sf.jsqlparser.expression.operators.arithmetic.Division;
 import net.sf.jsqlparser.expression.operators.arithmetic.Modulo;
@@ -94,18 +95,68 @@ public final class NumericExpressionTypes {
    */
   public static NumericType resolve(Expression expression, Function<Column, NumericType> columns,
       Function<Select, Schema> scalarSchemas, Function<Select, NumericType> scalarNumbers) {
+    return resolve(expression, columns, scalarSchemas, scalarNumbers, column -> null);
+  }
+
+  /**
+   * Resolves numeric expressions with full source schemas, including DATE
+   * subtraction and column-aware cast-style CONVERT argument ordering.
+   *
+   * @param expression
+   *          expression to resolve
+   * @param columns
+   *          declared source column schemas
+   * @param scalarSchemas
+   *          independently scoped scalar subquery schemas
+   * @return numeric type, or null for unknown or nonnumeric expressions
+   */
+  public static NumericType resolveWithSchemas(Expression expression, Function<Column, Schema> columns,
+      Function<Select, Schema> scalarSchemas) {
+    return resolve(expression, column -> numeric(columns.apply(column)), scalarSchemas,
+        select -> numeric(scalarSchemas.apply(select)), columns);
+  }
+
+  /**
+   * Resolves numeric types while retaining datetime source declarations.
+   *
+   * @param expression
+   *          expression to resolve
+   * @param columns
+   *          numeric source declarations
+   * @param scalarSchemas
+   *          scalar subquery schemas
+   * @param scalarNumbers
+   *          numeric scalar declarations, including unbounded decimals
+   * @param columnSchemas
+   *          full source declarations, or an unresolved schema resolver
+   * @return numeric type, or null when unresolved or nonnumeric
+   */
+  private static NumericType resolve(Expression expression, Function<Column, NumericType> columns,
+      Function<Select, Schema> scalarSchemas, Function<Select, NumericType> scalarNumbers,
+      Function<Column, Schema> columnSchemas) {
+    if (expression instanceof TranscodingFunction) {
+      CastExpression cast = CastExpressions.asCast(expression,
+          name -> columnSchemas.apply(new Column(name)) != null || columns.apply(new Column(name)) != null);
+      return cast == null ? null : resolve(cast, columns, scalarSchemas, scalarNumbers, columnSchemas);
+    }
+    if (expression instanceof Subtraction subtraction
+        && isDate(subtraction.getLeftExpression(), columnSchemas, scalarSchemas)
+        && isDate(subtraction.getRightExpression(), columnSchemas, scalarSchemas)) {
+      return NumericType.of(Types.BIGINT, 0, 0);
+    }
     if (expression instanceof Select select) {
       NumericType declared = scalarNumbers.apply(select);
       return declared == null ? numeric(scalarSchemas.apply(select)) : declared;
     }
     if (expression instanceof ParenthesedExpressionList<?> list && list.size() == 1) {
-      return resolve(list.getFirst(), columns, scalarSchemas, scalarNumbers);
+      return resolve(list.getFirst(), columns, scalarSchemas, scalarNumbers, columnSchemas);
     }
     if (expression instanceof Column column) {
       return columns.apply(column);
     }
     if (expression instanceof CaseExpression choice) {
-      return commonBranches(ExpressionBranches.caseResults(choice), columns, scalarSchemas, scalarNumbers);
+      return commonBranches(ExpressionBranches.caseResults(choice), columns, scalarSchemas, scalarNumbers,
+          columnSchemas);
     }
     if (expression instanceof ExtractExpression extract) {
       return "SECOND".equalsIgnoreCase(extract.getName())
@@ -128,7 +179,7 @@ public final class NumericExpressionTypes {
       String name = cast.getColDataType().getDataType().replace(" ", "").toUpperCase(Locale.ROOT);
       if (DecimalCasts.isDecimalType(name)) {
         var declared = DecimalCasts.declaredType(cast);
-        NumericType operand = resolve(cast.getLeftExpression(), columns, scalarSchemas, scalarNumbers);
+        NumericType operand = resolve(cast.getLeftExpression(), columns, scalarSchemas, scalarNumbers, columnSchemas);
         return declared != null
             ? NumericType.of(Types.DECIMAL, declared.getPrecision(), declared.getScale())
             : operand == null || operand.jdbcType() == Types.DOUBLE || operand.jdbcType() == Types.REAL
@@ -143,7 +194,7 @@ public final class NumericExpressionTypes {
           && literal.getBigIntegerValue().bitLength() >= 64 && literal.getBigIntegerValue().negate().bitLength() < 64) {
         return NumericType.of(Types.BIGINT, 0, 0);
       }
-      NumericType operand = resolve(signed.getExpression(), columns, scalarSchemas, scalarNumbers);
+      NumericType operand = resolve(signed.getExpression(), columns, scalarSchemas, scalarNumbers, columnSchemas);
       return operand == null
           ? null
           : operand.jdbcType() == Types.DECIMAL ? operand : operand.arithmetic(operand, Operation.ADD);
@@ -158,20 +209,20 @@ public final class NumericExpressionTypes {
         return declared;
       }
       if (("COALESCE".equals(name) || "IFNULL".equals(name)) && function.getParameters() != null) {
-        return commonBranches(function.getParameters(), columns, scalarSchemas, scalarNumbers);
+        return commonBranches(function.getParameters(), columns, scalarSchemas, scalarNumbers, columnSchemas);
       }
       Expression argument = function.getParameters() == null || function.getParameters().isEmpty()
           ? null
           : function.getParameters().getFirst();
       if ("NULLIF".equals(name)) {
-        return resolve(argument, columns, scalarSchemas, scalarNumbers);
+        return resolve(argument, columns, scalarSchemas, scalarNumbers, columnSchemas);
       }
-      NumericType aggregate = aggregateType(name, argument, columns, scalarSchemas, scalarNumbers);
+      NumericType aggregate = aggregateType(name, argument, columns, scalarSchemas, scalarNumbers, columnSchemas);
       if (aggregate != null) {
         return aggregate;
       }
       if ("ABS".equals(name) && argument != null) {
-        NumericType type = resolve(argument, columns, scalarSchemas, scalarNumbers);
+        NumericType type = resolve(argument, columns, scalarSchemas, scalarNumbers, columnSchemas);
         return type == null
             ? null
             : type.jdbcType() == Types.REAL || type.jdbcType() == Types.DOUBLE
@@ -185,14 +236,14 @@ public final class NumericExpressionTypes {
         case "ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE" -> NumericType.of(Types.BIGINT, 0, 0);
         case "PERCENT_RANK", "CUME_DIST" -> NumericType.of(Types.DOUBLE, 0, 0);
         case "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE" ->
-          resolve(analytic.getExpression(), columns, scalarSchemas, scalarNumbers);
-        default -> aggregateType(name, analytic.getExpression(), columns, scalarSchemas, scalarNumbers);
+          resolve(analytic.getExpression(), columns, scalarSchemas, scalarNumbers, columnSchemas);
+        default -> aggregateType(name, analytic.getExpression(), columns, scalarSchemas, scalarNumbers, columnSchemas);
       };
     }
     Operation operation = operation(expression);
     if (operation != null && expression instanceof BinaryExpression binary) {
-      NumericType left = resolve(binary.getLeftExpression(), columns, scalarSchemas, scalarNumbers);
-      NumericType right = resolve(binary.getRightExpression(), columns, scalarSchemas, scalarNumbers);
+      NumericType left = resolve(binary.getLeftExpression(), columns, scalarSchemas, scalarNumbers, columnSchemas);
+      NumericType right = resolve(binary.getRightExpression(), columns, scalarSchemas, scalarNumbers, columnSchemas);
       if (left == null && isNull(binary.getLeftExpression(), scalarSchemas)) {
         left = right;
       }
@@ -217,17 +268,20 @@ public final class NumericExpressionTypes {
    *          scalar subquery declarations
    * @param scalarNumbers
    *          numeric scalar declarations
+   * @param columnSchemas
+   *          full source declarations
    * @return aggregate result type, or null for unknown or nonnumeric operands
    */
   private static NumericType aggregateType(String name, Expression argument, Function<Column, NumericType> columns,
-      Function<Select, Schema> scalarSchemas, Function<Select, NumericType> scalarNumbers) {
+      Function<Select, Schema> scalarSchemas, Function<Select, NumericType> scalarNumbers,
+      Function<Column, Schema> columnSchemas) {
     if ("COUNT".equals(name)) {
       return NumericType.of(Types.BIGINT, 0, 0);
     }
     if (!isAggregate(name) || argument == null) {
       return null;
     }
-    NumericType type = resolve(argument, columns, scalarSchemas, scalarNumbers);
+    NumericType type = resolve(argument, columns, scalarSchemas, scalarNumbers, columnSchemas);
     if (type == null) {
       return null;
     }
@@ -256,22 +310,42 @@ public final class NumericExpressionTypes {
    *          scalar subquery declarations
    * @param scalarNumbers
    *          numeric scalar declarations
+   * @param columnSchemas
+   *          full source declarations
    * @return common numeric type, or null if any non-NULL branch is unresolved
    */
   private static NumericType commonBranches(List<? extends Expression> branches, Function<Column, NumericType> columns,
-      Function<Select, Schema> scalarSchemas, Function<Select, NumericType> scalarNumbers) {
+      Function<Select, Schema> scalarSchemas, Function<Select, NumericType> scalarNumbers,
+      Function<Column, Schema> columnSchemas) {
     NumericType common = null;
     for (Expression branch : branches) {
       if (isNull(branch, scalarSchemas)) {
         continue;
       }
-      NumericType type = resolve(branch, columns, scalarSchemas, scalarNumbers);
+      NumericType type = resolve(branch, columns, scalarSchemas, scalarNumbers, columnSchemas);
       if (type == null) {
         return null;
       }
       common = common(common, type);
     }
     return common;
+  }
+
+  /**
+   * Recognizes DATE declarations using the shared temporal type resolver.
+   *
+   * @param expression
+   *          possible DATE operand
+   * @param columns
+   *          full source column declarations
+   * @param scalarSchemas
+   *          independently scoped scalar subquery declarations
+   * @return whether the operand has a known DATE declaration
+   */
+  private static boolean isDate(Expression expression, Function<Column, Schema> columns,
+      Function<Select, Schema> scalarSchemas) {
+    return JdbcTypeMapper
+        .mapSchemaToJdbcType(IntervalExpressionTypes.resolveTemporal(expression, columns, scalarSchemas)) == Types.DATE;
   }
 
   /**

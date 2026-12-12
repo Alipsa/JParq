@@ -37,13 +37,14 @@ import net.sf.jsqlparser.statement.select.TableFunction;
 import net.sf.jsqlparser.statement.select.Values;
 import net.sf.jsqlparser.statement.select.WithItem;
 import org.apache.avro.Schema;
+import se.alipsa.jparq.NumericType;
 import se.alipsa.jparq.engine.function.DateTimeFunctions;
 import se.alipsa.jparq.engine.window.WindowFunctions;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
 
 /**
- * Validates ARRAY declarations, binary CAST operands, and navigation defaults
- * throughout queries without evaluating rows.
+ * Validates ARRAY declarations, binary and numeric-to-datetime CAST operands,
+ * and navigation defaults throughout queries without evaluating rows.
  */
 public final class ArrayQueryValidation {
   /** Prevents utility class construction. */
@@ -251,6 +252,7 @@ public final class ArrayQueryValidation {
       @Override
       public <S> Void visit(CastExpression cast, S context) {
         IntervalCasts.validate(cast, operand -> scalarOperand(operand, scope));
+        ScalarExpressionSchemas.validateTemporalCast(cast, operand -> numericOperand(operand, scope));
         ScalarExpressionSchemas.validateBinaryCast(cast, operand -> scalarOperand(operand, scope));
         return super.visit(cast, context);
       }
@@ -264,6 +266,7 @@ public final class ArrayQueryValidation {
               : CastExpressions.asCast(convert, name -> scope.columns().apply(new Column(name)) != null);
           if (cast != null) {
             DecimalCasts.validateBounds(cast);
+            ScalarExpressionSchemas.validateTemporalCast(cast, operand -> numericOperand(operand, scope));
             ScalarExpressionSchemas.validateBinaryCast(cast, operand -> scalarOperand(operand, scope));
           }
         }
@@ -391,6 +394,21 @@ public final class ArrayQueryValidation {
     Schema interval = IntervalExpressionTypes.resolve(operand, scope.columns(),
         nested -> projectedValue(nested, scope));
     return interval != null ? interval : resolve(operand, scope);
+  }
+
+  /**
+   * Resolves numeric operands without applying ARRAY common-type restrictions to
+   * valid scalar datetime expressions.
+   *
+   * @param expression
+   *          scoped operand
+   * @param scope
+   *          current lexical scope
+   * @return numeric type, or null for nonnumeric or unresolved operands
+   */
+  private static NumericType numericOperand(Expression expression, Scope scope) {
+    return NumericExpressionTypes.resolveWithSchemas(expression, scope.columns(),
+        nested -> projectedValue(nested, scope));
   }
 
   /**

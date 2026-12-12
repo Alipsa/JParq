@@ -1152,15 +1152,16 @@ public final class DateTimeFunctions {
    *          the evaluated inner value
    * @return the cast result converted to the requested type when possible
    * @throws IllegalArgumentException
-   *           if decimal bounds or binary lengths or source types are invalid
-   *           (SQLState 42000) or the target is not a recognized CAST data type
-   *           (42000) or the rounded value exceeds the target's range or
-   *           precision (SQLState 22003), or numeric input is invalid or
-   *           non-finite or Boolean text does not fit its target (SQLState
-   *           22018), or a character target would truncate numeric, datetime, or
-   *           interval text (22001), or temporal input has invalid format (22007)
-   *           or out-of-range fields (22008), or a non-character interval operand
-   *           is used implicitly as text (42000), carried by the cause
+   *           if a numeric operand is cast to a datetime type, or decimal bounds
+   *           or binary lengths or source types are invalid (SQLState 42000) or
+   *           the target is not a recognized CAST data type (42000) or the
+   *           rounded value exceeds the target's range or precision (SQLState
+   *           22003), or numeric input is invalid or non-finite or Boolean text
+   *           does not fit its target (SQLState 22018), or a character target
+   *           would truncate numeric, datetime, or interval text (22001), or
+   *           temporal input has invalid format (22007) or out-of-range fields
+   *           (22008), or a non-character interval operand is used implicitly as
+   *           text (42000), carried by the cause
    */
   public static Object castLiteral(CastExpression cast, Object value) {
     if (cast != null && cast.getColDataType() != null
@@ -1173,6 +1174,9 @@ public final class DateTimeFunctions {
     }
     if (cast == null || value == null) {
       return value;
+    }
+    if (value instanceof Number && ScalarExpressionSchemas.isTemporalCast(cast)) {
+      throw SqlExceptions.syntaxFailure("Cannot cast a numeric operand to a datetime type");
     }
     ColDataType colType = cast.getColDataType();
     String dataType = colType == null ? null : colType.getDataType();

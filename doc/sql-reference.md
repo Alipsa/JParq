@@ -218,6 +218,9 @@ list during preparation, so the error can occur during execution, materializatio
   declaration checks. Use target-first syntax for NULL inputs; see
   [#465](https://github.com/Alipsa/JParq/issues/465).
 - See [Data types](#data-types) for cast rules per type.
+- Numeric operands cannot be cast to `DATE`, `TIME`, or `TIMESTAMP` (including zone clauses and the
+  `DATETIME` alias). Such casts raise SQLState `42000`; numbers are not interpreted as epoch milliseconds.
+  This also applies to cast-style `CONVERT` and typed numeric NULLs. Untyped NULLs retain SQL NULL semantics.
 
 ### TIMESTAMPADD and TIMESTAMPDIFF
 

@@ -150,7 +150,7 @@ class WindowAggregateMetadataTest {
       }) {
         try (var result = statement.executeQuery("""
             SELECT MIN(CAST(id AS VARCHAR)) OVER () AS lo,
-                   MAX(CAST(id AS DATE)) OVER () AS hi,
+                   MAX(CAST(DATE '2024-01-01' + id * INTERVAL '1' DAY AS DATE)) OVER () AS hi,
                    SUM(CAST(NULL AS DECIMAL(8,2))) OVER () AS total
             FROM (VALUES (1), (2)) t(id)
             """ + (empty ? " WHERE id < 0" : ""))) {

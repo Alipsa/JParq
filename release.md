@@ -2,6 +2,16 @@
 
 ### 1.4.0
 
+- **Behavior change:** Comparisons between numeric values and `INTERVAL` values now raise SQLState `42000`,
+  including comparison operators, `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`, and join conditions. Previously,
+  single-field interval literals could be silently read as numbers, such as treating `INTERVAL '6' DAY` as `6`.
+
+- **Behavior change:** Reject numeric-to-`DATE`, `TIME`, and `TIMESTAMP` casts with SQLState `42000`
+  instead of interpreting numbers as epoch milliseconds. This includes datetime aliases, zone clauses,
+  cast-style `CONVERT`, typed numeric NULLs, and numeric prepared-statement parameters (#370).
+  DATE differences and nested numeric `CONVERT` expressions are validated before reading rows,
+  including empty inputs and skipped branches.
+
 - **Behavior change:** Fixed-width character casts now pad short results with spaces. Boolean-to-character
   casts use `TRUE` and `FALSE` and reject insufficient target lengths with SQLState `22018` (#369).
   Character comparisons now use PAD SPACE semantics, including joins, DISTINCT, set operations, grouping,

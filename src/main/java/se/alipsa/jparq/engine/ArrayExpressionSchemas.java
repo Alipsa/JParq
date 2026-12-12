@@ -227,9 +227,10 @@ public final class ArrayExpressionSchemas {
       }
       NumericType left = NumericExpressionTypes.numeric(first);
       NumericType right = NumericExpressionTypes.numeric(second);
-      return left == null || right == null
-          ? null
-          : left.arithmetic(right, NumericExpressionTypes.operation(expression)).schema();
+      NumericType result = left == null || right == null
+          ? NumericExpressionTypes.resolveWithSchemas(expression, columns, scalarSchemas)
+          : left.arithmetic(right, operation);
+      return result == null ? null : result.schema();
     }
     if (expression instanceof SignedExpression signed) {
       return resolve(signed.getExpression(), columns, scalarSchemas);

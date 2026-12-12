@@ -26,12 +26,42 @@ import se.alipsa.jparq.JParqResultSet;
 import se.alipsa.jparq.NumericType;
 import se.alipsa.jparq.engine.ArrayExpressionSchemas;
 import se.alipsa.jparq.engine.CorrelatedBindings;
+import se.alipsa.jparq.engine.JSqlParserSupport;
 import se.alipsa.jparq.engine.NumericExpressionTypes;
 import se.alipsa.jparq.engine.SubqueryExecutor;
 import se.alipsa.jparq.engine.ValueExpressionEvaluator;
 
 /** Verifies numeric schema conversion and branch type combination. */
 class NumericExpressionTypesTest {
+  /**
+   * Full column schemas preserve numeric DATE differences and nested CONVERT
+   * declarations through arithmetic and conditional branches.
+   *
+   * @throws Exception
+   *           if expression parsing fails
+   */
+  @Test
+  void resolvesDateDifferencesAndNumericConversions() throws Exception {
+    Schema date = LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT));
+    Schema integer = Schema.create(Schema.Type.INT);
+    for (String expression : List.of("d - d", "d - DATE '2020-01-01'", "DATE '2020-01-01' - d", "(d - d) + 1",
+        "COALESCE(d - d, 0)", "CASE WHEN TRUE THEN d - d ELSE 0 END")) {
+      var type = NumericExpressionTypes.resolveWithSchemas(JSqlParserSupport.parseExpression(expression),
+          column -> date, select -> null);
+      assertNotNull(type, expression);
+      assertEquals(Types.BIGINT, type.jdbcType(), expression);
+    }
+    for (String expression : List.of("CONVERT(INTEGER, cyl)", "CONVERT(cyl, INTEGER)",
+        "COALESCE(CONVERT(INTEGER, cyl), 0)")) {
+      var type = NumericExpressionTypes.resolveWithSchemas(JSqlParserSupport.parseExpression(expression),
+          column -> "cyl".equals(column.getColumnName()) ? integer : null, select -> null);
+      assertNotNull(type, expression);
+      assertEquals(Types.INTEGER, type.jdbcType(), expression);
+    }
+    assertNull(NumericExpressionTypes.resolveWithSchemas(
+        JSqlParserSupport.parseExpression("d - TIMESTAMP '2020-01-01 00:00:00'"), column -> date, select -> null));
+  }
+
   /**
    * Known NULL bindings do not hide other VALUES rows' declared numeric type.
    *
