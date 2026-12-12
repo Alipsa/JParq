@@ -239,6 +239,35 @@ class CharacterComparisonTest {
   }
 
   /**
+   * Uses SQL equality to terminate recursive UNION while preserving UNION ALL
+   * duplicates.
+   *
+   * @throws Exception
+   *           if querying fails
+   */
+  @Test
+  void recursiveUnionUsesPadSpace() throws Exception {
+    try (var connection = DriverManager.getConnection(url(directory, true));
+        var statement = connection.createStatement()) {
+      for (String body : List.of(
+          "SELECT CAST('a' AS VARCHAR(10)) UNION SELECT CAST(s || ' ' AS VARCHAR(10)) FROM t WHERE CHAR_LENGTH(s) < 5",
+          "SELECT CAST('a' AS CHAR(3)) UNION SELECT 'a' FROM t",
+          "SELECT s FROM (VALUES (CAST('a' AS VARCHAR(10))), ('a  ')) v(s) UNION SELECT s FROM t",
+          "SELECT CAST(NULL AS VARCHAR(10)) UNION SELECT s FROM t")) {
+        assertCount(statement, "WITH RECURSIVE t(s) AS (" + body + ") SELECT COUNT(*) FROM t", 1);
+      }
+      assertCount(statement, "WITH RECURSIVE t(s) AS (SELECT CAST('a' AS VARCHAR(10)) UNION ALL "
+          + "SELECT CAST(s || ' ' AS VARCHAR(10)) FROM t WHERE CHAR_LENGTH(s) < 5) SELECT COUNT(*) FROM t", 5);
+      try (var result = statement.executeQuery(
+          "WITH RECURSIVE t(s) AS " + "(SELECT CAST('a' AS CHAR(3)) UNION SELECT 'a' FROM t) SELECT s FROM t")) {
+        assertTrue(result.next());
+        assertEquals("a  ", result.getString(1));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
    * Checks a single aggregate result.
    *
    * @param statement

@@ -57,9 +57,12 @@ validated.
 `DISTINCT` queries can use pushed-down filters too.
 
 Character comparisons use the same PAD SPACE collation in Parquet record filtering and Java evaluation.
-Binary min/max statistics cannot safely represent that collation, so character comparison predicates retain
-row groups and pages when pruning would rely on those bounds. Dictionary and record filtering still apply
-the SQL comparison. LIKE prefix ranges still use binary statistics and retain the exact pattern check in Java.
+Equality uses a conservative unsigned UTF-8 range from the bound without trailing U+0020 spaces (inclusive)
+to that text followed by `!` (exclusive). Statistics and page indexes can prune ranges outside these bounds;
+an exact comparison removes false positives without decoding each value to a Java string. Other character
+comparison operators retain conservative statistics and page-index behavior. Dictionary filtering still
+applies SQL comparisons, but character predicates do not support bloom-filter pruning. LIKE prefix ranges
+keep their existing binary statistics and exact Java pattern check.
 
 ### Evaluated in Java instead
 

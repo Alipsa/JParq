@@ -389,7 +389,13 @@ public final class ParquetFilterBuilder {
             ? Optional.ofNullable(buildBoolean(booleanColumn(col), op, bool))
             : Optional.empty();
         case STRING -> switch (op.getStringExpression()) {
-          case "=", "<>", "!=", "<", ">", "<=", ">=" -> Optional
+          case "=" -> {
+            String key = PadSpaceCollation.key(coerced.toString());
+            var column = binaryColumn(col);
+            FilterPredicate range = and(gtEq(column, Binary.fromString(key)), lt(column, Binary.fromString(key + "!")));
+            yield Optional.of(and(range, userDefined(column, new CharacterPredicate(key, "="))));
+          }
+          case "<>", "!=", "<", ">", "<=", ">=" -> Optional
               .of(userDefined(binaryColumn(col), new CharacterPredicate(coerced.toString(), op.getStringExpression())));
           default -> Optional.empty();
         };

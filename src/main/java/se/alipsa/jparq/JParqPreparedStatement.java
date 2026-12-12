@@ -5690,18 +5690,20 @@ public class JParqPreparedStatement implements PreparedStatement {
     CteResult anchor = executeCteQuery(components.get(0).sql(), available, cte.name(), cte.columnAliases());
     Schema schema = anchor.schema();
     boolean dedupeAnchorRows = components.size() > 1 && components.get(1).operator() == SqlParser.SetOperator.UNION;
-    LinkedHashSet<GenericRecord> distinct = new LinkedHashSet<>();
+    LinkedHashSet<List<Object>> distinct = new LinkedHashSet<>();
     List<GenericRecord> initialRows;
     if (dedupeAnchorRows) {
       initialRows = new ArrayList<>();
       for (GenericRecord record : anchor.rows()) {
-        if (distinct.add(record)) {
+        if (distinct.add(recursiveRowKey(record))) {
           initialRows.add(record);
         }
       }
     } else {
       initialRows = new ArrayList<>(anchor.rows());
-      distinct.addAll(initialRows);
+      for (GenericRecord record : initialRows) {
+        distinct.add(recursiveRowKey(record));
+      }
     }
     List<GenericRecord> accumulated = new ArrayList<>(initialRows);
     List<GenericRecord> working = new ArrayList<>(initialRows);
@@ -5732,7 +5734,7 @@ public class JParqPreparedStatement implements PreparedStatement {
         }
         if (operator == SqlParser.SetOperator.UNION) {
           for (GenericRecord record : alignedRows) {
-            if (distinct.add(record)) {
+            if (distinct.add(recursiveRowKey(record))) {
               rowsToAdd.add(record);
               nextWorking.add(record);
             }
@@ -5751,6 +5753,22 @@ public class JParqPreparedStatement implements PreparedStatement {
       }
     } while (changed);
     return new CteResult(schema, List.copyOf(accumulated));
+  }
+
+  /**
+   * Builds a recursive UNION key from logical field values, retaining the
+   * original row for output.
+   *
+   * @param record
+   *          materialized recursive row
+   * @return normalized SQL equality key
+   */
+  private static List<Object> recursiveRowKey(GenericRecord record) {
+    List<Object> values = new ArrayList<>(record.getSchema().getFields().size());
+    for (Schema.Field field : record.getSchema().getFields()) {
+      values.add(AvroCoercions.unwrap(record.get(field.pos()), field.schema()));
+    }
+    return RelationalKeys.row(values);
   }
 
   private CteResult executeCteQuery(String sql, Map<Identifier, CteResult> context, Identifier tableName,
@@ -6526,7 +6544,9 @@ public class JParqPreparedStatement implements PreparedStatement {
    * <p>
    * For parameterized statements, execution may create a bound child statement
    * with a more specific plan after parameters are rendered to SQL literals. In
-   * that case the bound statement's pushdown info is returned.
+   * that case the bound statement's pushdown info is returned. Filter flags
+   * report configuration; pruning also depends on predicate support and file
+   * metadata.
    * </p>
    *
    * @return immutable pushdown information for this statement
@@ -6617,7 +6637,7 @@ public class JParqPreparedStatement implements PreparedStatement {
     if (predicate.isPresent()) {
       return new PushdownInfo(true, residual != null, statsEnabled, columnIndexEnabled, dictionaryEnabled, bloomEnabled,
           residual == null
-              ? "Parquet predicate attached; statistics, page indexes, dictionaries, and bloom filters can prune rows."
+              ? "Parquet predicate attached; pruning depends on predicate support and file metadata."
               : "Parquet predicate attached; residual filtering still runs in Java.",
           predicate.get().toString(), residual == null ? null : residual.toString());
     }

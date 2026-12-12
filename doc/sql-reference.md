@@ -880,7 +880,9 @@ window arithmetic, and `COALESCE` outside CASE.
 
 The default character collation uses PAD SPACE: shorter operands are compared as if extended with U+0020 spaces.
 Trailing spaces therefore do not distinguish character equality, joins, DISTINCT, set operations, GROUP BY, or
-window partitions. This applies to both fixed-width and varying-width character values. Only U+0020 is padding;
+window partitions. Recursive UNION uses the same keys to remove duplicates and decide when iteration stops;
+UNION ALL retains duplicate rows. This applies to both fixed-width and varying-width character values.
+Only U+0020 is padding;
 tabs and nonbreaking spaces remain significant. Returned values retain their spaces, and LIKE matches the actual
 characters without padding either operand.
 

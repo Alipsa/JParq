@@ -7,6 +7,9 @@
   Character comparisons now use PAD SPACE semantics, including joins, DISTINCT, set operations, grouping,
   and window partitions; trailing U+0020 spaces do not distinguish equal text. LIKE retains its pattern rules,
   and JDBC Boolean scalar and array rendering retain their existing lowercase spelling.
+  Recursive UNION uses the same equality keys to stop at the correct fixed point. Character equality pushdown
+  supports conservative statistics and page-index pruning with exact UTF-8 byte matching; diagnostics use
+  deterministic predicate descriptions and qualify pruning support by predicate and file metadata.
 
 - **Behavior change:** Reject comparison, addition, and subtraction between year-month and day-time intervals
   with SQLState 42000, including typed NULLs and empty inputs. Support interval multiplication by numeric values
