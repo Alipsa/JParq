@@ -4,3 +4,5 @@
 /src/test/resources/datasets.trace.db
 /.m2/
 .DS_Store
+/doc/sql-standard/*
+!/doc/sql-standard/README.md
