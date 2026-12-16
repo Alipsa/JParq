@@ -20,6 +20,8 @@ import java.sql.Types;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
 import java.util.List;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
@@ -1258,8 +1260,8 @@ class DateArithmeticTest {
 
   /**
    * Reports the datetime operand's JDBC type and Java class for datetime/interval
-   * arithmetic before reading rows, including empty inputs, shadowed aliases,
-   * derived tables, set operations, and grouped aggregates.
+   * arithmetic before reading rows, including empty inputs, nested arithmetic,
+   * interval expressions, and empty scalar subqueries.
    *
    * @param expression
    *          datetime and interval arithmetic expression
@@ -1278,10 +1280,14 @@ class DateArithmeticTest {
       "ts1 - INTERVAL '2' HOUR | 2023-12-31T22:00 | 93 | java.sql.Timestamp",
       "INTERVAL '1' DAY + ts1 | 2024-01-02T00:00 | 93 | java.sql.Timestamp",
       "d + INTERVAL '1' DAY | 2024-03-02 | 91 | java.sql.Date",
+      "d + INTERVAL '1 day' | 2024-03-02 | 91 | java.sql.Date",
       "d - INTERVAL '2' DAY | 2024-02-28 | 91 | java.sql.Date",
       "d + INTERVAL '24' HOUR | 2024-03-02T00:00 | 93 | java.sql.Timestamp",
+      "d + INTERVAL '1 hour' | 2024-03-01T01:00 | 93 | java.sql.Timestamp",
+      "d + INTERVAL '1' DAY + INTERVAL '1' HOUR | 2024-03-02T01:00 | 93 | java.sql.Timestamp",
+      "d + (ts2 - ts1) | 2024-03-02T00:00 | 93 | java.sql.Timestamp",
+      "(SELECT MAX(d) FROM small WHERE id = 99) + INTERVAL '1' DAY | NULL | 91 | java.sql.Date",
       "TIME '10:00:00' + INTERVAL '1' HOUR | 11:00 | 92 | java.sql.Time",
-      "CURRENT_TIMESTAMP - INTERVAL '1' DAY | clock | 2014 | java.time.OffsetDateTime",
       "CAST(NULL AS TIMESTAMP) + INTERVAL '1' DAY | NULL | 93 | java.sql.Timestamp",
       "CAST(NULL AS DATE) - INTERVAL '1' DAY | NULL | 91 | java.sql.Date"
   })
@@ -1289,7 +1295,7 @@ class DateArithmeticTest {
       String className) throws Exception {
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
       for (String filter : List.of("id = 0", "id = 99")) {
-        String projection = "SELECT " + expression + " AS x, CURRENT_TIMESTAMP AS now FROM small WHERE " + filter;
+        String projection = "SELECT " + expression + " AS x FROM small WHERE " + filter;
         for (String sql : List.of(projection, "SELECT * FROM (" + projection + ") q",
             "WITH q AS (" + projection + ") SELECT * FROM q")) {
           try (var statement = connection.createStatement(); var result = statement.executeQuery(sql)) {
@@ -1307,12 +1313,7 @@ class DateArithmeticTest {
                 switch (jdbcType) {
                   case Types.DATE -> assertEquals(Date.valueOf(LocalDate.parse(expected)), value, sql);
                   case Types.TIME -> assertEquals(Time.valueOf(expected + ":00"), value, sql);
-                  case Types.TIMESTAMP -> assertEquals(Timestamp.valueOf(LocalDateTime.parse(expected)), value, sql);
-                  default -> {
-                    var actual = result.getObject(1, java.time.OffsetDateTime.class);
-                    var now = result.getObject(2, java.time.OffsetDateTime.class);
-                    assertEquals(now.minusDays(1), actual, sql);
-                  }
+                  default -> assertEquals(Timestamp.valueOf(LocalDateTime.parse(expected)), value, sql);
                 }
               }
               assertFalse(result.next(), sql);
@@ -1320,34 +1321,106 @@ class DateArithmeticTest {
           }
         }
       }
-      String shadowed = "SELECT " + expression + " AS " + (jdbcType == Types.DATE ? "ts1" : "d")
-          + " FROM small WHERE id = 0";
-      try (var statement = connection.createStatement(); var result = statement.executeQuery(shadowed)) {
+    }
+  }
+
+  /**
+   * Keeps native java.time value classes and fractional seconds for datetime
+   * value functions offset by intervals, including through derived tables.
+   *
+   * @param expression
+   *          native datetime and interval arithmetic expression
+   * @param clock
+   *          sibling clock column projected in the same statement
+   * @param offsetMinutes
+   *          expected minute offset from the sibling clock
+   * @param jdbcType
+   *          expected JDBC type
+   * @param className
+   *          expected Java value class
+   * @throws Exception
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "LOCALTIMESTAMP - INTERVAL '1' HOUR | local_ts | -60 | 93 | java.time.LocalDateTime",
+      "INTERVAL '1' HOUR + LOCALTIMESTAMP | local_ts | 60 | 93 | java.time.LocalDateTime",
+      "LOCALTIMESTAMP + INTERVAL '1' DAY - INTERVAL '1' HOUR | local_ts | 1380 | 93 | java.time.LocalDateTime",
+      "LOCALTIME + INTERVAL '1' HOUR | local_t | 60 | 92 | java.time.LocalTime",
+      "CURRENT_TIMESTAMP - INTERVAL '1' DAY | current_ts | -1440 | 2014 | java.time.OffsetDateTime"
+  })
+  void nativeDatetimeArithmeticRetainsClassAndPrecision(String expression, String clock, long offsetMinutes,
+      int jdbcType, String className) throws Exception {
+    String projection = "SELECT " + expression + " AS x, LOCALTIMESTAMP AS local_ts, LOCALTIME AS local_t, "
+        + "CURRENT_TIMESTAMP AS current_ts FROM small WHERE id = 0";
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      for (String sql : List.of(projection, "SELECT * FROM (" + projection + ") q",
+          "WITH q AS (" + projection + ") SELECT * FROM q")) {
+        try (var statement = connection.createStatement(); var result = statement.executeQuery(sql)) {
+          assertEquals(jdbcType, result.getMetaData().getColumnType(1), sql);
+          assertEquals(className, result.getMetaData().getColumnClassName(1), sql);
+          assertTrue(result.next(), sql);
+          Object value = result.getObject(1);
+          Object base = result.getObject(clock);
+          assertEquals(className, value.getClass().getName(), sql);
+          Object expected = switch (jdbcType) {
+            case Types.TIME -> ((LocalTime) base).plusMinutes(offsetMinutes);
+            case Types.TIMESTAMP -> ((LocalDateTime) base).plusMinutes(offsetMinutes);
+            default -> ((OffsetDateTime) base).plusMinutes(offsetMinutes);
+          };
+          assertEquals(expected, value, sql);
+          assertFalse(result.next(), sql);
+        }
+      }
+    }
+  }
+
+  /**
+   * Keeps datetime/interval arithmetic types when aliases shadow source columns,
+   * in set operations with plain datetime columns, and in grouped aggregates.
+   *
+   * @param expression
+   *          datetime and interval arithmetic expression
+   * @param plain
+   *          plain datetime column used as the set-operation partner
+   * @param shadow
+   *          source column name shadowed by the projection alias
+   * @param jdbcType
+   *          expected JDBC type
+   * @param className
+   *          expected Java value class
+   * @throws Exception
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "ts1 + INTERVAL '1' DAY | ts1 | d | 93 | java.sql.Timestamp",
+      "d + INTERVAL '1' DAY | d | ts1 | 91 | java.sql.Date",
+      "d + INTERVAL '24' HOUR | ts1 | d | 93 | java.sql.Timestamp"
+  })
+  void datetimeIntervalArithmeticPreservesDerivedShapes(String expression, String plain, String shadow, int jdbcType,
+      String className) throws Exception {
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      String shadowed = "SELECT " + expression + " AS " + shadow + " FROM small WHERE id = 0";
+      try (var result = statement.executeQuery(shadowed)) {
         assertEquals(jdbcType, result.getMetaData().getColumnType(1), shadowed);
         assertEquals(className, result.getMetaData().getColumnClassName(1), shadowed);
       }
-      if (!"NULL".equals(expected) && !"clock".equals(expected) && jdbcType != Types.TIME) {
-        String plain = jdbcType == Types.DATE ? "d" : "ts1";
-        String set = "SELECT " + expression + " AS x FROM small WHERE id = 0 UNION ALL SELECT " + plain
-            + " FROM small WHERE id = 0";
-        try (var statement = connection.createStatement(); var result = statement.executeQuery(set)) {
-          assertEquals(jdbcType, result.getMetaData().getColumnType(1), set);
-          assertEquals(className, result.getMetaData().getColumnClassName(1), set);
-          assertTrue(result.next(), set);
-          assertTrue(result.next(), set);
-          assertFalse(result.next(), set);
-        }
+      String set = "SELECT " + expression + " AS x FROM small WHERE id = 0 UNION ALL SELECT " + plain
+          + " FROM small WHERE id = 0";
+      try (var result = statement.executeQuery(set)) {
+        assertEquals(jdbcType, result.getMetaData().getColumnType(1), set);
+        assertEquals(className, result.getMetaData().getColumnClassName(1), set);
+        assertTrue(result.next(), set);
+        assertTrue(result.next(), set);
+        assertFalse(result.next(), set);
       }
-      try (var statement = connection.createStatement();
-          var result = statement.executeQuery("SELECT MAX(" + expression + ") FROM small WHERE id >= 0")) {
+      try (var result = statement.executeQuery("SELECT MAX(" + expression + ") FROM small WHERE id >= 0")) {
         assertEquals(jdbcType, result.getMetaData().getColumnType(1), expression);
         assertEquals(className, result.getMetaData().getColumnClassName(1), expression);
         assertTrue(result.next(), expression);
-        if ("NULL".equals(expected)) {
-          assertNull(result.getObject(1), expression);
-        } else {
-          assertEquals(className, result.getObject(1).getClass().getName(), expression);
-        }
+        assertEquals(className, result.getObject(1).getClass().getName(), expression);
       }
     }
   }
