@@ -298,6 +298,21 @@ class MinMaxNarrowIntegerTest {
   }
 
   /**
+   * A recursive CTE that stores a value outside the SMALLINT range fails with
+   * 22003 even when the overflowing column is never read, because the row is
+   * rejected when it is stored (#371).
+   *
+   * @throws Exception
+   *           if connection creation fails
+   */
+  @Test
+  void recursiveCteStoringOutOfRangeSmallintRaisesWithoutReading() throws Exception {
+    String sql = "WITH RECURSIVE r(n, k) AS (SELECT CAST(32767 AS SMALLINT), 1"
+        + " UNION ALL SELECT n + 1, k + 1 FROM r WHERE k < 2) SELECT COUNT(*) FROM r";
+    assertRecursiveOverflow(sql);
+  }
+
+  /**
    * Asserts that a recursive CTE query exceeding its anchor's narrow integer
    * range fails with a numeric range data exception.
    *

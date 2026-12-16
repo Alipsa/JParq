@@ -636,7 +636,7 @@ public final class AvroCoercions {
    *          declared type name for the diagnostic message
    * @return the value as a long within range
    * @throws IllegalArgumentException
-   *           if the value is out of range (22003)
+   *           if the value is out of range (22003, ISO/IEC 9075-2 6.13 GR 8a ii)
    */
   private static long narrowChecked(Object value, long min, long max, String type) {
     long number = ((Number) value).longValue();
