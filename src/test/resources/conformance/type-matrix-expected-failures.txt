@@ -1,0 +1,121 @@
+# Known deviations found by jparq.conformance.TypeConformanceMatrixTest.
+#
+# One case per line: <operand>/<shape>/<context> followed by the issue(s) that track it.
+# The test fails when a listed case starts passing, so remove fixed cases in the same PR
+# as the fix. Never add a case without an issue reference.
+#
+# To list the cases failing on the current code, run:
+#   mvn test -Dtest=TypeConformanceMatrixTest -Dconformance.record=true
+# and read target/type-matrix-failures.txt.
+
+BIGINT/ABS/CTE                    #424
+BIGINT/ABS/DERIVED                #424
+BIGINT/ABS/DISTINCT               #424
+BIGINT/ABS/LATERAL                #424 #475
+BIGINT/ABS/TOP                    #424
+BOOLEAN/FIRST_VALUE/DISTINCT      #703
+BOOLEAN/FIRST_VALUE/LATERAL       #703 #475
+BOOLEAN/FIRST_VALUE/TOP           #703
+BOOLEAN/FIRST_VALUE/UNION_ALL     #703
+BOOLEAN/LAG/DISTINCT              #539
+BOOLEAN/LAG/LATERAL               #539 #475
+BOOLEAN/LAG/TOP                   #539
+BOOLEAN/LAG/UNION_ALL             #539
+DATE/CASE/DISTINCT                #528
+DATE/CASE/LATERAL                 #528 #475
+DATE/CASE/TOP                     #528
+DATE/COALESCE/DISTINCT            #528
+DATE/COALESCE/LATERAL             #528 #475
+DATE/COALESCE/TOP                 #528
+DATE/FIRST_VALUE/DISTINCT         #703
+DATE/FIRST_VALUE/LATERAL          #703 #475
+DATE/FIRST_VALUE/TOP              #703
+DATE/LAG/DISTINCT                 #539
+DATE/LAG/LATERAL                  #539 #475
+DATE/LAG/TOP                      #539
+DECIMAL/ABS/DISTINCT              #424
+DECIMAL/ABS/LATERAL               #424 #475
+DECIMAL/ABS/TOP                   #424
+DOUBLE/ABS/CTE                    #424
+DOUBLE/ABS/DERIVED                #424
+DOUBLE/ABS/DISTINCT               #424
+DOUBLE/ABS/LATERAL                #424 #475
+DOUBLE/ABS/TOP                    #424
+DOUBLE/ABS/UNION_ALL              #424
+INTEGER/ABS/CTE                   #424
+INTEGER/ABS/DERIVED               #424
+INTEGER/ABS/DISTINCT              #424
+INTEGER/ABS/LATERAL               #424 #475
+INTEGER/ABS/TOP                   #424
+REAL/ABS/CTE                      #424
+REAL/ABS/DERIVED                  #424
+REAL/ABS/DISTINCT                 #424
+REAL/ABS/LATERAL                  #424 #475
+REAL/ABS/TOP                      #424
+REAL/ABS/UNION_ALL                #424
+SMALLINT/ABS/CTE                  #424
+SMALLINT/ABS/DERIVED              #424
+SMALLINT/ABS/DISTINCT             #424
+SMALLINT/ABS/LATERAL              #424 #475
+SMALLINT/ABS/TOP                  #424
+SMALLINT/CASE/CTE                 #558
+SMALLINT/CASE/DERIVED             #558
+SMALLINT/CASE/LATERAL             #558
+SMALLINT/FIRST_VALUE/CTE          #558
+SMALLINT/FIRST_VALUE/DERIVED      #558
+SMALLINT/FIRST_VALUE/LATERAL      #558
+SMALLINT/IDENTITY/CTE             #558
+SMALLINT/IDENTITY/DERIVED         #558
+SMALLINT/IDENTITY/LATERAL         #558
+SMALLINT/LAG/CTE                  #558
+SMALLINT/LAG/DERIVED              #558
+SMALLINT/LAG/LATERAL              #558
+SMALLINT/MAX/CTE                  #371 #558
+SMALLINT/MAX/DERIVED              #371 #558
+SMALLINT/MAX/DISTINCT             #371
+SMALLINT/MAX/GROUPED              #371
+SMALLINT/MAX/LATERAL              #371 #558
+SMALLINT/MAX/TOP                  #371
+SMALLINT/MIN/CTE                  #371 #558
+SMALLINT/MIN/DERIVED              #371 #558
+SMALLINT/MIN/DISTINCT             #371
+SMALLINT/MIN/GROUPED              #371
+SMALLINT/MIN/LATERAL              #371 #558
+SMALLINT/MIN/TOP                  #371
+SMALLINT/SCALAR_SUBQUERY/CTE      #558
+SMALLINT/SCALAR_SUBQUERY/DERIVED  #558
+SMALLINT/SCALAR_SUBQUERY/LATERAL  #558
+SMALLINT/WINDOW_MAX/CTE           #558
+SMALLINT/WINDOW_MAX/DERIVED       #558
+SMALLINT/WINDOW_MAX/LATERAL       #558
+TIME/CASE/DISTINCT                #528
+TIME/CASE/LATERAL                 #528 #475
+TIME/CASE/TOP                     #528
+TIME/COALESCE/DISTINCT            #528
+TIME/COALESCE/LATERAL             #528 #475
+TIME/COALESCE/TOP                 #528
+TIME/FIRST_VALUE/DISTINCT         #703
+TIME/FIRST_VALUE/LATERAL          #703 #475
+TIME/FIRST_VALUE/TOP              #703
+TIME/LAG/DISTINCT                 #539
+TIME/LAG/LATERAL                  #539 #475
+TIME/LAG/TOP                      #539
+TIMESTAMP/FIRST_VALUE/CTE         #703 #373
+TIMESTAMP/FIRST_VALUE/DERIVED     #703 #373
+TIMESTAMP/FIRST_VALUE/DISTINCT    #703
+TIMESTAMP/FIRST_VALUE/LATERAL     #703 #475
+TIMESTAMP/FIRST_VALUE/TOP         #703
+TIMESTAMP/LAG/CTE                 #539 #373
+TIMESTAMP/LAG/DERIVED             #539 #373
+TIMESTAMP/LAG/DISTINCT            #539
+TIMESTAMP/LAG/LATERAL             #539 #475
+TIMESTAMP/LAG/TOP                 #539
+VARCHAR/CASE/DISTINCT             #460
+VARCHAR/CASE/TOP                  #460
+VARCHAR/CASE/UNION_ALL            #460
+VARCHAR/COALESCE/DISTINCT         #460
+VARCHAR/COALESCE/TOP              #460
+VARCHAR/COALESCE/UNION_ALL        #460
+VARCHAR/FIRST_VALUE/DISTINCT      #703
+VARCHAR/FIRST_VALUE/TOP           #703
+VARCHAR/FIRST_VALUE/UNION_ALL     #703
