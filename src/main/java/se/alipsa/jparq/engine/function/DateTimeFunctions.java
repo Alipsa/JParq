@@ -8,6 +8,7 @@ import java.sql.JDBCType;
 import java.sql.SQLDataException;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.sql.Types;
 import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.LocalDate;
@@ -50,6 +51,7 @@ import net.sf.jsqlparser.statement.create.table.ColDataType;
 import se.alipsa.jparq.engine.BooleanCasts;
 import se.alipsa.jparq.engine.DecimalCasts;
 import se.alipsa.jparq.engine.IntervalCasts;
+import se.alipsa.jparq.engine.IntervalExpressionTypes;
 import se.alipsa.jparq.engine.NumericCastTarget;
 import se.alipsa.jparq.engine.NumericCasts;
 import se.alipsa.jparq.engine.ScalarExpressionSchemas;
@@ -1100,16 +1102,11 @@ public final class DateTimeFunctions {
       return Timestamp.valueOf(adjusted);
     }
     if (temporal instanceof Date d) {
-      LocalDateTime adjusted = d.toLocalDate().atStartOfDay().plus(interval.period()).plus(interval.duration());
-      if (interval.qualifier().includesTimeFields() || interval.hasTimeComponent()) {
-        return Timestamp.valueOf(adjusted);
-      }
-      return Date.valueOf(adjusted.toLocalDate());
+      IntervalExpressionTypes.requireDatetimeFields(Types.DATE, interval.qualifier());
+      return Date.valueOf(d.toLocalDate().plus(interval.period()).plus(interval.duration()));
     }
     if (temporal instanceof Time t) {
-      if (!interval.period().isZero()) {
-        throw new IllegalArgumentException("Cannot add calendar interval to TIME");
-      }
+      IntervalExpressionTypes.requireDatetimeFields(Types.TIME, interval.qualifier());
       Duration dur = interval.duration();
       long days = dur.toDays();
       Duration remainder = dur.minus(Duration.ofDays(days));
@@ -1121,16 +1118,11 @@ public final class DateTimeFunctions {
       return ldt.plus(interval.period()).plus(interval.duration());
     }
     if (temporal instanceof LocalDate ld) {
-      LocalDateTime adjusted = ld.atStartOfDay().plus(interval.period()).plus(interval.duration());
-      if (interval.qualifier().includesTimeFields() || interval.hasTimeComponent()) {
-        return adjusted;
-      }
-      return adjusted.toLocalDate();
+      IntervalExpressionTypes.requireDatetimeFields(Types.DATE, interval.qualifier());
+      return ld.plus(interval.period()).plus(interval.duration());
     }
     if (temporal instanceof LocalTime lt) {
-      if (!interval.period().isZero()) {
-        throw new IllegalArgumentException("Cannot add calendar interval to time");
-      }
+      IntervalExpressionTypes.requireDatetimeFields(Types.TIME, interval.qualifier());
       Duration dur = interval.duration();
       long days = dur.toDays();
       Duration remainder = dur.minus(Duration.ofDays(days));

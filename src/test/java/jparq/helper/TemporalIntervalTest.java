@@ -280,6 +280,7 @@ class TemporalIntervalTest {
     TemporalInterval fromTimes = TemporalInterval.between(LocalTime.of(10, 0), LocalTime.of(11, 15));
     assertEquals(Period.ZERO, fromTimes.period());
     assertEquals(Duration.ofMinutes(75), fromTimes.duration());
+    assertEquals(IntervalQualifier.HOUR_TO_SECOND, fromTimes.qualifier());
 
     Instant start = LocalDateTime.of(2020, 1, 1, 0, 0).toInstant(java.time.ZoneOffset.UTC);
     Instant end = start.plusSeconds(90);

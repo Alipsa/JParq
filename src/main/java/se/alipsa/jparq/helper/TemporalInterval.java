@@ -867,7 +867,7 @@ public final class TemporalInterval implements Comparable<TemporalInterval> {
 
     if (start instanceof LocalTime sTime && end instanceof LocalTime eTime) {
       Duration diff = Duration.between(sTime, eTime);
-      return new TemporalInterval(Period.ZERO, diff, true);
+      return new TemporalInterval(Period.ZERO, diff, true, IntervalQualifier.HOUR_TO_SECOND, durationPrecision(diff));
     }
 
     LocalDateTime startDt = toDateTime(start);

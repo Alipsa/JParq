@@ -192,11 +192,9 @@ public final class ArrayExpressionSchemas {
           && !function.getParameters().isEmpty()) {
         return resolve(function.getParameters().getFirst(), columns, scalarSchemas);
       }
-      if ("NULLIF".equalsIgnoreCase(function.getName()) && !function.getParameters().isEmpty()) {
-        return resolve(function.getParameters().getFirst(), columns, scalarSchemas);
-      }
-      if (ExpressionBranches.isCoalesce(function)) {
-        return common(function.getParameters(), columns, scalarSchemas);
+      List<? extends Expression> branches = ExpressionBranches.resultBranches(function);
+      if (branches != null) {
+        return common(branches, columns, scalarSchemas);
       }
     }
     if (expression instanceof CaseExpression choice) {
@@ -351,7 +349,10 @@ public final class ArrayExpressionSchemas {
   }
 
   /**
-   * Promotes DATE to a local TIMESTAMP when an interval includes time fields.
+   * Resolves datetime/interval arithmetic as the datetime operand's type with
+   * fractional-second precision widened to the wider of the two operands (ISO/IEC
+   * 9075-2:2011 §6.31 SR 5b). Field containment is enforced by
+   * {@link IntervalExpressionTypes#requireDatetimeFields}.
    *
    * @param datetime
    *          datetime operand declaration
@@ -360,10 +361,14 @@ public final class ArrayExpressionSchemas {
    * @return declaration matching the arithmetic result
    */
   private static Schema intervalResult(Schema datetime, Schema interval) {
-    return JdbcTypeMapper.mapSchemaToJdbcType(datetime) == Types.DATE
-        && IntervalType.qualifier(interval).includesTimeFields()
-            ? TemporalValueType.JDBC_LOCAL_TIMESTAMP.schema()
-            : datetime;
+    int current = IntervalExpressionTypes.declaredPrecision(datetime);
+    int precision = Math.max(current, IntervalType.precision(interval));
+    if (precision == current) {
+      return datetime;
+    }
+    Schema widened = IntervalExpressionTypes.copyWithProps(datetime);
+    widened.addProp("jparq.temporal.precision", Integer.toString(precision));
+    return widened;
   }
 
   /**
