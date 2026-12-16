@@ -6,6 +6,7 @@ import java.sql.Types;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
 import se.alipsa.jparq.engine.Operation;
+import se.alipsa.jparq.helper.JdbcTypeMapper;
 
 /**
  * Describes a numeric SQL type and its exact decimal bounds. Common types use
@@ -195,12 +196,15 @@ public record NumericType(int jdbcType, int precision, int scale) {
 
   /**
    * Builds the schema used to preserve the common type through materialization.
+   * TINYINT and SMALLINT retain their JDBC declaration on the shared Avro INT
+   * storage schema so schema-only metadata channels keep the narrow type (#371).
    *
    * @return nonnullable Avro value schema, or null for unknown decimal bounds
    */
   public Schema schema() {
     return switch (jdbcType) {
-      case Types.TINYINT, Types.SMALLINT, Types.INTEGER -> Schema.create(Schema.Type.INT);
+      case Types.TINYINT, Types.SMALLINT -> JdbcTypeMapper.declaredNarrowIntegerSchema(jdbcType);
+      case Types.INTEGER -> Schema.create(Schema.Type.INT);
       case Types.BIGINT -> Schema.create(Schema.Type.LONG);
       case Types.REAL -> Schema.create(Schema.Type.FLOAT);
       case Types.DOUBLE -> Schema.create(Schema.Type.DOUBLE);

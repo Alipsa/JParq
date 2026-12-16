@@ -5271,7 +5271,8 @@ public class JParqPreparedStatement implements PreparedStatement {
     return switch (type) {
       case Types.NULL -> Schema.create(Schema.Type.NULL);
       case Types.BOOLEAN, Types.BIT -> Schema.create(Schema.Type.BOOLEAN);
-      case Types.TINYINT, Types.SMALLINT, Types.INTEGER -> Schema.create(Schema.Type.INT);
+      case Types.TINYINT, Types.SMALLINT -> JdbcTypeMapper.declaredNarrowIntegerSchema(type);
+      case Types.INTEGER -> Schema.create(Schema.Type.INT);
       case Types.BIGINT -> Schema.create(Schema.Type.LONG);
       case Types.FLOAT, Types.REAL -> Schema.create(Schema.Type.FLOAT);
       case Types.DOUBLE -> Schema.create(Schema.Type.DOUBLE);

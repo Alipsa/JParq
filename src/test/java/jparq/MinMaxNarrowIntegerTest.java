@@ -1,0 +1,165 @@
+package jparq;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.nio.file.Path;
+import java.sql.DriverManager;
+import java.sql.ResultSetMetaData;
+import java.sql.Types;
+import org.junit.jupiter.api.Test;
+
+/**
+ * Verifies that MIN and MAX over TINYINT and SMALLINT operands report the
+ * argument's narrow declared type and class instead of widening to INTEGER,
+ * with and without rows and as window aggregates (#371).
+ */
+class MinMaxNarrowIntegerTest {
+
+  private static String url() {
+    return "jdbc:jparq:" + Path.of("src/test/resources").toAbsolutePath();
+  }
+
+  /**
+   * A MAX over a SMALLINT cast reports SMALLINT metadata and returns Short
+   * values.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void maxOverSmallintCastReportsSmallint() throws Exception {
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery("SELECT MAX(CAST(cyl AS SMALLINT)) FROM mtcars")) {
+        assertDeclaration(result.getMetaData(), Types.SMALLINT, "SMALLINT", Short.class);
+        assertTrue(result.next());
+        assertEquals((short) 8, result.getObject(1));
+        assertFalse(result.next());
+        assertDeclaration(result.getMetaData(), Types.SMALLINT, "SMALLINT", Short.class);
+      }
+    }
+  }
+
+  /**
+   * A MIN over a TINYINT cast reports TINYINT metadata and returns Byte values.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void minOverTinyintCastReportsTinyint() throws Exception {
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery("SELECT MIN(CAST(cyl AS TINYINT)) FROM mtcars")) {
+        assertDeclaration(result.getMetaData(), Types.TINYINT, "TINYINT", Byte.class);
+        assertTrue(result.next());
+        assertEquals((byte) 4, result.getObject(1));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * An empty MIN over a SMALLINT cast still reports SMALLINT metadata (#320,
+   * #371).
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void emptyMinOverSmallintCastReportsSmallint() throws Exception {
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery("SELECT MIN(CAST(cyl AS SMALLINT)) FROM mtcars WHERE cyl = 99")) {
+        assertDeclaration(result.getMetaData(), Types.SMALLINT, "SMALLINT", Short.class);
+        assertTrue(result.next());
+        assertNull(result.getObject(1));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * Window MIN and MAX over SMALLINT casts report SMALLINT metadata and return
+   * Short values.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void windowMinMaxOverSmallintCastReportSmallint() throws Exception {
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery("""
+          SELECT MIN(CAST(id AS SMALLINT)) OVER () AS lo, MAX(CAST(id AS SMALLINT)) OVER () AS hi
+          FROM (VALUES (1), (2)) t(id)
+          """)) {
+        assertDeclaration(result.getMetaData(), 1, Types.SMALLINT, Short.class);
+        assertDeclaration(result.getMetaData(), 2, Types.SMALLINT, Short.class);
+        int rows = 0;
+        while (result.next()) {
+          assertEquals((short) 1, result.getObject(1));
+          assertEquals((short) 2, result.getObject(2));
+          rows++;
+        }
+        assertEquals(2, rows);
+      }
+    }
+  }
+
+  /**
+   * A grouped MAX over a SMALLINT cast reports SMALLINT metadata in both the
+   * grouping key and the aggregate.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void groupedMaxOverSmallintCastReportsSmallint() throws Exception {
+    String sql = "SELECT CAST(cyl AS SMALLINT), MAX(CAST(cyl AS SMALLINT)) FROM mtcars GROUP BY cyl ORDER BY cyl";
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery(sql)) {
+        assertDeclaration(result.getMetaData(), 1, Types.SMALLINT, Short.class);
+        assertDeclaration(result.getMetaData(), 2, Types.SMALLINT, Short.class);
+        assertTrue(result.next());
+        assertEquals((short) 4, result.getObject(2));
+      }
+    }
+  }
+
+  /**
+   * Checks the public metadata describing a single aggregate result.
+   *
+   * @param metadata
+   *          result metadata
+   * @param type
+   *          expected JDBC type
+   * @param typeName
+   *          expected type name
+   * @param valueClass
+   *          expected Java value class
+   * @throws Exception
+   *           if metadata access fails
+   */
+  private static void assertDeclaration(ResultSetMetaData metadata, int type, String typeName, Class<?> valueClass)
+      throws Exception {
+    assertDeclaration(metadata, 1, type, valueClass);
+    assertEquals(typeName, metadata.getColumnTypeName(1));
+  }
+
+  /**
+   * Checks the JDBC type and Java class of the given column.
+   *
+   * @param metadata
+   *          result metadata
+   * @param column
+   *          one-based column index
+   * @param type
+   *          expected JDBC type
+   * @param valueClass
+   *          expected Java value class
+   * @throws Exception
+   *           if metadata access fails
+   */
+  private static void assertDeclaration(ResultSetMetaData metadata, int column, int type, Class<?> valueClass)
+      throws Exception {
+    assertEquals(type, metadata.getColumnType(column));
+    assertEquals(valueClass.getName(), metadata.getColumnClassName(column));
+  }
+}

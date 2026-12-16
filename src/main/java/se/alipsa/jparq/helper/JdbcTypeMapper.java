@@ -108,7 +108,7 @@ public final class JdbcTypeMapper {
   }
 
   /**
-   * Reads optional character and binary type declarations.
+   * Reads optional character, binary, and narrow integer type declarations.
    *
    * @param schema
    *          value schema
@@ -127,8 +127,30 @@ public final class JdbcTypeMapper {
       case "NVARCHAR" -> Types.NVARCHAR;
       case "VARBINARY" -> Types.VARBINARY;
       case "BLOB" -> Types.BLOB;
+      case "TINYINT" -> Types.TINYINT;
+      case "SMALLINT" -> Types.SMALLINT;
       default -> fallback;
     };
+  }
+
+  /**
+   * Retains a narrow integer JDBC declaration on the shared Avro INT storage
+   * schema, so TINYINT and SMALLINT survive metadata channels that only carry
+   * value schemas (#371).
+   *
+   * @param jdbcType
+   *          Types.TINYINT or Types.SMALLINT
+   * @return value schema retaining the declared type
+   * @throws IllegalArgumentException
+   *           if the type is not a narrow integer type
+   */
+  public static Schema declaredNarrowIntegerSchema(int jdbcType) {
+    if (jdbcType != Types.TINYINT && jdbcType != Types.SMALLINT) {
+      throw new IllegalArgumentException("Not a narrow integer type: " + jdbcType);
+    }
+    Schema schema = Schema.create(Schema.Type.INT);
+    schema.addProp(DECLARED_JDBC_TYPE, JDBCType.valueOf(jdbcType).getName());
+    return schema;
   }
 
   /**
@@ -197,9 +219,12 @@ public final class JdbcTypeMapper {
     }
     return switch (base.getType()) {
       case STRING, ENUM -> declaredJdbcType(base, Types.VARCHAR);
-      case INT -> (LogicalTypes.date().equals(base.getLogicalType())
-          ? Types.DATE
-          : base.getLogicalType() instanceof LogicalTypes.TimeMillis ? Types.TIME : Types.INTEGER);
+      case INT -> {
+        int fallback = LogicalTypes.date().equals(base.getLogicalType())
+            ? Types.DATE
+            : base.getLogicalType() instanceof LogicalTypes.TimeMillis ? Types.TIME : Types.INTEGER;
+        yield declaredJdbcType(base, fallback);
+      }
       case LONG -> {
         if (AvroCoercions.isTimestamp(base)) {
           yield Types.TIMESTAMP;
@@ -258,7 +283,11 @@ public final class JdbcTypeMapper {
         if (base.getLogicalType() instanceof LogicalTypes.TimeMillis) {
           yield Time.class.getName();
         }
-        yield Integer.class.getName();
+        yield switch (declaredJdbcType(base, Types.INTEGER)) {
+          case Types.TINYINT -> Byte.class.getName();
+          case Types.SMALLINT -> Short.class.getName();
+          default -> Integer.class.getName();
+        };
       }
       case LONG -> {
         if (AvroCoercions.isTimestamp(base)) {
