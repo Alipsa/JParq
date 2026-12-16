@@ -975,6 +975,9 @@ with SQLState `22008` because their era cannot round-trip through JDBC.
 - Date and time offsets require an explicit `INTERVAL`: `DATE '2024-01-01' + INTERVAL '1 day'` works, while
   `DATE '2024-01-01' + 1` and other unsupported temporal arithmetic raise `SQLException` with SQLState `42000` when
   evaluated.
+- `datetime ± INTERVAL` (and `INTERVAL + datetime`) reports the datetime operand's JDBC type and Java class before
+  reading rows, including empty inputs, derived tables, and set operations. An interval with time fields (`HOUR`,
+  `MINUTE`, `SECOND`, or a compound qualifier such as `DAY TO SECOND`) promotes a `DATE` operand to `TIMESTAMP`.
 - Subtracting `TIME` from `DATE` or `TIMESTAMP`, or the reverse, raises `SQLSyntaxErrorException` with SQLState
   `42000`, including within predicates.
 - Differences between `TIMESTAMP` values, between `TIME` values, or between mixed `DATE`/`TIMESTAMP` operands return

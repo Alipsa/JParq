@@ -11,12 +11,14 @@ import java.util.Map;
 import java.util.function.Function;
 import net.sf.jsqlparser.expression.AnalyticExpression;
 import net.sf.jsqlparser.expression.ArrayConstructor;
+import net.sf.jsqlparser.expression.BinaryExpression;
 import net.sf.jsqlparser.expression.CaseExpression;
 import net.sf.jsqlparser.expression.CastExpression;
 import net.sf.jsqlparser.expression.DateTimeLiteralExpression;
 import net.sf.jsqlparser.expression.DateValue;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.TimeKeyExpression;
+import net.sf.jsqlparser.expression.operators.arithmetic.Addition;
 import net.sf.jsqlparser.expression.operators.arithmetic.Subtraction;
 import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
 import net.sf.jsqlparser.schema.Column;
@@ -518,10 +520,11 @@ public class JParqResultSetMetaData extends ResultSetMetaDataAdapter implements 
   }
 
   /**
-   * Resolves literal and CAST declarations independently of returned rows, and
-   * scalar subqueries against the subquery's own source schema. Window and
-   * aggregate MIN/MAX retain their operand declarations, so an empty input does
-   * not erase the argument's declared type (#320).
+   * Resolves literal and CAST declarations independently of returned rows, scalar
+   * subqueries against the subquery's own source schema, and datetime/interval
+   * arithmetic from its datetime operand. Window and aggregate MIN/MAX retain
+   * their operand declarations, so an empty input does not erase the argument's
+   * declared type (#320).
    *
    * @param column
    *          one-based output column
@@ -558,8 +561,11 @@ public class JParqResultSetMetaData extends ResultSetMetaDataAdapter implements 
     }
     Schema scalar = ScalarExpressionSchemas.resolve(expressionAtColumn(column),
         name -> resolveSourceField(new Column(name)) != null);
-    if (scalar != null || !(expression instanceof CaseExpression) && !ExpressionBranches.isCoalesce(expression)) {
+    if (scalar != null) {
       return scalar;
+    }
+    if (!(expression instanceof CaseExpression) && !ExpressionBranches.isCoalesce(expression)) {
+      return temporalArithmeticSchema(expression);
     }
     try {
       Schema result = ArrayExpressionSchemas.resolve(expression, reference -> {
@@ -575,6 +581,38 @@ public class JParqResultSetMetaData extends ResultSetMetaDataAdapter implements 
       // DATE/TIMESTAMP promotion remains unresolved (#431); preserve value inference.
       return null;
     }
+  }
+
+  /**
+   * Resolves datetime/interval arithmetic declarations against source columns.
+   * Numeric and interval-only arithmetic keep their dedicated resolvers.
+   *
+   * @param expression
+   *          unwrapped projection expression
+   * @return scalar datetime declaration, or null for other expressions
+   */
+  private Schema temporalArithmeticSchema(Expression expression) {
+    if (!(expression instanceof BinaryExpression binary)
+        || !(binary instanceof Addition) && !(binary instanceof Subtraction)) {
+      return null;
+    }
+    Schema declared;
+    try {
+      declared = ArrayExpressionSchemas.resolve(binary, reference -> {
+        Schema.Field source = resolveSourceField(reference);
+        return source == null ? null : source.schema();
+      }, scalarResultSchemas);
+    } catch (IllegalArgumentException incompatible) {
+      // Preserve value inference for mixed DATE/TIMESTAMP operands (#431).
+      return null;
+    }
+    Schema root = JdbcTypeMapper.nonNullSchema(declared);
+    if (root == null || root.getType() == Schema.Type.ARRAY) {
+      return null;
+    }
+    int type = JdbcTypeMapper.mapSchemaToJdbcType(root);
+    return type == Types.DATE || type == Types.TIME || type == Types.TIMESTAMP || type == Types.TIME_WITH_TIMEZONE
+        || type == Types.TIMESTAMP_WITH_TIMEZONE ? declared : null;
   }
 
   /**

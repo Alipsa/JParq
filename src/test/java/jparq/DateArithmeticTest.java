@@ -14,6 +14,7 @@ import java.sql.Date;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.SQLSyntaxErrorException;
+import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.Duration;
@@ -68,10 +69,8 @@ class DateArithmeticTest {
             assertTrue(result.next(), sql);
             Timestamp value = assertInstanceOf(Timestamp.class, result.getObject(1), sql);
             assertEquals(LocalDateTime.parse(sample[1]), value.toLocalDateTime(), sql);
-            if (!sql.equals("SELECT " + expression)) {
-              assertEquals(Types.TIMESTAMP, result.getMetaData().getColumnType(1), sql);
-              assertEquals(Timestamp.class.getName(), result.getMetaData().getColumnClassName(1), sql);
-            }
+            assertEquals(Types.TIMESTAMP, result.getMetaData().getColumnType(1), sql);
+            assertEquals(Timestamp.class.getName(), result.getMetaData().getColumnClassName(1), sql);
             assertFalse(result.next(), sql);
           }
         }
@@ -1253,6 +1252,102 @@ class DateArithmeticTest {
         assertEquals(Date.valueOf("2024-03-02"), result.getObject(2));
         assertEquals(2024, result.getInt(3));
         assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * Reports the datetime operand's JDBC type and Java class for datetime/interval
+   * arithmetic before reading rows, including empty inputs, shadowed aliases,
+   * derived tables, set operations, and grouped aggregates.
+   *
+   * @param expression
+   *          datetime and interval arithmetic expression
+   * @param expected
+   *          expected ISO value text, or NULL for a typed NULL
+   * @param jdbcType
+   *          expected JDBC type
+   * @param className
+   *          expected Java value class
+   * @throws Exception
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "ts1 + INTERVAL '1' DAY | 2024-01-02T00:00 | 93 | java.sql.Timestamp",
+      "ts1 - INTERVAL '2' HOUR | 2023-12-31T22:00 | 93 | java.sql.Timestamp",
+      "INTERVAL '1' DAY + ts1 | 2024-01-02T00:00 | 93 | java.sql.Timestamp",
+      "d + INTERVAL '1' DAY | 2024-03-02 | 91 | java.sql.Date",
+      "d - INTERVAL '2' DAY | 2024-02-28 | 91 | java.sql.Date",
+      "d + INTERVAL '24' HOUR | 2024-03-02T00:00 | 93 | java.sql.Timestamp",
+      "TIME '10:00:00' + INTERVAL '1' HOUR | 11:00 | 92 | java.sql.Time",
+      "CURRENT_TIMESTAMP - INTERVAL '1' DAY | clock | 2014 | java.time.OffsetDateTime",
+      "CAST(NULL AS TIMESTAMP) + INTERVAL '1' DAY | NULL | 93 | java.sql.Timestamp",
+      "CAST(NULL AS DATE) - INTERVAL '1' DAY | NULL | 91 | java.sql.Date"
+  })
+  void datetimeIntervalArithmeticReportsDatetimeMetadata(String expression, String expected, int jdbcType,
+      String className) throws Exception {
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      for (String filter : List.of("id = 0", "id = 99")) {
+        String projection = "SELECT " + expression + " AS x, CURRENT_TIMESTAMP AS now FROM small WHERE " + filter;
+        for (String sql : List.of(projection, "SELECT * FROM (" + projection + ") q",
+            "WITH q AS (" + projection + ") SELECT * FROM q")) {
+          try (var statement = connection.createStatement(); var result = statement.executeQuery(sql)) {
+            assertEquals(jdbcType, result.getMetaData().getColumnType(1), sql);
+            assertEquals(className, result.getMetaData().getColumnClassName(1), sql);
+            if (filter.equals("id = 99")) {
+              assertFalse(result.next(), sql);
+            } else {
+              assertTrue(result.next(), sql);
+              Object value = result.getObject(1);
+              if ("NULL".equals(expected)) {
+                assertNull(value, sql);
+              } else {
+                assertEquals(className, value.getClass().getName(), sql);
+                switch (jdbcType) {
+                  case Types.DATE -> assertEquals(Date.valueOf(LocalDate.parse(expected)), value, sql);
+                  case Types.TIME -> assertEquals(Time.valueOf(expected + ":00"), value, sql);
+                  case Types.TIMESTAMP -> assertEquals(Timestamp.valueOf(LocalDateTime.parse(expected)), value, sql);
+                  default -> {
+                    var actual = result.getObject(1, java.time.OffsetDateTime.class);
+                    var now = result.getObject(2, java.time.OffsetDateTime.class);
+                    assertEquals(now.minusDays(1), actual, sql);
+                  }
+                }
+              }
+              assertFalse(result.next(), sql);
+            }
+          }
+        }
+      }
+      String shadowed = "SELECT " + expression + " AS " + (jdbcType == Types.DATE ? "ts1" : "d")
+          + " FROM small WHERE id = 0";
+      try (var statement = connection.createStatement(); var result = statement.executeQuery(shadowed)) {
+        assertEquals(jdbcType, result.getMetaData().getColumnType(1), shadowed);
+        assertEquals(className, result.getMetaData().getColumnClassName(1), shadowed);
+      }
+      if (!"NULL".equals(expected) && !"clock".equals(expected) && jdbcType != Types.TIME) {
+        String plain = jdbcType == Types.DATE ? "d" : "ts1";
+        String set = "SELECT " + expression + " AS x FROM small WHERE id = 0 UNION ALL SELECT " + plain
+            + " FROM small WHERE id = 0";
+        try (var statement = connection.createStatement(); var result = statement.executeQuery(set)) {
+          assertEquals(jdbcType, result.getMetaData().getColumnType(1), set);
+          assertEquals(className, result.getMetaData().getColumnClassName(1), set);
+          assertTrue(result.next(), set);
+          assertTrue(result.next(), set);
+          assertFalse(result.next(), set);
+        }
+      }
+      try (var statement = connection.createStatement();
+          var result = statement.executeQuery("SELECT MAX(" + expression + ") FROM small WHERE id >= 0")) {
+        assertEquals(jdbcType, result.getMetaData().getColumnType(1), expression);
+        assertEquals(className, result.getMetaData().getColumnClassName(1), expression);
+        assertTrue(result.next(), expression);
+        if ("NULL".equals(expected)) {
+          assertNull(result.getObject(1), expression);
+        } else {
+          assertEquals(className, result.getObject(1).getClass().getName(), expression);
+        }
       }
     }
   }
