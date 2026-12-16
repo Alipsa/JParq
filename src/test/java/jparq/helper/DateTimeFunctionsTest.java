@@ -226,12 +226,12 @@ public class DateTimeFunctionsTest {
   }
 
   @Test
-  void testPlusDateAndIntervalHasTimeComponent() {
+  void testPlusDateAndIntervalHasTimeComponentRejected() {
     Date date = Date.valueOf("2023-01-01");
     TemporalInterval interval = TemporalInterval.parse("1 02:00:00", "DAY TO SECOND");
-    Object result = DateTimeFunctions.plus(date, interval);
-    assertInstanceOf(Timestamp.class, result);
-    assertEquals(Timestamp.valueOf("2023-01-02 02:00:00"), result);
+    IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+        () -> DateTimeFunctions.plus(date, interval));
+    assertEquals("42000", SqlExceptions.findSqlStateFailure(failure).getSQLState());
   }
 
   @Test
@@ -648,18 +648,19 @@ public class DateTimeFunctionsTest {
   }
 
   @Test
-  void testApplyIntervalWithLocalDateAndDuration() {
+  void testApplyIntervalWithLocalDateAndTimeFieldIntervalRejected() {
     LocalDate ld = LocalDate.of(2023, 1, 15);
     TemporalInterval interval = TemporalInterval.of(Period.ZERO, Duration.ofHours(5));
-    Object result = DateTimeFunctions.plus(ld, interval);
-    assertEquals(LocalDateTime.of(2023, 1, 15, 5, 0), result);
+    IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+        () -> DateTimeFunctions.plus(ld, interval));
+    assertEquals("42000", SqlExceptions.findSqlStateFailure(failure).getSQLState());
   }
 
   @Test
   void testApplyIntervalWithLocalTimeAndDuration() {
     LocalTime lt = LocalTime.of(10, 30);
-    TemporalInterval interval = TemporalInterval.of(Period.ZERO, Duration.ofMinutes(15));
-    Object result = DateTimeFunctions.plus(lt, interval);
+    TemporalInterval difference = (TemporalInterval) DateTimeFunctions.minus(LocalTime.of(10, 15), LocalTime.of(10, 0));
+    Object result = DateTimeFunctions.plus(lt, difference);
     assertEquals(LocalTime.of(10, 45), result);
   }
 

@@ -13,6 +13,26 @@ from the final standard. ISO/IEC holds the copyright.
 The `.txt` files were extracted from the PDFs with Apache PDFBox so they can be searched with `grep`. The
 PDFs remain authoritative for tables and layout.
 
+## Recreating the local copies
+
+From the repository root, download the drafts and extract UTF-8 `.txt` copies of both PDFs with the standalone
+[Apache PDFBox 3.0.8 CLI](https://pdfbox.apache.org/3.0/download.html):
+
+```sh
+curl -L -o /tmp/sql20nn.zip http://web.archive.org/web/20230525220603/https://www.wiscorp.com/sql20nn.zip
+unzip -o /tmp/sql20nn.zip '7IWD2-0[12]-*-2011-12.pdf' -d doc/sql-standard
+curl -L -o doc/sql-standard/sql1992.txt https://www.contrib.andrew.cmu.edu/~shadow/sql/sql1992.txt
+curl -L -o /tmp/pdfbox-app-3.0.8.jar \
+  https://repo.maven.apache.org/maven2/org/apache/pdfbox/pdfbox-app/3.0.8/pdfbox-app-3.0.8.jar
+for name in 7IWD2-01-Framework-2011-12 7IWD2-02-Foundation-2011-12; do
+  java -jar /tmp/pdfbox-app-3.0.8.jar export:text -encoding UTF-8 \
+    -i "doc/sql-standard/$name.pdf" -o "doc/sql-standard/$name.txt"
+done
+```
+
+`export:text` is backed by PDFBox's `PDFTextStripper`; `-encoding UTF-8` is explicit so the output encoding does
+not depend on the host platform.
+
 ## Useful sections (Foundation draft)
 
 - 4.6 Datetimes and intervals

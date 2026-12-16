@@ -349,7 +349,15 @@ public final class ArrayQueryValidation {
         IntervalExpressionTypes.validateArithmetic(binary,
             operand -> operation == Operation.ADD || operation == Operation.SUB
                 ? IntervalExpressionTypes.resolve(operand, scope.columns(), nested -> projectedValue(nested, scope))
-                : scalarOperand(operand, scope));
+                : scalarOperand(operand, scope),
+            operand -> {
+              try {
+                return IntervalExpressionTypes.resolveTemporal(operand, scope.columns(),
+                    nested -> projectedValue(nested, scope));
+              } catch (IllegalArgumentException incompatible) {
+                return null;
+              }
+            });
         return super.visitBinaryExpression(binary, context);
       }
     });

@@ -976,12 +976,17 @@ with SQLState `22008` because their era cannot round-trip through JDBC.
   `DATE '2024-01-01' + 1` and other unsupported temporal arithmetic raise `SQLException` with SQLState `42000` when
   evaluated.
 - `datetime ± INTERVAL` (and `INTERVAL + datetime`) reports the datetime operand's JDBC type and Java class before
-  reading rows, including empty inputs, derived tables, and set operations. An interval with time fields (`HOUR`,
-  `MINUTE`, `SECOND`, or a compound qualifier such as `DAY TO SECOND`) promotes a `DATE` operand to `TIMESTAMP`.
+  reading rows, including empty inputs, derived tables, and set operations. The internal fractional-second precision
+  declaration is the wider of the datetime operand's and the interval's precisions (ISO/IEC 9075-2 §6.31 SR 5b); it
+  is not yet exposed through JDBC `ResultSetMetaData.getScale()`, which returns `0` for timestamp and time columns
+  ([#707](https://github.com/Alipsa/JParq/issues/707)). The interval may only use fields present in the datetime
+  operand (§6.31 SR 5a): `DATE ± INTERVAL` with `HOUR`, `MINUTE`, or `SECOND`, or `TIME ± INTERVAL` with `YEAR`,
+  `MONTH`, or `DAY`, raises `SQLSyntaxErrorException` with SQLState `42000`.
 - Subtracting `TIME` from `DATE` or `TIMESTAMP`, or the reverse, raises `SQLSyntaxErrorException` with SQLState
   `42000`, including within predicates.
 - Differences between `TIMESTAMP` values, between `TIME` values, or between mixed `DATE`/`TIMESTAMP` operands return
-  intervals; see below.
+  intervals; an unqualified `TIME - TIME` difference uses the `HOUR TO SECOND` qualifier so it can be added back to a
+  `TIME`; see below.
 - `VALUES` rejects datetime inputs with incompatible fields.
 
 ### Intervals

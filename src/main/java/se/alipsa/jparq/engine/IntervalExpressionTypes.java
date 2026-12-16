@@ -1,5 +1,6 @@
 package se.alipsa.jparq.engine;
 
+import java.sql.JDBCType;
 import java.sql.Types;
 import java.util.List;
 import java.util.Locale;
@@ -133,8 +134,9 @@ public final class IntervalExpressionTypes {
     if (value instanceof net.sf.jsqlparser.expression.Function function && function.getName() != null
         && function.getParameters() != null && !function.getParameters().isEmpty()) {
       String name = function.getName().toUpperCase(Locale.ROOT);
-      if (List.of("COALESCE", "IFNULL", "NULLIF").contains(name)) {
-        return commonBranches(function.getParameters(), columns, subqueries);
+      List<? extends Expression> branches = ExpressionBranches.resultBranches(function);
+      if (branches != null) {
+        return commonBranches(branches, columns, subqueries);
       }
       if (List.of("MIN", "MAX").contains(name)) {
         return resolve(function.getParameters().getFirst(), columns, subqueries);
@@ -173,11 +175,15 @@ public final class IntervalExpressionTypes {
       int left = temporalType(subtraction.getLeftExpression(), columns, subqueries);
       int right = temporalType(subtraction.getRightExpression(), columns, subqueries);
       if (left != Types.OTHER && right != Types.OTHER) {
-        return left == Types.DATE && right == Types.DATE
-            ? null
-            : IntervalType.schema(IntervalQualifier.DAY_TO_SECOND,
-                Math.max(temporalPrecision(subtraction.getLeftExpression(), columns, subqueries),
-                    temporalPrecision(subtraction.getRightExpression(), columns, subqueries)));
+        if (left == Types.DATE && right == Types.DATE) {
+          return null;
+        }
+        IntervalQualifier qualifier = left == Types.TIME && right == Types.TIME
+            ? IntervalQualifier.HOUR_TO_SECOND
+            : IntervalQualifier.DAY_TO_SECOND;
+        return IntervalType.schema(qualifier,
+            Math.max(temporalPrecision(subtraction.getLeftExpression(), columns, subqueries),
+                temporalPrecision(subtraction.getRightExpression(), columns, subqueries)));
       }
       return arithmetic(subtraction.getLeftExpression(), subtraction.getRightExpression(), columns, subqueries);
     }
@@ -194,10 +200,14 @@ public final class IntervalExpressionTypes {
    *          arithmetic or other binary expression
    * @param sources
    *          scoped operand schema resolver
+   * @param datetimes
+   *          scoped datetime operand resolver that stays unknown when any
+   *          conditional branch's datetime type is unresolved
    * @throws IllegalArgumentException
    *           carrying SQLState 42000 for incompatible operand declarations
    */
-  public static void validateArithmetic(BinaryExpression binary, Function<Expression, Schema> sources) {
+  public static void validateArithmetic(BinaryExpression binary, Function<Expression, Schema> sources,
+      Function<Expression, Schema> datetimes) {
     Operation operation = NumericExpressionTypes.operation(binary);
     if (operation == null) {
       return;
@@ -212,6 +222,10 @@ public final class IntervalExpressionTypes {
     if (operation == Operation.ADD || operation == Operation.SUB) {
       if (first && second) {
         IntervalType.qualifier(left).requireCompatible(IntervalType.qualifier(right));
+      } else if (first) {
+        requireDatetimeFields(datetimes.apply(binary.getRightExpression()), IntervalType.qualifier(left));
+      } else if (second) {
+        requireDatetimeFields(datetimes.apply(binary.getLeftExpression()), IntervalType.qualifier(right));
       }
       return;
     }
@@ -220,6 +234,52 @@ public final class IntervalExpressionTypes {
         && numeric.getType() != Schema.Type.NULL && NumericExpressionTypes.numeric(numeric) == null) {
       throw SqlExceptions
           .syntaxFailure("INTERVAL arithmetic requires interval * numeric, numeric * interval, or interval / numeric");
+    }
+  }
+
+  /**
+   * Validates that a datetime/interval arithmetic result keeps the datetime
+   * operand's fields by requiring every interval field to exist in the datetime
+   * operand (ISO/IEC 9075-2:2011 §6.31 SR 5a–b). Unknown, NULL-only, and
+   * non-datetime declarations defer to their own validation paths.
+   *
+   * @param datetime
+   *          declared datetime operand schema, possibly null
+   * @param qualifier
+   *          declared interval field range
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when the interval uses fields absent from
+   *           the datetime operand
+   */
+  public static void requireDatetimeFields(Schema datetime, IntervalQualifier qualifier) {
+    Schema base = JdbcTypeMapper.nonNullSchema(datetime);
+    if (base == null || base.getType() == Schema.Type.NULL || IntervalType.matches(base)) {
+      return;
+    }
+    requireDatetimeFields(JdbcTypeMapper.mapSchemaToJdbcType(base), qualifier);
+  }
+
+  /**
+   * Validates datetime/interval field containment for a resolved JDBC datetime
+   * type (ISO/IEC 9075-2:2011 §6.31 SR 5a).
+   *
+   * @param datetimeType
+   *          JDBC datetime type
+   * @param qualifier
+   *          declared interval field range
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when the interval uses fields absent from
+   *           the datetime type
+   */
+  public static void requireDatetimeFields(int datetimeType, IntervalQualifier qualifier) {
+    boolean incompatible = switch (datetimeType) {
+      case Types.DATE -> qualifier.includesTimeFields();
+      case Types.TIME, Types.TIME_WITH_TIMEZONE -> qualifier.leading() < IntervalQualifier.HOUR.leading();
+      default -> false;
+    };
+    if (incompatible) {
+      throw SqlExceptions.syntaxFailure(
+          "INTERVAL " + qualifier + " contains fields not present in " + JDBCType.valueOf(datetimeType).getName());
     }
   }
 
@@ -357,12 +417,19 @@ public final class IntervalExpressionTypes {
     if (type == Types.TIME && value instanceof Column column) {
       return JdbcTypeMapper.nonNullSchema(columns.apply(column));
     }
+    if ((value instanceof Addition || value instanceof Subtraction)
+        && hasUnresolvedConditional(value, columns, subqueries)) {
+      return null;
+    }
     Schema declared = type == Types.TIMESTAMP || value instanceof Addition || value instanceof Subtraction
         ? ArrayExpressionSchemas.resolve(value, columns, subqueries)
         : null;
-    if (declared != null && JdbcTypeMapper.mapSchemaToJdbcType(declared) == Types.TIMESTAMP) {
+    int declaredType = declared == null ? Types.OTHER : JdbcTypeMapper.mapSchemaToJdbcType(declared);
+    if (declaredType == Types.DATE || declaredType == Types.TIME || declaredType == Types.TIMESTAMP
+        || declaredType == Types.TIME_WITH_TIMEZONE || declaredType == Types.TIMESTAMP_WITH_TIMEZONE) {
       Schema schema = copyWithProps(declared);
-      if (schema.getProp("jparq.temporal.precision") == null) {
+      if (schema.getProp("jparq.temporal.precision") == null
+          && (declaredType == Types.TIME || declaredType == Types.TIMESTAMP)) {
         schema.addProp("jparq.temporal.precision",
             Integer.toString(temporalPrecision(expression, columns, subqueries)));
       }
@@ -378,6 +445,38 @@ public final class IntervalExpressionTypes {
             : LogicalTypes.timestampNanos().addToSchema(Schema.create(Schema.Type.LONG));
     schema.addProp("jparq.temporal.precision", Integer.toString(temporalPrecision(expression, columns, subqueries)));
     return schema;
+  }
+
+  /**
+   * Checks whether arithmetic depends on a CASE or COALESCE-family operand whose
+   * datetime type is not yet known for every branch. Until then a known literal
+   * branch alone must not be mistaken for the whole expression's type.
+   *
+   * @param expression
+   *          expression to inspect
+   * @param columns
+   *          input column declarations
+   * @param subqueries
+   *          independently scoped scalar declarations
+   * @return whether an unresolved conditional branch is present
+   */
+  private static boolean hasUnresolvedConditional(Expression expression, Function<Column, Schema> columns,
+      Function<Select, Schema> subqueries) {
+    Expression value = ExpressionEvaluator.unwrapParenthesis(expression);
+    if (value instanceof BinaryExpression binary && (value instanceof Addition || value instanceof Subtraction)) {
+      return hasUnresolvedConditional(binary.getLeftExpression(), columns, subqueries)
+          || hasUnresolvedConditional(binary.getRightExpression(), columns, subqueries);
+    }
+    List<? extends Expression> branches = null;
+    if (value instanceof CaseExpression choice) {
+      branches = ExpressionBranches.caseResults(choice);
+    } else if (value instanceof net.sf.jsqlparser.expression.Function function) {
+      branches = ExpressionBranches.resultBranches(function);
+    }
+    return branches != null && branches.stream().anyMatch(branch -> {
+      Schema branchSchema = resolveTemporal(branch, columns, subqueries);
+      return branchSchema == null || JdbcTypeMapper.mapSchemaToJdbcType(branchSchema) == Types.NULL;
+    });
   }
 
   /**
@@ -435,10 +534,10 @@ public final class IntervalExpressionTypes {
    * when no explicit declaration is present.
    *
    * @param schema
-   *          datetime declaration
+   *          non-null datetime declaration
    * @return fractional-second precision
    */
-  private static int declaredPrecision(Schema schema) {
+  static int declaredPrecision(Schema schema) {
     String precision = schema.getProp("jparq.temporal.precision");
     if (precision != null) {
       return Integer.parseInt(precision);
@@ -494,9 +593,7 @@ public final class IntervalExpressionTypes {
       if (List.of("MIN", "MAX").contains(name)) {
         return resolveTemporal(function.getParameters().getFirst(), columns, subqueries);
       }
-      if (List.of("COALESCE", "IFNULL", "NULLIF").contains(name)) {
-        branches = function.getParameters();
-      }
+      branches = ExpressionBranches.resultBranches(function);
     }
     if (branches == null) {
       return null;

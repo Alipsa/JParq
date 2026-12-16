@@ -221,8 +221,11 @@ public class JParqResultSetMetaData extends ResultSetMetaDataAdapter implements 
     for (Expression expression : clauses) {
       ArrayQueryValidation.validate(expression, reference -> {
         Schema schema = sourceSchema(reference);
-        Schema.Field field = schema == null ? qualifiedSourceField(reference, qualifiedSources) : null;
-        return schema != null ? schema : field == null ? null : field.schema();
+        if (schema != null) {
+          return schema;
+        }
+        Schema.Field field = qualifiedSourceField(reference, qualifiedSources);
+        return field == null ? null : field.schema();
       }, tables, skipIntervalOperands);
     }
   }
@@ -427,8 +430,11 @@ public class JParqResultSetMetaData extends ResultSetMetaDataAdapter implements 
   }
 
   /**
-   * Follows datetime/interval arithmetic to a native datetime value function so
-   * its value class and precision survive materialization.
+   * Resolves native datetime descriptors without evaluating the statement clock.
+   * Datetime/interval arithmetic follows its datetime operand so its value class
+   * and precision survive materialization; single-argument MIN and MAX follow
+   * their source column; bare time keywords such as LOCALTIMESTAMP and
+   * CURRENT_TIMESTAMP map directly to their descriptor.
    *
    * @param expression
    *          unwrapped expression
@@ -607,7 +613,8 @@ public class JParqResultSetMetaData extends ResultSetMetaDataAdapter implements 
   }
 
   /**
-   * Resolves datetime/interval arithmetic declarations against source columns.
+   * Resolves datetime/interval arithmetic declarations against source columns,
+   * widening fractional-second precision to the wider of the two operands.
    * Numeric and interval-only arithmetic keep their dedicated resolvers.
    *
    * @param expression
@@ -620,7 +627,7 @@ public class JParqResultSetMetaData extends ResultSetMetaDataAdapter implements 
       return null;
     }
     Schema root = JdbcTypeMapper.nonNullSchema(resolvedExpressionSchema(binary));
-    if (root == null || root.getType() == Schema.Type.ARRAY) {
+    if (root == null) {
       return null;
     }
     int type = JdbcTypeMapper.mapSchemaToJdbcType(root);

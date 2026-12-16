@@ -127,7 +127,8 @@ class JsonConstructorRegressionTest {
             assertValue(connection, expression, " FROM t", "\"" + offsetGap + "\"");
             assertValue(connection, "ARRAY[" + expression + "]", " FROM t", "[\"" + offsetGap + "\"]");
           }
-          assertValue(connection, "d + INTERVAL '1' HOUR", " FROM t", "\"2024-01-02T01:00:00\"");
+          assertValue(connection, "d + INTERVAL '1' DAY", " FROM t", "\"2024-01-03\"");
+          assertSyntaxError(connection, "d + INTERVAL '1' HOUR", " FROM t");
           assertConditionalCompatibility(connection);
           try (var statement = connection.createStatement();
               var result = statement.executeQuery("SELECT JSON_ARRAY(ARRAY[lts,IFNULL(NULL,CURRENT_TIMESTAMP)]), "
@@ -160,7 +161,7 @@ class JsonConstructorRegressionTest {
           }, new String[]{
               "24", "2024-01-03T00:00:00"
           })) {
-            assertValue(connection, "DATE '2024-01-02' + INTERVAL '" + sample[0] + "' HOUR", "",
+            assertValue(connection, "TIMESTAMP '2024-01-02 00:00:00' + INTERVAL '" + sample[0] + "' HOUR", "",
                 "\"" + sample[1] + "\"");
           }
           for (String expression : List.of("COALESCE(INTERVAL '1' DAY,INTERVAL '2' HOUR)",
@@ -180,15 +181,18 @@ class JsonConstructorRegressionTest {
           }, new String[]{
               "SECOND", "2024-01-02T00:00:01"
           }, new String[]{
-              "DAY", "2024-01-03"
+              "DAY", "2024-01-03T00:00:00"
           })) {
-            String arithmetic = "DATE '2024-01-02' + INTERVAL '1' " + sample[0];
+            String arithmetic = "TIMESTAMP '2024-01-02 00:00:00' + INTERVAL '1' " + sample[0];
             String expected = "\"" + sample[1] + "\"";
             assertValue(connection, arithmetic, "", expected);
             assertValue(connection, "ARRAY[" + arithmetic + "]", "", "[" + expected + "]");
             assertValue(connection, "a", " FROM (SELECT ARRAY[" + arithmetic + "] AS a) d", "[" + expected + "]");
             assertValue(connection, "a", " FROM (WITH c AS (SELECT ARRAY[" + arithmetic + "] AS a) SELECT a FROM c) d",
                 "[" + expected + "]");
+            if (!"DAY".equals(sample[0])) {
+              assertSyntaxError(connection, "DATE '2024-01-02' + INTERVAL '1' " + sample[0], "");
+            }
           }
         }
       }
@@ -460,6 +464,26 @@ class JsonConstructorRegressionTest {
       } finally {
         array.free();
       }
+    }
+  }
+
+  /**
+   * Asserts that a datetime expression fails with SQLState 42000.
+   *
+   * @param connection
+   *          open connection
+   * @param expression
+   *          invalid SQL expression
+   * @param from
+   *          optional FROM clause
+   * @throws Exception
+   *           if query execution fails unexpectedly
+   */
+  private static void assertSyntaxError(Connection connection, String expression, String from) throws Exception {
+    String sql = "SELECT " + expression + from;
+    try (var statement = connection.createStatement()) {
+      SQLException failure = assertThrows(SQLException.class, () -> statement.executeQuery(sql).close(), sql);
+      assertEquals("42000", failure.getSQLState(), sql);
     }
   }
 

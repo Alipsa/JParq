@@ -6,7 +6,6 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.sql.Date;
 import java.sql.JDBCType;
 import java.sql.SQLDataException;
 import java.sql.SQLException;
@@ -1041,9 +1040,6 @@ public final class ValueExpressionEvaluator {
       if (declaration == null && DateTimeFunctions.isTemporal(result)) {
         Operand datetime = DateTimeFunctions.isTemporal(left.value()) ? left : right;
         declaration = datetime.declaration();
-        if (result instanceof Timestamp && datetime.value() instanceof Date) {
-          declaration = TemporalValueType.JDBC_LOCAL_TIMESTAMP.schema();
-        }
       }
       return new Operand(result, declaration);
     }
