@@ -1,6 +1,7 @@
 package se.alipsa.jparq;
 
 import java.math.BigDecimal;
+import java.sql.JDBCType;
 import java.sql.SQLException;
 import java.sql.Types;
 import org.apache.avro.LogicalTypes;
@@ -203,7 +204,7 @@ public record NumericType(int jdbcType, int precision, int scale) {
    */
   public Schema schema() {
     return switch (jdbcType) {
-      case Types.TINYINT, Types.SMALLINT -> JdbcTypeMapper.declaredNarrowIntegerSchema(jdbcType);
+      case Types.TINYINT, Types.SMALLINT -> JdbcTypeMapper.declaredSchema(JDBCType.valueOf(jdbcType));
       case Types.INTEGER -> Schema.create(Schema.Type.INT);
       case Types.BIGINT -> Schema.create(Schema.Type.LONG);
       case Types.REAL -> Schema.create(Schema.Type.FLOAT);

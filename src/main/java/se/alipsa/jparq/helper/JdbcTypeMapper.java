@@ -85,11 +85,14 @@ public final class JdbcTypeMapper {
   }
 
   /**
-   * Retains a declared character or binary JDBC type on its Avro storage schema.
+   * Retains a declared JDBC type on its Avro storage schema. Character and binary
+   * declarations keep their fixed or varying length semantics; narrow integer
+   * declarations keep TINYINT and SMALLINT through metadata channels that only
+   * carry value schemas (#371).
    *
    * @param type
-   *          character or binary SQL type
-   * @return value schema retaining fixed or varying type information
+   *          character, binary, or narrow integer SQL type
+   * @return value schema retaining declared type information
    * @throws IllegalArgumentException
    *           if the type is not supported by this mapping
    */
@@ -97,7 +100,8 @@ public final class JdbcTypeMapper {
     Schema.Type storage = switch (type) {
       case CHAR, VARCHAR, NCHAR, NVARCHAR -> Schema.Type.STRING;
       case BINARY, VARBINARY, BLOB -> Schema.Type.BYTES;
-      default -> throw new IllegalArgumentException("Not a character or binary type: " + type);
+      case TINYINT, SMALLINT -> Schema.Type.INT;
+      default -> throw new IllegalArgumentException("Not a character, binary, or narrow integer type: " + type);
     };
     Schema schema = Schema.create(storage);
     schema.addProp(DECLARED_JDBC_TYPE, type.getName());
@@ -134,23 +138,19 @@ public final class JdbcTypeMapper {
   }
 
   /**
-   * Retains a narrow integer JDBC declaration on the shared Avro INT storage
-   * schema, so TINYINT and SMALLINT survive metadata channels that only carry
-   * value schemas (#371).
+   * Reads a retained narrow integer declaration, defaulting to INTEGER.
    *
-   * @param jdbcType
-   *          Types.TINYINT or Types.SMALLINT
-   * @return value schema retaining the declared type
-   * @throws IllegalArgumentException
-   *           if the type is not a narrow integer type
+   * @param schema
+   *          value schema, possibly null
+   * @return Types.TINYINT or Types.SMALLINT when retained, otherwise
+   *         Types.INTEGER
    */
-  public static Schema declaredNarrowIntegerSchema(int jdbcType) {
-    if (jdbcType != Types.TINYINT && jdbcType != Types.SMALLINT) {
-      throw new IllegalArgumentException("Not a narrow integer type: " + jdbcType);
+  public static int narrowIntegerType(Schema schema) {
+    Schema base = nonNullSchema(schema);
+    if (base == null || base.getType() != Schema.Type.INT) {
+      return Types.INTEGER;
     }
-    Schema schema = Schema.create(Schema.Type.INT);
-    schema.addProp(DECLARED_JDBC_TYPE, JDBCType.valueOf(jdbcType).getName());
-    return schema;
+    return declaredJdbcType(base, Types.INTEGER);
   }
 
   /**

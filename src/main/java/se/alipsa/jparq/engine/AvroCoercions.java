@@ -10,6 +10,7 @@ import java.sql.Date;
 import java.sql.SQLDataException;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.sql.Types;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -169,8 +170,7 @@ public final class AvroCoercions {
     Schema effective = effectiveSchema(s);
     if (lit instanceof byte[] || lit instanceof ByteBuffer) {
       int targetType = JdbcTypeMapper.mapSchemaToJdbcType(effective);
-      if (targetType != java.sql.Types.OTHER && targetType != java.sql.Types.NULL
-          && !JdbcTypeMapper.isBinaryType(targetType)) {
+      if (targetType != Types.OTHER && targetType != Types.NULL && !JdbcTypeMapper.isBinaryType(targetType)) {
         throw SqlExceptions.syntaxFailure("Cannot compare binary and nonbinary operands");
       }
     }
@@ -398,7 +398,11 @@ public final class AvroCoercions {
           int days = (Integer) v;
           return Date.valueOf(LocalDate.ofEpochDay(days));
         }
-        return ((Number) v).intValue();
+        return switch (JdbcTypeMapper.narrowIntegerType(effective)) {
+          case Types.TINYINT -> ((Number) v).byteValue();
+          case Types.SMALLINT -> ((Number) v).shortValue();
+          default -> ((Number) v).intValue();
+        };
       case LONG:
         if (effective.getLogicalType() instanceof LogicalTypes.TimeMicros) {
           return unwrapTime(v, 1_000_000L);

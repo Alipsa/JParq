@@ -118,7 +118,149 @@ class MinMaxNarrowIntegerTest {
         assertDeclaration(result.getMetaData(), 1, Types.SMALLINT, Short.class);
         assertDeclaration(result.getMetaData(), 2, Types.SMALLINT, Short.class);
         assertTrue(result.next());
+        assertEquals((short) 4, result.getObject(1));
         assertEquals((short) 4, result.getObject(2));
+      }
+    }
+  }
+
+  /**
+   * A derived table over a SMALLINT MAX keeps SMALLINT metadata and Short values
+   * when read through the materialized row.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void derivedTableOverSmallintMaximumReportsShortValues() throws Exception {
+    String sql = "SELECT x FROM (SELECT MAX(CAST(cyl AS SMALLINT)) AS x FROM mtcars) q";
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery(sql)) {
+        assertDeclaration(result.getMetaData(), Types.SMALLINT, "SMALLINT", Short.class);
+        assertTrue(result.next());
+        assertEquals((short) 8, result.getObject(1));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * A CTE over a TINYINT MIN keeps TINYINT metadata and Byte values when read
+   * through the materialized row.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void cteOverTinyintMinimumReportsByteValues() throws Exception {
+    String sql = "WITH c AS (SELECT MIN(CAST(cyl AS TINYINT)) AS x FROM mtcars) SELECT x FROM c";
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery(sql)) {
+        assertDeclaration(result.getMetaData(), Types.TINYINT, "TINYINT", Byte.class);
+        assertTrue(result.next());
+        assertEquals((byte) 4, result.getObject(1));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * A plain SMALLINT cast read through a derived table reports SMALLINT metadata
+   * and Short values, and a nested MAX over it stays consistent.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void derivedTableOverSmallintCastReportsShortValues() throws Exception {
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery("SELECT x FROM (SELECT CAST(cyl AS SMALLINT) AS x FROM mtcars) q")) {
+        assertDeclaration(result.getMetaData(), Types.SMALLINT, "SMALLINT", Short.class);
+        assertTrue(result.next());
+        assertEquals((short) 6, result.getObject(1));
+      }
+      try (
+          var result = statement.executeQuery("SELECT MAX(x) FROM (SELECT CAST(cyl AS SMALLINT) AS x FROM mtcars) q")) {
+        assertDeclaration(result.getMetaData(), Types.SMALLINT, "SMALLINT", Short.class);
+        assertTrue(result.next());
+        assertEquals((short) 8, result.getObject(1));
+      }
+    }
+  }
+
+  /**
+   * A window MAX over a SMALLINT cast read through a derived table reports
+   * SMALLINT metadata and Short values.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void derivedTableOverWindowSmallintMaximumReportsShortValues() throws Exception {
+    String sql = "SELECT x FROM (SELECT MAX(CAST(cyl AS SMALLINT)) OVER () AS x FROM mtcars) q";
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery(sql)) {
+        assertDeclaration(result.getMetaData(), Types.SMALLINT, "SMALLINT", Short.class);
+        assertTrue(result.next());
+        assertEquals((short) 8, result.getObject(1));
+      }
+    }
+  }
+
+  /**
+   * A grouped MAX read through a derived table with ordering reports SMALLINT
+   * metadata and Short values.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void derivedTableOverGroupedSmallintMaximumReportsShortValues() throws Exception {
+    String sql = "SELECT x FROM (SELECT MAX(CAST(cyl AS SMALLINT)) AS x FROM mtcars GROUP BY gear) q ORDER BY x";
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery(sql)) {
+        assertDeclaration(result.getMetaData(), Types.SMALLINT, "SMALLINT", Short.class);
+        assertTrue(result.next());
+        assertEquals((short) 6, result.getObject(1));
+      }
+    }
+  }
+
+  /**
+   * A TINYINT cast read through a join reports TINYINT metadata and Byte values
+   * on both sides of the join.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void joinedDerivedTableOverTinyintCastReportsByteValues() throws Exception {
+    String sql = "SELECT t.x FROM (SELECT CAST(cyl AS TINYINT) AS x FROM mtcars) t JOIN mtcars m ON t.x = m.cyl";
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery(sql)) {
+        assertDeclaration(result.getMetaData(), Types.TINYINT, "TINYINT", Byte.class);
+        assertTrue(result.next());
+        assertEquals((byte) 6, result.getObject(1));
+      }
+    }
+  }
+
+  /**
+   * A LATERAL derived table over a SMALLINT MAX reports SMALLINT metadata and
+   * Short values.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void lateralDerivedTableOverSmallintMaximumReportsShortValues() throws Exception {
+    String sql = "SELECT x FROM mtcars CROSS JOIN LATERAL"
+        + " (SELECT MAX(CAST(m.cyl AS SMALLINT)) AS x FROM mtcars m) l";
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery(sql)) {
+        assertDeclaration(result.getMetaData(), Types.SMALLINT, "SMALLINT", Short.class);
+        assertTrue(result.next());
+        assertEquals((short) 8, result.getObject(1));
       }
     }
   }
