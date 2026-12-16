@@ -246,6 +246,80 @@ class MinMaxNarrowIntegerTest {
   }
 
   /**
+   * A recursive CTE anchored on a SMALLINT cast reports SMALLINT metadata and
+   * Short values for every generated row.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void recursiveCteOverSmallintAnchorReportsShortValues() throws Exception {
+    String sql = "WITH RECURSIVE r(n) AS (SELECT CAST(1 AS SMALLINT)"
+        + " UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r";
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery(sql)) {
+        assertDeclaration(result.getMetaData(), Types.SMALLINT, "SMALLINT", Short.class);
+        for (short expected = 1; expected <= 3; expected++) {
+          assertTrue(result.next());
+          assertEquals(expected, result.getObject(1));
+        }
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * A recursive CTE whose recursion exceeds the SMALLINT range fails with 22003
+   * instead of silently wrapping, which could otherwise recurse without end
+   * (#371).
+   *
+   * @throws Exception
+   *           if connection creation fails
+   */
+  @Test
+  void recursiveCteOverflowingSmallintRaisesOutOfRange() throws Exception {
+    String sql = "WITH RECURSIVE r(n) AS (SELECT CAST(32766 AS SMALLINT)"
+        + " UNION ALL SELECT n + 1 FROM r WHERE n < 32769 AND n > 0) SELECT COUNT(*) FROM r";
+    assertRecursiveOverflow(sql);
+  }
+
+  /**
+   * A recursive CTE whose recursion exceeds the TINYINT range fails with 22003
+   * instead of silently wrapping (#371).
+   *
+   * @throws Exception
+   *           if connection creation fails
+   */
+  @Test
+  void recursiveCteOverflowingTinyintRaisesOutOfRange() throws Exception {
+    String sql = "WITH RECURSIVE r(n) AS (SELECT CAST(126 AS TINYINT)"
+        + " UNION ALL SELECT n + 1 FROM r WHERE n < 129 AND n > 0) SELECT COUNT(*) FROM r";
+    assertRecursiveOverflow(sql);
+  }
+
+  /**
+   * Asserts that a recursive CTE query exceeding its anchor's narrow integer
+   * range fails with a numeric range data exception.
+   *
+   * @param sql
+   *          recursive CTE query whose recursion overflows the anchor type
+   * @throws Exception
+   *           if connection creation fails
+   */
+  private static void assertRecursiveOverflow(String sql) throws Exception {
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      var error = assertThrows(java.sql.SQLException.class, () -> {
+        try (var result = statement.executeQuery(sql)) {
+          while (result.next()) {
+            result.getObject(1);
+          }
+        }
+      }, sql);
+      assertEquals("22003", error.getSQLState(), sql);
+    }
+  }
+
+  /**
    * A LATERAL derived table over a SMALLINT MAX reports SMALLINT metadata and
    * Short values.
    *

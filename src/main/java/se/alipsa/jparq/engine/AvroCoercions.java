@@ -358,7 +358,8 @@ public final class AvroCoercions {
    * @return The unwrapped Java object.
    * @throws IllegalArgumentException
    *           if a stored TIME is outside its clock range, carrying SQLState
-   *           22008
+   *           22008, or a stored value overflows a retained TINYINT/SMALLINT
+   *           declaration, carrying SQLState 22003
    */
   public static Object unwrap(Object v, Schema s) {
     if (v == null) {
@@ -399,8 +400,8 @@ public final class AvroCoercions {
           return Date.valueOf(LocalDate.ofEpochDay(days));
         }
         return switch (JdbcTypeMapper.narrowIntegerType(effective)) {
-          case Types.TINYINT -> ((Number) v).byteValue();
-          case Types.SMALLINT -> ((Number) v).shortValue();
+          case Types.TINYINT -> narrowByte(v);
+          case Types.SMALLINT -> narrowShort(v);
           default -> ((Number) v).intValue();
         };
       case LONG:
@@ -587,6 +588,62 @@ public final class AvroCoercions {
     }
     String prop = schema.getProp("jparq.binary");
     return prop != null && Boolean.parseBoolean(prop);
+  }
+
+  /**
+   * Narrows a stored value to byte, validating against the TINYINT range.
+   *
+   * @param value
+   *          stored numeric value
+   * @return the value as a byte
+   * @throws IllegalArgumentException
+   *           if the value is outside the TINYINT range (22003)
+   */
+  private static byte narrowByte(Object value) {
+    if (value instanceof Byte byteValue) {
+      return byteValue;
+    }
+    return (byte) narrowChecked(value, Byte.MIN_VALUE, Byte.MAX_VALUE, "TINYINT");
+  }
+
+  /**
+   * Narrows a stored value to short, validating against the SMALLINT range.
+   *
+   * @param value
+   *          stored numeric value
+   * @return the value as a short
+   * @throws IllegalArgumentException
+   *           if the value is outside the SMALLINT range (22003)
+   */
+  private static short narrowShort(Object value) {
+    if (value instanceof Short shortValue) {
+      return shortValue;
+    }
+    return (short) narrowChecked(value, Short.MIN_VALUE, Short.MAX_VALUE, "SMALLINT");
+  }
+
+  /**
+   * Checks a stored value against a narrow integer range, raising a data
+   * exception instead of truncating overflowing values (#371).
+   *
+   * @param value
+   *          stored numeric value
+   * @param min
+   *          minimum representable value
+   * @param max
+   *          maximum representable value
+   * @param type
+   *          declared type name for the diagnostic message
+   * @return the value as a long within range
+   * @throws IllegalArgumentException
+   *           if the value is out of range (22003)
+   */
+  private static long narrowChecked(Object value, long min, long max, String type) {
+    long number = ((Number) value).longValue();
+    if (number < min || number > max) {
+      throw SqlExceptions.numericRangeFailure("Numeric value out of range for " + type + ": " + number);
+    }
+    return number;
   }
 
   /**
