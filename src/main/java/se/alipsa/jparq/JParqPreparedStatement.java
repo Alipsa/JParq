@@ -4300,7 +4300,7 @@ public class JParqPreparedStatement implements PreparedStatement {
       case DECIMAL -> decimalSchemaForValues(values);
       case DATE -> LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT));
       case TIME -> LogicalTypes.timeMillis().addToSchema(Schema.create(Schema.Type.INT));
-      case TIMESTAMP -> LogicalTypes.timestampMillis().addToSchema(Schema.create(Schema.Type.LONG));
+      case TIMESTAMP -> LogicalTypes.timestampNanos().addToSchema(Schema.create(Schema.Type.LONG));
       case BINARY -> Schema.create(Schema.Type.BYTES);
       case INTERVAL -> IntervalType.infer(values);
       case LOCAL_TIME -> TemporalValueType.LOCAL_TIME.schema();
@@ -4826,8 +4826,9 @@ public class JParqPreparedStatement implements PreparedStatement {
   /**
    * Retains a declared fractional-second precision on a materialized temporal
    * column whose JDBC metadata drops it. The metadata-derived physical type is
-   * kept so stored values keep their existing representation, and precision
-   * already implied by the source storage is not re-declared.
+   * kept unless a coarser timestamp logical type would truncate the declared
+   * precision, and precision already implied by the source storage is not
+   * re-declared.
    *
    * @param valueSchema
    *          metadata-derived column schema
@@ -4848,14 +4849,43 @@ public class JParqPreparedStatement implements PreparedStatement {
         || JdbcTypeMapper.mapSchemaToJdbcType(base) != JdbcTypeMapper.mapSchemaToJdbcType(declaration)) {
       return valueSchema;
     }
+    int digits = Integer.parseInt(precision);
     Schema storage = JdbcTypeMapper.nonNullSchema(source);
     int implied = IntervalExpressionTypes.logicalPrecision((storage == null ? base : storage).getLogicalType());
-    if (implied == Integer.parseInt(precision)) {
+    if (implied == digits) {
       return valueSchema;
     }
-    Schema copy = IntervalExpressionTypes.copyWithProps(base);
+    Schema copy = widenTimestampStorage(base, digits, implied);
     copy.addProp("jparq.temporal.precision", precision);
     return copy;
+  }
+
+  /**
+   * Widens a coarser UTC timestamp logical type when a declared fractional
+   * precision exceeds what its epoch units can represent.
+   *
+   * @param base
+   *          metadata-derived value schema
+   * @param digits
+   *          declared fractional-second digits
+   * @param implied
+   *          fractional-second digits implied by the source storage
+   * @return widened timestamp schema, or a property-preserving copy
+   */
+  private static Schema widenTimestampStorage(Schema base, int digits, int implied) {
+    String logicalName = base.getProp("logicalType");
+    if (implied < digits && ("timestamp-millis".equals(logicalName) || "timestamp-micros".equals(logicalName))) {
+      Schema widened = digits > 6
+          ? LogicalTypes.timestampNanos().addToSchema(Schema.create(Schema.Type.LONG))
+          : LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
+      base.getObjectProps().forEach((name, value) -> {
+        if (!"logicalType".equals(name)) {
+          widened.addProp(name, value);
+        }
+      });
+      return widened;
+    }
+    return IntervalExpressionTypes.copyWithProps(base);
   }
 
   /**
@@ -4884,28 +4914,31 @@ public class JParqPreparedStatement implements PreparedStatement {
     Set<String> usedNames = new LinkedHashSet<>();
     List<Schema> declaredSchemas = null;
     for (int i = 1; i <= columnCount; i++) {
-      String alias = ref == null || ref.columnAliases().isEmpty() ? null : ref.columnAliases().get(i - 1);
-      String sqlLabel = alias == null ? columnLabel(meta, i) : alias;
-      String columnName = MaterializedNames.allocate(sqlLabel, usedNames);
       // Correlated runs must not inherit decimal bounds from the NULL probe.
       Schema valueSchema = ref != null && ref.lateral() && requiresValueInference(meta, i)
           ? Schema.create(Schema.Type.STRING)
           : columnSchema(meta, i);
+      int columnType = meta.getColumnType(i);
+      if (declaredSource != null && declaredSchemas == null
+          && (requiresValueInference(meta, i) || columnType == Types.TIME || columnType == Types.TIMESTAMP)) {
+        declaredSchemas = declaredSource.declaredProjectionSchemas();
+      }
+      Schema declared = declaredSchemas != null && i <= declaredSchemas.size() ? declaredSchemas.get(i - 1) : null;
       // Non-LATERAL unknown columns are inferred by consumeResultSet instead.
-      if (ref != null && ref.lateral() && meta.getColumnType(i) == Types.OTHER) {
+      if (ref != null && ref.lateral() && columnType == Types.OTHER) {
         Schema inferred = inferSubqueryColumnSchema(ref, i);
         if (inferred != null) {
           valueSchema = inferred;
+        } else if (declared != null && ref.unnest() == null) {
+          valueSchema = inferredColumnSchema(columnType, List.of(), declared);
         }
       }
-      int columnType = meta.getColumnType(i);
       if (declaredSource != null && (columnType == Types.TIME || columnType == Types.TIMESTAMP)) {
-        if (declaredSchemas == null) {
-          declaredSchemas = declaredSource.declaredProjectionSchemas();
-        }
-        valueSchema = withDeclaredPrecision(valueSchema, sourceColumnSchema(meta, i),
-            i <= declaredSchemas.size() ? declaredSchemas.get(i - 1) : null);
+        valueSchema = withDeclaredPrecision(valueSchema, sourceColumnSchema(meta, i), declared);
       }
+      String alias = ref == null || ref.columnAliases().isEmpty() ? null : ref.columnAliases().get(i - 1);
+      String sqlLabel = alias == null ? columnLabel(meta, i) : alias;
+      String columnName = MaterializedNames.allocate(sqlLabel, usedNames);
       Schema union = valueSchema.getType() == Schema.Type.NULL
           ? valueSchema
           : Schema.createUnion(List.of(Schema.create(Schema.Type.NULL), valueSchema));
@@ -5178,30 +5211,25 @@ public class JParqPreparedStatement implements PreparedStatement {
         columnName = columnLabel(meta, i);
         lookupKey = Identifier.lookupKey(columnName);
       }
+      int columnType = meta.getColumnType(i);
+      if (declaredSource != null && declaredSchemas == null
+          && (requiresValueInference(meta, i) || columnType == Types.TIME || columnType == Types.TIMESTAMP)) {
+        declaredSchemas = declaredSource.declaredProjectionSchemas();
+      }
+      Schema declared = declaredSchemas != null && i <= declaredSchemas.size() ? declaredSchemas.get(i - 1) : null;
       Schema valueSchema;
-      if (requiresValueInference(meta, i) && (!rawRows.isEmpty() || meta.getColumnType(i) == Types.ARRAY)) {
+      if (requiresValueInference(meta, i) && (!rawRows.isEmpty() || columnType == Types.ARRAY)) {
         List<Object> values = new ArrayList<>(rawRows.size());
         for (List<Object> row : rawRows) {
           values.add(row.get(i - 1));
         }
-        ValueColumnType type = switch (meta.getColumnType(i)) {
-          case Types.ARRAY -> ValueColumnType.ARRAY;
-          case Types.STRUCT -> ValueColumnType.STRUCT;
-          case Types.OTHER -> determineColumnType(values);
-          default -> ValueColumnType.DECIMAL;
-        };
-        valueSchema = schemaForColumnType(type, values);
+        valueSchema = inferredColumnSchema(columnType, values, declared);
+      } else if (columnType == Types.OTHER && requiresValueInference(meta, i) && declared != null) {
+        valueSchema = inferredColumnSchema(columnType, List.of(), declared);
+      } else if (declaredSource != null && (columnType == Types.TIME || columnType == Types.TIMESTAMP)) {
+        valueSchema = withDeclaredPrecision(columnSchema(meta, i), sourceColumnSchema(meta, i), declared);
       } else {
-        int columnType = meta.getColumnType(i);
-        if (declaredSource != null && (columnType == Types.TIME || columnType == Types.TIMESTAMP)) {
-          if (declaredSchemas == null) {
-            declaredSchemas = declaredSource.declaredProjectionSchemas();
-          }
-          valueSchema = withDeclaredPrecision(columnSchema(meta, i), sourceColumnSchema(meta, i),
-              i <= declaredSchemas.size() ? declaredSchemas.get(i - 1) : null);
-        } else {
-          valueSchema = columnSchema(meta, i);
-        }
+        valueSchema = columnSchema(meta, i);
       }
       Schema union = valueSchema.getType() == Schema.Type.NULL
           ? valueSchema
@@ -5221,6 +5249,43 @@ public class JParqPreparedStatement implements PreparedStatement {
     Schema schema = Schema.createRecord(MaterializedNames.recordName(schemaName), null, null, false);
     schema.setFields(fields);
     return schema;
+  }
+
+  /**
+   * Builds a materialized value schema for a column requiring value inference,
+   * preferring the producing statement's declared timestamp schema and precision
+   * when the values are JDBC timestamps or the result is empty or all NULL.
+   *
+   * @param columnType
+   *          JDBC column type
+   * @param values
+   *          materialized column values, or an empty list when no rows exist
+   * @param declared
+   *          producing statement's declared column schema, or null
+   * @return non-null value schema
+   * @throws SQLException
+   *           if the values contain incompatible datetime families
+   */
+  private Schema inferredColumnSchema(int columnType, List<Object> values, Schema declared) throws SQLException {
+    ValueColumnType type = switch (columnType) {
+      case Types.ARRAY -> ValueColumnType.ARRAY;
+      case Types.STRUCT -> ValueColumnType.STRUCT;
+      case Types.OTHER -> determineColumnType(values);
+      default -> ValueColumnType.DECIMAL;
+    };
+    Schema inferred = schemaForColumnType(type, values);
+    if (columnType != Types.OTHER || declared == null) {
+      return inferred;
+    }
+    Schema declaration = JdbcTypeMapper.nonNullSchema(declared);
+    if (JdbcTypeMapper.mapSchemaToJdbcType(declaration) != Types.TIMESTAMP) {
+      return inferred;
+    }
+    if (type == ValueColumnType.TIMESTAMP
+        || type == ValueColumnType.STRING && values.stream().allMatch(Objects::isNull)) {
+      return IntervalExpressionTypes.copyWithProps(declaration);
+    }
+    return inferred;
   }
 
   /**
@@ -5265,7 +5330,8 @@ public class JParqPreparedStatement implements PreparedStatement {
         || TemporalValueType.fromSchema(source) != null || source.getType() == Schema.Type.NULL
         || type == Types.TIME && source.getLogicalType() instanceof LogicalTypes.TimeMillis
         || type == Types.TIME && source.getLogicalType() instanceof LogicalTypes.TimeMicros
-        || JdbcTypeMapper.isCharacterType(type) || JdbcTypeMapper.isBinaryType(type))) {
+        || type == Types.TIMESTAMP && AvroCoercions.isTimestamp(source) || JdbcTypeMapper.isCharacterType(type)
+        || JdbcTypeMapper.isBinaryType(type))) {
       return source;
     }
     return switch (type) {
@@ -5279,7 +5345,7 @@ public class JParqPreparedStatement implements PreparedStatement {
       case Types.NUMERIC, Types.DECIMAL -> decimalSchema(meta, column);
       case Types.DATE -> LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT));
       case Types.TIME -> LogicalTypes.timeMillis().addToSchema(Schema.create(Schema.Type.INT));
-      case Types.TIMESTAMP -> LogicalTypes.timestampMillis().addToSchema(Schema.create(Schema.Type.LONG));
+      case Types.TIMESTAMP -> LogicalTypes.timestampNanos().addToSchema(Schema.create(Schema.Type.LONG));
       case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY -> Schema.create(Schema.Type.BYTES);
       case Types.ARRAY -> inferredArraySchema(List.of());
       default -> Schema.create(Schema.Type.STRING);
@@ -5366,6 +5432,9 @@ public class JParqPreparedStatement implements PreparedStatement {
     }
     if (logical instanceof LogicalTypes.LocalTimestampNanos) {
       return toEpochUnits(value, 1_000_000_000L, true);
+    }
+    if (logical == null && AvroCoercions.isTimestamp(effective)) {
+      return toEpochUnits(value, AvroCoercions.timestampUnits(effective), AvroCoercions.isLocalTimestamp(effective));
     }
     if (logical instanceof LogicalTypes.Decimal decimal) {
       return toDecimalBytes(value, decimal);

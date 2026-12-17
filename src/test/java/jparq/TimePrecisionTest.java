@@ -629,6 +629,171 @@ class TimePrecisionTest {
   }
 
   /**
+   * Physical microsecond timestamps retain their fractional digits through
+   * derived tables, CTEs, DISTINCT, and set operations (ISO/IEC 9075-2 7.12 GR 2,
+   * 7.13 SR 5a).
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void storedTimestampPrecisionSurvivesMaterialization() throws Exception {
+    List<String> queries = List.of("SELECT ts FROM dated WHERE id = 1",
+        "SELECT x FROM (SELECT ts AS x FROM dated WHERE id = 1) q",
+        "WITH c AS (SELECT ts AS x FROM dated WHERE id = 1) SELECT x FROM c",
+        "SELECT DISTINCT ts FROM dated WHERE id = 1",
+        "SELECT x FROM (SELECT DISTINCT ts AS x FROM dated WHERE id = 1) q",
+        "SELECT x FROM (SELECT ts AS x FROM dated WHERE id = 1 UNION ALL SELECT ts FROM dated WHERE id = 1) q",
+        "WITH c AS (SELECT ts AS x FROM dated WHERE id = 1 UNION ALL SELECT ts FROM dated WHERE id = 1) "
+            + "SELECT x FROM c",
+        "SELECT CAST(x AS TIMESTAMP(9)) FROM (SELECT ts AS x FROM dated WHERE id = 1) q");
+    int nanos = Timestamp.valueOf("2024-01-01 10:00:00.500999").getNanos();
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      for (String sql : queries) {
+        assertTimestamps(statement, sql, nanos, sql.contains("UNION ALL") ? 2 : 1);
+      }
+    }
+  }
+
+  /**
+   * Window and aggregate results over microsecond and nanosecond timestamp
+   * expressions keep every fractional digit when materialized through derived
+   * tables, CTEs, set operations, and LATERAL inputs (ISO/IEC 9075-2 6.11 SR 4,
+   * 6.13 SR 2, 7.12 GR 2).
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void windowTimestampPrecisionSurvivesMaterialization() throws Exception {
+    int micros = Timestamp.valueOf("2024-01-02 00:00:00.123456").getNanos();
+    int nanos = Timestamp.valueOf("2024-01-02 00:00:00.123456789").getNanos();
+    int storedMicros = Timestamp.valueOf("2024-01-01 10:00:00.500999").getNanos();
+    List<String[]> cases = List.of(new String[]{
+        "FIRST_VALUE(CAST(s AS TIMESTAMP(6))) OVER (ORDER BY id)", "1", Integer.toString(micros)
+    }, new String[]{
+        "LAG(CAST(s AS TIMESTAMP(6))) OVER (ORDER BY id)", "2", Integer.toString(micros)
+    }, new String[]{
+        "LEAD(CAST(s AS TIMESTAMP(6))) OVER (ORDER BY id)", "1", Integer.toString(micros)
+    }, new String[]{
+        "LAST_VALUE(CAST(s AS TIMESTAMP(6))) OVER (ORDER BY id)", "2", Integer.toString(micros)
+    }, new String[]{
+        "NTH_VALUE(CAST(s AS TIMESTAMP(6)), 1) OVER (ORDER BY id)", "1", Integer.toString(micros)
+    }, new String[]{
+        "MIN(CAST(s AS TIMESTAMP(6))) OVER ()", "2", Integer.toString(micros)
+    }, new String[]{
+        "MAX(CAST(s AS TIMESTAMP(6))) OVER ()", "2", Integer.toString(micros)
+    }, new String[]{
+        "LEAD(CAST(s AS TIMESTAMP(9))) OVER (ORDER BY id)", "1", Integer.toString(nanos)
+    }, new String[]{
+        "MAX(CAST(s AS TIMESTAMP(9))) OVER ()", "2", Integer.toString(nanos)
+    }, new String[]{
+        "FIRST_VALUE(ts) OVER (ORDER BY id)", "1", Integer.toString(storedMicros)
+    }, new String[]{
+        "LAG(ts) OVER (ORDER BY id)", "2", Integer.toString(storedMicros)
+    }, new String[]{
+        "CAST(ts AS TIMESTAMP(9))", "1", Integer.toString(storedMicros)
+    });
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      for (String[] sample : cases) {
+        String expression = sample[0];
+        int id = Integer.parseInt(sample[1]);
+        int expectedNanos = Integer.parseInt(sample[2]);
+        String inner = "id, " + expression + " AS x FROM dated";
+        String where = " WHERE id = " + id;
+        assertTimestamps(statement, "SELECT x FROM (SELECT " + inner + ") q" + where, expectedNanos, 1);
+        assertTimestamps(statement, "WITH c AS (SELECT " + inner + ") SELECT x FROM c" + where, expectedNanos, 1);
+        assertTimestamps(statement, "SELECT x FROM (SELECT " + inner + " UNION ALL SELECT " + inner + ") q" + where,
+            expectedNanos, 2);
+        assertTimestamps(statement,
+            "WITH c AS (SELECT " + inner + " UNION ALL SELECT " + inner + ") SELECT x FROM c" + where, expectedNanos,
+            2);
+      }
+    }
+  }
+
+  /**
+   * LATERAL projections and windows over LATERAL timestamp casts retain their
+   * declared fractional-second precision (ISO/IEC 9075-2 7.7 SR 5, 6.13 SR 2).
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void lateralTimestampPrecisionSurvivesMaterialization() throws Exception {
+    int nanos = Timestamp.valueOf("2024-01-02 00:00:00.123456789").getNanos();
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      assertTimestamps(statement, "SELECT w.x FROM (SELECT d.id, q.v AS x FROM dated d"
+          + " CROSS JOIN LATERAL (SELECT CAST(d.s AS TIMESTAMP(9)) AS v FROM (VALUES (1)) seed(k)) q) w WHERE w.id = 2",
+          nanos, 1);
+      assertTimestamps(statement, "SELECT w.x FROM (SELECT d.id, MAX(q.v) OVER () AS x FROM dated d"
+          + " CROSS JOIN LATERAL (SELECT CAST(d.s AS TIMESTAMP(9)) AS v FROM (VALUES (1)) seed(k)) q) w WHERE w.id = 1",
+          nanos, 1);
+      assertTimestamps(statement,
+          "SELECT x FROM (VALUES (1)) seed(k) CROSS JOIN LATERAL"
+              + " (SELECT FIRST_VALUE(CAST(s AS TIMESTAMP(9))) OVER (ORDER BY id) AS x FROM dated WHERE id = 2) w",
+          nanos, 1);
+    }
+  }
+
+  /**
+   * Empty and all-NULL window results retain their declared timestamp type and
+   * fractional precision when materialized.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void emptyAndNullWindowTimestampsKeepDeclaredType() throws Exception {
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      String window = "FIRST_VALUE(CAST(s AS TIMESTAMP(6))) OVER (ORDER BY id) AS x FROM dated WHERE id > 5";
+      for (String sql : List.of("SELECT x FROM (SELECT " + window + ") q",
+          "WITH c AS (SELECT " + window + ") SELECT x FROM c")) {
+        try (var result = statement.executeQuery(sql)) {
+          assertEquals(Types.TIMESTAMP, result.getMetaData().getColumnType(1), sql);
+          assertFalse(result.next(), sql);
+        }
+      }
+      String nullSql = "WITH c AS (SELECT FIRST_VALUE(CAST(NULL AS TIMESTAMP(6))) OVER (ORDER BY id) AS x "
+          + "FROM dated WHERE id = 1) SELECT x FROM c";
+      try (var result = statement.executeQuery(nullSql)) {
+        assertEquals(Types.TIMESTAMP, result.getMetaData().getColumnType(1), nullSql);
+        assertTrue(result.next(), nullSql);
+        assertNull(result.getObject(1), nullSql);
+        assertFalse(result.next(), nullSql);
+      }
+    }
+  }
+
+  /**
+   * Asserts the fractional nanoseconds and value class of every timestamp row.
+   *
+   * @param statement
+   *          statement executing the query
+   * @param sql
+   *          query returning timestamp rows
+   * @param expectedNanos
+   *          expected fractional nanoseconds
+   * @param expectedRows
+   *          expected row count
+   * @throws Exception
+   *           if the query fails
+   */
+  private static void assertTimestamps(java.sql.Statement statement, String sql, int expectedNanos, int expectedRows)
+      throws Exception {
+    try (var result = statement.executeQuery(sql)) {
+      for (int row = 0; row < expectedRows; row++) {
+        assertTrue(result.next(), sql);
+        Timestamp timestamp = result.getTimestamp(1);
+        assertNotNull(timestamp, sql);
+        assertEquals(expectedNanos, timestamp.getNanos(), sql);
+        assertEquals(expectedNanos, assertInstanceOf(Timestamp.class, result.getObject(1), sql).getNanos(), sql);
+      }
+      assertFalse(result.next(), sql);
+    }
+  }
+
+  /**
    * Collects query IDs in their returned order.
    *
    * @param connection

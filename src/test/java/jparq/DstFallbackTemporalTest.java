@@ -82,6 +82,11 @@ class DstFallbackTemporalTest {
             secondInstant);
         assertInstants(connection, "SELECT c FROM (SELECT COALESCE(n, o) AS c FROM t2) d ORDER BY c", firstInstant,
             secondInstant);
+        assertInstants(connection,
+            "SELECT x FROM (SELECT id, FIRST_VALUE(o) OVER (ORDER BY id) AS x FROM t2) d ORDER BY id", firstInstant,
+            firstInstant);
+        assertInstants(connection, "SELECT x FROM (SELECT id, LAG(o) OVER (ORDER BY id) AS x FROM t2) d WHERE id = 2",
+            firstInstant);
         assertOffsetInstants(connection, "SELECT CAST(COALESCE(n, o) AS TIMESTAMP WITH TIME ZONE) FROM t2 ORDER BY id",
             firstInstant, secondInstant);
         try (var statement = connection.createStatement();
