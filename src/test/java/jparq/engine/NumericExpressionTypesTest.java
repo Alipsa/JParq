@@ -5,6 +5,7 @@ import static org.mockito.Mockito.*;
 
 import java.nio.file.Path;
 import java.sql.DriverManager;
+import java.sql.JDBCType;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Types;
@@ -30,6 +31,7 @@ import se.alipsa.jparq.engine.JSqlParserSupport;
 import se.alipsa.jparq.engine.NumericExpressionTypes;
 import se.alipsa.jparq.engine.SubqueryExecutor;
 import se.alipsa.jparq.engine.ValueExpressionEvaluator;
+import se.alipsa.jparq.helper.JdbcTypeMapper;
 
 /** Verifies numeric schema conversion and branch type combination. */
 class NumericExpressionTypesTest {
@@ -489,6 +491,10 @@ class NumericExpressionTypesTest {
     Schema nullable = Schema.createUnion(Schema.create(Schema.Type.NULL), decimal);
     assertEquals(new NumericType(Types.DECIMAL, 8, 3), NumericExpressionTypes.numeric(nullable));
     assertEquals(NumericType.of(Types.INTEGER, 0, 0), NumericExpressionTypes.numeric(Schema.create(Schema.Type.INT)));
+    assertEquals(new NumericType(Types.TINYINT, 3, 0),
+        NumericExpressionTypes.numeric(JdbcTypeMapper.declaredSchema(JDBCType.TINYINT)));
+    assertEquals(new NumericType(Types.SMALLINT, 5, 0),
+        NumericExpressionTypes.numeric(JdbcTypeMapper.declaredSchema(JDBCType.SMALLINT)));
     assertNull(NumericExpressionTypes.numeric(null));
     assertNull(NumericExpressionTypes.numeric(Schema.create(Schema.Type.NULL)));
     assertNull(NumericExpressionTypes.numeric(Schema.create(Schema.Type.STRING)));

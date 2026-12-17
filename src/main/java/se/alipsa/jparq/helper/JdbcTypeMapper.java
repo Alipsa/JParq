@@ -85,11 +85,14 @@ public final class JdbcTypeMapper {
   }
 
   /**
-   * Retains a declared character or binary JDBC type on its Avro storage schema.
+   * Retains a declared JDBC type on its Avro storage schema. Character and binary
+   * declarations keep their fixed or varying length semantics; narrow integer
+   * declarations keep TINYINT and SMALLINT through metadata channels that only
+   * carry value schemas (#371).
    *
    * @param type
-   *          character or binary SQL type
-   * @return value schema retaining fixed or varying type information
+   *          character, binary, or narrow integer SQL type
+   * @return value schema retaining declared type information
    * @throws IllegalArgumentException
    *           if the type is not supported by this mapping
    */
@@ -97,7 +100,8 @@ public final class JdbcTypeMapper {
     Schema.Type storage = switch (type) {
       case CHAR, VARCHAR, NCHAR, NVARCHAR -> Schema.Type.STRING;
       case BINARY, VARBINARY, BLOB -> Schema.Type.BYTES;
-      default -> throw new IllegalArgumentException("Not a character or binary type: " + type);
+      case TINYINT, SMALLINT -> Schema.Type.INT;
+      default -> throw new IllegalArgumentException("Not a character, binary, or narrow integer type: " + type);
     };
     Schema schema = Schema.create(storage);
     schema.addProp(DECLARED_JDBC_TYPE, type.getName());
@@ -108,7 +112,7 @@ public final class JdbcTypeMapper {
   }
 
   /**
-   * Reads optional character and binary type declarations.
+   * Reads optional character, binary, and narrow integer type declarations.
    *
    * @param schema
    *          value schema
@@ -127,8 +131,27 @@ public final class JdbcTypeMapper {
       case "NVARCHAR" -> Types.NVARCHAR;
       case "VARBINARY" -> Types.VARBINARY;
       case "BLOB" -> Types.BLOB;
+      case "TINYINT" -> Types.TINYINT;
+      case "SMALLINT" -> Types.SMALLINT;
       default -> fallback;
     };
+  }
+
+  /**
+   * Reads a retained narrow integer declaration, defaulting to INTEGER.
+   *
+   * @param schema
+   *          value schema, possibly null
+   * @return Types.TINYINT or Types.SMALLINT when retained, otherwise
+   *         Types.INTEGER
+   */
+  public static int narrowIntegerType(Schema schema) {
+    Schema base = nonNullSchema(schema);
+    if (base == null || base.getType() != Schema.Type.INT) {
+      return Types.INTEGER;
+    }
+    int declared = declaredJdbcType(base, Types.INTEGER);
+    return declared == Types.TINYINT || declared == Types.SMALLINT ? declared : Types.INTEGER;
   }
 
   /**
@@ -197,9 +220,15 @@ public final class JdbcTypeMapper {
     }
     return switch (base.getType()) {
       case STRING, ENUM -> declaredJdbcType(base, Types.VARCHAR);
-      case INT -> (LogicalTypes.date().equals(base.getLogicalType())
-          ? Types.DATE
-          : base.getLogicalType() instanceof LogicalTypes.TimeMillis ? Types.TIME : Types.INTEGER);
+      case INT -> {
+        if (LogicalTypes.date().equals(base.getLogicalType())) {
+          yield Types.DATE;
+        }
+        if (base.getLogicalType() instanceof LogicalTypes.TimeMillis) {
+          yield Types.TIME;
+        }
+        yield narrowIntegerType(base);
+      }
       case LONG -> {
         if (AvroCoercions.isTimestamp(base)) {
           yield Types.TIMESTAMP;
@@ -258,7 +287,11 @@ public final class JdbcTypeMapper {
         if (base.getLogicalType() instanceof LogicalTypes.TimeMillis) {
           yield Time.class.getName();
         }
-        yield Integer.class.getName();
+        yield switch (narrowIntegerType(base)) {
+          case Types.TINYINT -> Byte.class.getName();
+          case Types.SMALLINT -> Short.class.getName();
+          default -> Integer.class.getName();
+        };
       }
       case LONG -> {
         if (AvroCoercions.isTimestamp(base)) {

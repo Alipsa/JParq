@@ -5271,7 +5271,8 @@ public class JParqPreparedStatement implements PreparedStatement {
     return switch (type) {
       case Types.NULL -> Schema.create(Schema.Type.NULL);
       case Types.BOOLEAN, Types.BIT -> Schema.create(Schema.Type.BOOLEAN);
-      case Types.TINYINT, Types.SMALLINT, Types.INTEGER -> Schema.create(Schema.Type.INT);
+      case Types.TINYINT, Types.SMALLINT -> JdbcTypeMapper.declaredSchema(JDBCType.valueOf(type));
+      case Types.INTEGER -> Schema.create(Schema.Type.INT);
       case Types.BIGINT -> Schema.create(Schema.Type.LONG);
       case Types.FLOAT, Types.REAL -> Schema.create(Schema.Type.FLOAT);
       case Types.DOUBLE -> Schema.create(Schema.Type.DOUBLE);
@@ -5371,7 +5372,7 @@ public class JParqPreparedStatement implements PreparedStatement {
     }
     return switch (effective.getType()) {
       case BOOLEAN -> asBoolean(value);
-      case INT, LONG -> toExactInteger(value, effective.getType());
+      case INT, LONG -> toExactInteger(value, effective);
       case FLOAT -> asNumber(value).floatValue();
       case DOUBLE -> asNumber(value).doubleValue();
       case BYTES -> toBinary(value);
@@ -5422,22 +5423,28 @@ public class JParqPreparedStatement implements PreparedStatement {
   }
 
   /**
-   * Converts an integral value without truncating fractions or overflowing.
+   * Converts an integral value without truncating fractions or overflowing,
+   * validating a retained TINYINT/SMALLINT declaration against its range.
    *
    * @param value
    *          the numeric value to convert
-   * @param type
-   *          the target INT or LONG Avro type
+   * @param schema
+   *          the target Avro schema, possibly carrying a narrow integer
+   *          declaration
    * @return the exact integer value
    * @throws SQLException
-   *           if the conversion would lose information
+   *           if the value is not numeric, the conversion would lose information,
+   *           or the value is outside a retained narrow integer range (22003,
+   *           ISO/IEC 9075-2 6.13 GR 8a ii)
    */
-  private Number toExactInteger(Object value, Schema.Type type) throws SQLException {
+  private Number toExactInteger(Object value, Schema schema) throws SQLException {
+    Schema.Type type = schema.getType();
+    int narrow = JdbcTypeMapper.narrowIntegerType(schema);
     try {
       if (value instanceof Byte || value instanceof Short || value instanceof Integer) {
         Number number = (Number) value;
         if (type == Schema.Type.INT) {
-          return number.intValue();
+          return (int) NumericType.checkRange(narrow, number.intValue());
         }
         return number.longValue();
       }
@@ -5445,15 +5452,15 @@ public class JParqPreparedStatement implements PreparedStatement {
         if (type == Schema.Type.LONG) {
           return number;
         }
-        return Math.toIntExact(number);
+        return (int) NumericType.checkRange(narrow, Math.toIntExact(number));
       }
       BigDecimal number = value instanceof BigDecimal decimal ? decimal : new BigDecimal(asNumber(value).toString());
       if (type == Schema.Type.INT) {
-        return number.intValueExact();
+        return (int) NumericType.checkRange(narrow, number.intValueExact());
       }
       return number.longValueExact();
     } catch (ArithmeticException | NumberFormatException e) {
-      throw new SQLException("Cannot convert value '" + value + "' to " + type + " without loss", "22003", e);
+      throw new SQLDataException("Cannot convert value '" + value + "' to " + type + " without loss", "22003", e);
     }
   }
 
