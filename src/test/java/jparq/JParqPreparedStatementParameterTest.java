@@ -589,4 +589,20 @@ class JParqPreparedStatementParameterTest {
     assertEquals("42000", failure.getSQLState());
     assertTrue(failure.getMessage().contains("requires a numeric operand"));
   }
+
+  /**
+   * Classifies an unbound parameter as SQLState 07001 (dynamic SQL parameter
+   * specification mismatch) instead of an unclassified SQLException.
+   *
+   * @throws SQLException
+   *           if preparing or closing the statement fails
+   */
+  @Test
+  void unboundParameterRaisesClassifiedException() throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement("SELECT STRING_AGG(model, ?) FROM mtcars")) {
+      SQLException failure = assertThrows(SQLException.class, ps::executeQuery);
+      assertEquals("07001", failure.getSQLState());
+      assertTrue(failure.getMessage().contains("Parameter 1 is not set"));
+    }
+  }
 }
