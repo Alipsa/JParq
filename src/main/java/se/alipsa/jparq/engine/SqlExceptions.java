@@ -144,16 +144,16 @@ public final class SqlExceptions {
 
   /**
    * Creates an engine failure for a numeric value outside the target range,
-   * retaining its original cause.
+   * retaining its original data exception.
    *
    * @param message
    *          the diagnostic message
    * @param cause
-   *          original failure, or null
+   *          original data exception carrying SQLState 22003
    * @return an engine exception carrying SQLState 22003
    */
-  public static IllegalArgumentException numericRangeFailure(String message, Throwable cause) {
-    return new IllegalArgumentException(message, cause);
+  public static IllegalArgumentException numericRangeFailure(String message, SQLDataException cause) {
+    return new IllegalArgumentException(message, Objects.requireNonNull(cause, "cause"));
   }
 
   /**

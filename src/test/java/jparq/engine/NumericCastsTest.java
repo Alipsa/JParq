@@ -111,6 +111,38 @@ class NumericCastsTest {
   }
 
   /**
+   * Shares the narrow integer range checks while keeping CAST truncation and
+   * out-of-range diagnostics.
+   */
+  @Test
+  void convertsNarrowIntegersThroughSharedRangeCheck() {
+    assertEquals((byte) 127, NumericCasts.convert(new BigDecimal("127.9"), NumericCastTarget.TINYINT, "TINYINT"));
+    assertEquals((byte) -128, NumericCasts.convert(new BigDecimal("-128.9"), NumericCastTarget.TINYINT, "TINYINT"));
+    assertEquals((short) 32767,
+        NumericCasts.convert(new BigDecimal("32767.9"), NumericCastTarget.SMALLINT, "SMALLINT"));
+    assertEquals(2147483647, NumericCasts.convert("2147483647.9", NumericCastTarget.INTEGER, "INTEGER"));
+    for (Object[] example : List.of(new Object[]{
+        NumericCastTarget.TINYINT, "128"
+    }, new Object[]{
+        NumericCastTarget.TINYINT, "-129"
+    }, new Object[]{
+        NumericCastTarget.SMALLINT, "32768"
+    }, new Object[]{
+        NumericCastTarget.SMALLINT, "-32769"
+    }, new Object[]{
+        NumericCastTarget.INTEGER, "2147483648"
+    }, new Object[]{
+        NumericCastTarget.INTEGER, "-2147483649"
+    })) {
+      var target = (NumericCastTarget) example[0];
+      var failure = assertThrows(IllegalArgumentException.class,
+          () -> NumericCasts.convert(example[1], target, target.name()));
+      assertTrue(failure.getMessage().contains("value out of range"), failure.getMessage());
+      assertEquals("22003", SqlExceptions.findSqlStateFailure(failure).getSQLState());
+    }
+  }
+
+  /**
    * Converts arithmetic operands under the numeric-operand rule: numbers of any
    * magnitude convert exactly, non-finite approximate values are 22003, numeric
    * text follows the CAST rules, and BOOLEAN and other non-numeric types are
