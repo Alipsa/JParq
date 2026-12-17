@@ -150,7 +150,8 @@ public final class JdbcTypeMapper {
     if (base == null || base.getType() != Schema.Type.INT) {
       return Types.INTEGER;
     }
-    return declaredJdbcType(base, Types.INTEGER);
+    int declared = declaredJdbcType(base, Types.INTEGER);
+    return declared == Types.TINYINT || declared == Types.SMALLINT ? declared : Types.INTEGER;
   }
 
   /**
@@ -220,10 +221,13 @@ public final class JdbcTypeMapper {
     return switch (base.getType()) {
       case STRING, ENUM -> declaredJdbcType(base, Types.VARCHAR);
       case INT -> {
-        int fallback = LogicalTypes.date().equals(base.getLogicalType())
-            ? Types.DATE
-            : base.getLogicalType() instanceof LogicalTypes.TimeMillis ? Types.TIME : Types.INTEGER;
-        yield declaredJdbcType(base, fallback);
+        if (LogicalTypes.date().equals(base.getLogicalType())) {
+          yield Types.DATE;
+        }
+        if (base.getLogicalType() instanceof LogicalTypes.TimeMillis) {
+          yield Types.TIME;
+        }
+        yield narrowIntegerType(base);
       }
       case LONG -> {
         if (AvroCoercions.isTimestamp(base)) {
@@ -283,7 +287,7 @@ public final class JdbcTypeMapper {
         if (base.getLogicalType() instanceof LogicalTypes.TimeMillis) {
           yield Time.class.getName();
         }
-        yield switch (declaredJdbcType(base, Types.INTEGER)) {
+        yield switch (narrowIntegerType(base)) {
           case Types.TINYINT -> Byte.class.getName();
           case Types.SMALLINT -> Short.class.getName();
           default -> Integer.class.getName();

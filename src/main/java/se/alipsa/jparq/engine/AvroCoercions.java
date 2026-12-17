@@ -25,6 +25,7 @@ import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
+import se.alipsa.jparq.NumericType;
 import se.alipsa.jparq.engine.function.DateTimeFunctions;
 import se.alipsa.jparq.helper.IntervalType;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
@@ -603,7 +604,7 @@ public final class AvroCoercions {
     if (value instanceof Byte byteValue) {
       return byteValue;
     }
-    return (byte) narrowChecked(value, Byte.MIN_VALUE, Byte.MAX_VALUE, "TINYINT");
+    return (byte) narrowChecked(value, Types.TINYINT);
   }
 
   /**
@@ -619,7 +620,7 @@ public final class AvroCoercions {
     if (value instanceof Short shortValue) {
       return shortValue;
     }
-    return (short) narrowChecked(value, Short.MIN_VALUE, Short.MAX_VALUE, "SMALLINT");
+    return (short) narrowChecked(value, Types.SMALLINT);
   }
 
   /**
@@ -628,22 +629,19 @@ public final class AvroCoercions {
    *
    * @param value
    *          stored numeric value
-   * @param min
-   *          minimum representable value
-   * @param max
-   *          maximum representable value
-   * @param type
-   *          declared type name for the diagnostic message
+   * @param narrowType
+   *          declared narrow JDBC type (Types.TINYINT or Types.SMALLINT)
    * @return the value as a long within range
    * @throws IllegalArgumentException
    *           if the value is out of range (22003, ISO/IEC 9075-2 6.13 GR 8a ii)
    */
-  private static long narrowChecked(Object value, long min, long max, String type) {
+  private static long narrowChecked(Object value, int narrowType) {
     long number = ((Number) value).longValue();
-    if (number < min || number > max) {
-      throw SqlExceptions.numericRangeFailure("Numeric value out of range for " + type + ": " + number);
+    try {
+      return NumericType.checkRange(narrowType, number);
+    } catch (SQLDataException failure) {
+      throw SqlExceptions.numericRangeFailure(failure.getMessage(), failure);
     }
-    return number;
   }
 
   /**

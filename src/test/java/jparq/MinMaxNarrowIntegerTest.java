@@ -208,6 +208,116 @@ class MinMaxNarrowIntegerTest {
   }
 
   /**
+   * Window MIN and MAX over CTE narrow integer columns keep the columns' SMALLINT
+   * declaration in metadata and Short values, matching the operand's declared
+   * type (ISO/IEC 9075-2 10.9 SR 5f).
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void windowAggregatesOverCteNarrowColumnsReportNarrowTypes() throws Exception {
+    String sql = "WITH d AS (SELECT CAST(cyl AS SMALLINT) s, CAST(cyl AS TINYINT) t FROM mtcars)"
+        + " SELECT MAX(s) OVER () AS max_s, MIN(s) OVER (ORDER BY s) AS min_s FROM d";
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery(sql)) {
+        assertDeclaration(result.getMetaData(), 1, Types.SMALLINT, Short.class);
+        assertDeclaration(result.getMetaData(), 2, Types.SMALLINT, Short.class);
+        int rows = 0;
+        while (result.next()) {
+          assertEquals((short) 8, result.getObject(1));
+          assertEquals((short) 4, result.getObject(2));
+          rows++;
+        }
+        assertEquals(32, rows);
+      }
+    }
+  }
+
+  /**
+   * Navigation windows over CTE narrow integer columns keep TINYINT and SMALLINT
+   * metadata and Byte/Short values (ISO/IEC 9075-2 6.10 SR 7j v, 8c).
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void navigationWindowsOverCteNarrowColumnsReportNarrowTypes() throws Exception {
+    String sql = "WITH d AS (SELECT CAST(cyl AS SMALLINT) s, CAST(cyl AS TINYINT) t FROM mtcars)"
+        + " SELECT LAG(t) OVER (ORDER BY t), LEAD(t) OVER (ORDER BY t), FIRST_VALUE(t) OVER (ORDER BY t),"
+        + " LAST_VALUE(s) OVER (ORDER BY s ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING),"
+        + " NTH_VALUE(s, 1) OVER (ORDER BY s) FROM d ORDER BY t FETCH FIRST 1 ROW ONLY";
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery(sql)) {
+        var metadata = result.getMetaData();
+        assertDeclaration(metadata, 1, Types.TINYINT, Byte.class);
+        assertDeclaration(metadata, 2, Types.TINYINT, Byte.class);
+        assertDeclaration(metadata, 3, Types.TINYINT, Byte.class);
+        assertDeclaration(metadata, 4, Types.SMALLINT, Short.class);
+        assertDeclaration(metadata, 5, Types.SMALLINT, Short.class);
+        assertTrue(result.next());
+        assertNull(result.getObject(1));
+        assertEquals((byte) 4, result.getObject(2));
+        assertEquals((byte) 4, result.getObject(3));
+        assertEquals((short) 8, result.getObject(4));
+        assertEquals((short) 4, result.getObject(5));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * Scalar subqueries over CTE narrow integer columns keep the aggregate's
+   * SMALLINT and TINYINT declarations in both metadata and values.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void scalarSubqueriesOverCteNarrowColumnsReportNarrowTypes() throws Exception {
+    String sql = "WITH d AS (SELECT CAST(cyl AS SMALLINT) s, CAST(cyl AS TINYINT) t FROM mtcars)"
+        + " SELECT (SELECT MAX(s) FROM d), (SELECT MIN(t) FROM d)";
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery(sql)) {
+        assertDeclaration(result.getMetaData(), 1, Types.SMALLINT, Short.class);
+        assertDeclaration(result.getMetaData(), 2, Types.TINYINT, Byte.class);
+        assertTrue(result.next());
+        assertEquals((short) 8, result.getObject(1));
+        assertEquals((byte) 4, result.getObject(2));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * A scalar subquery and navigation windows over a derived table's narrow column
+   * report SMALLINT metadata and Short values.
+   *
+   * @throws Exception
+   *           if query execution fails
+   */
+  @Test
+  void derivedTableNavigationAndScalarSubqueryReportNarrowTypes() throws Exception {
+    String sql = "SELECT (SELECT MAX(s) FROM (SELECT CAST(cyl AS SMALLINT) s FROM mtcars) inner_d),"
+        + " MAX(s) OVER (), LAG(s) OVER (ORDER BY s), FIRST_VALUE(s) OVER (ORDER BY s)"
+        + " FROM (SELECT CAST(cyl AS SMALLINT) s FROM mtcars) d ORDER BY s FETCH FIRST 1 ROW ONLY";
+    try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery(sql)) {
+        var metadata = result.getMetaData();
+        for (int column = 1; column <= 4; column++) {
+          assertDeclaration(metadata, column, Types.SMALLINT, Short.class);
+        }
+        assertTrue(result.next());
+        assertEquals((short) 8, result.getObject(1));
+        assertEquals((short) 8, result.getObject(2));
+        assertNull(result.getObject(3));
+        assertEquals((short) 4, result.getObject(4));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
    * A grouped MAX read through a derived table with ordering reports SMALLINT
    * metadata and Short values.
    *
@@ -323,7 +433,7 @@ class MinMaxNarrowIntegerTest {
    */
   private static void assertRecursiveOverflow(String sql) throws Exception {
     try (var connection = DriverManager.getConnection(url()); var statement = connection.createStatement()) {
-      var error = assertThrows(java.sql.SQLException.class, () -> {
+      var error = assertThrows(java.sql.SQLDataException.class, () -> {
         try (var result = statement.executeQuery(sql)) {
           while (result.next()) {
             result.getObject(1);

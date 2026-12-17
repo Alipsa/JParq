@@ -5,11 +5,13 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.math.BigDecimal;
+import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.Types;
 import org.apache.avro.Schema;
 import org.junit.jupiter.api.Test;
 import se.alipsa.jparq.NumericType;
+import se.alipsa.jparq.engine.NumericCastTarget;
 
 /** Verifies shared numeric widening and exact conversion contracts. */
 class NumericTypeTest {
@@ -81,6 +83,43 @@ class NumericTypeTest {
     }) {
       SQLException error = assertThrows(SQLException.class, () -> ((NumericType) example[0]).convert(example[1]));
       assertEquals("22003", error.getSQLState());
+    }
+  }
+
+  /**
+   * Shares the TINYINT and SMALLINT bounds across range validation and exact
+   * conversion, reporting overflow as a data exception.
+   */
+  @Test
+  void checkRangeValidatesNarrowIntegerBounds() throws SQLException {
+    assertEquals(Byte.MIN_VALUE, NumericType.checkRange(Types.TINYINT, Byte.MIN_VALUE));
+    assertEquals(Byte.MAX_VALUE, NumericType.checkRange(Types.TINYINT, Byte.MAX_VALUE));
+    assertEquals(Short.MIN_VALUE, NumericType.checkRange(Types.SMALLINT, Short.MIN_VALUE));
+    assertEquals(Short.MAX_VALUE, NumericType.checkRange(Types.SMALLINT, Short.MAX_VALUE));
+    assertEquals(Integer.MIN_VALUE, NumericType.checkRange(Types.INTEGER, Integer.MIN_VALUE));
+    assertEquals(Integer.MAX_VALUE, NumericType.checkRange(Types.INTEGER, Integer.MAX_VALUE));
+    assertEquals(Long.MAX_VALUE, NumericType.checkRange(Types.BIGINT, Long.MAX_VALUE));
+
+    assertEquals((byte) 127, NumericCastTarget.TINYINT.numericType().convert(127));
+    assertEquals((short) 32767, NumericCastTarget.SMALLINT.numericType().convert(32767L));
+    for (Object[] overflow : new Object[][]{
+        {
+            Types.TINYINT, (long) Byte.MAX_VALUE + 1
+        }, {
+            Types.TINYINT, (long) Byte.MIN_VALUE - 1
+        }, {
+            Types.SMALLINT, (long) Short.MAX_VALUE + 1
+        }, {
+            Types.SMALLINT, (long) Short.MIN_VALUE - 1
+        }
+    }) {
+      int type = (Integer) overflow[0];
+      long value = (Long) overflow[1];
+      var rangeFailure = assertThrows(SQLDataException.class, () -> NumericType.checkRange(type, value));
+      assertEquals("22003", rangeFailure.getSQLState());
+      var conversionFailure = assertThrows(SQLDataException.class,
+          () -> NumericCastTarget.fromJdbcType(type).numericType().convert(value));
+      assertEquals("22003", conversionFailure.getSQLState());
     }
   }
 }

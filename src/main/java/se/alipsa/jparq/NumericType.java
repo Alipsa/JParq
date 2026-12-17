@@ -2,7 +2,7 @@ package se.alipsa.jparq;
 
 import java.math.BigDecimal;
 import java.sql.JDBCType;
-import java.sql.SQLException;
+import java.sql.SQLDataException;
 import java.sql.Types;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
@@ -149,15 +149,49 @@ public record NumericType(int jdbcType, int precision, int scale) {
   }
 
   /**
+   * Validates an exact integer against the range of a JDBC integer type,
+   * rejecting out-of-range values instead of truncating them (ISO/IEC 9075-2 6.13
+   * GR 8a ii).
+   *
+   * @param jdbcType
+   *          Types.TINYINT, Types.SMALLINT, or Types.INTEGER; other types have no
+   *          integer range restriction
+   * @param value
+   *          exact integer value to validate
+   * @return the validated value
+   * @throws SQLDataException
+   *           if the value is outside the target integer type's range (22003)
+   */
+  public static long checkRange(int jdbcType, long value) throws SQLDataException {
+    long min = switch (jdbcType) {
+      case Types.TINYINT -> Byte.MIN_VALUE;
+      case Types.SMALLINT -> Short.MIN_VALUE;
+      case Types.INTEGER -> Integer.MIN_VALUE;
+      default -> Long.MIN_VALUE;
+    };
+    long max = switch (jdbcType) {
+      case Types.TINYINT -> Byte.MAX_VALUE;
+      case Types.SMALLINT -> Short.MAX_VALUE;
+      case Types.INTEGER -> Integer.MAX_VALUE;
+      default -> Long.MAX_VALUE;
+    };
+    if (value < min || value > max) {
+      throw new SQLDataException(
+          "Numeric value out of range for " + JDBCType.valueOf(jdbcType).getName() + ": " + value, "22003");
+    }
+    return value;
+  }
+
+  /**
    * Converts a value to the Java representation of this type.
    *
    * @param value
    *          numeric value, or null
    * @return converted value
-   * @throws SQLException
-   *           if conversion would lose exact numeric data
+   * @throws SQLDataException
+   *           if conversion would lose exact numeric data (22003)
    */
-  public Object convert(Object value) throws SQLException {
+  public Object convert(Object value) throws SQLDataException {
     if (value == null) {
       return null;
     }
@@ -177,9 +211,14 @@ public record NumericType(int jdbcType, int precision, int scale) {
       }
       BigDecimal decimal = value instanceof BigDecimal bd ? bd : new BigDecimal(value.toString());
       return switch (jdbcType) {
-        case Types.TINYINT -> decimal.byteValueExact();
-        case Types.SMALLINT -> decimal.shortValueExact();
-        case Types.INTEGER -> decimal.intValueExact();
+        case Types.TINYINT, Types.SMALLINT, Types.INTEGER -> {
+          long exact = checkRange(jdbcType, decimal.longValueExact());
+          yield switch (jdbcType) {
+            case Types.TINYINT -> (byte) exact;
+            case Types.SMALLINT -> (short) exact;
+            default -> (int) exact;
+          };
+        }
         case Types.BIGINT -> decimal.longValueExact();
         case Types.DECIMAL -> {
           BigDecimal scaled = decimal.setScale(scale);
@@ -191,7 +230,7 @@ public record NumericType(int jdbcType, int precision, int scale) {
         default -> throw new IllegalStateException("Unsupported numeric type: " + jdbcType);
       };
     } catch (ArithmeticException | NumberFormatException e) {
-      throw new SQLException("Numeric value cannot be represented by the common type: " + value, "22003", e);
+      throw new SQLDataException("Numeric value cannot be represented by the common type: " + value, "22003", e);
     }
   }
 

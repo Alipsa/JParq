@@ -374,7 +374,11 @@ public final class NumericExpressionTypes {
   }
 
   /**
-   * Reads a numeric declaration from a nullable value schema.
+   * Reads a numeric declaration from a nullable value schema. Retained TINYINT
+   * and SMALLINT declarations keep their narrow type so type-preserving
+   * expressions such as MIN, MAX, navigation windows, and scalar subqueries
+   * report the operand's declared type (ISO/IEC 9075-2 10.9 SR 5f, 6.10 SR 7j v
+   * and 8c).
    *
    * @param schema
    *          declared schema, possibly null
@@ -382,7 +386,14 @@ public final class NumericExpressionTypes {
    */
   public static NumericType numeric(Schema schema) {
     Schema value = JdbcTypeMapper.nonNullSchema(schema);
-    return value == null ? null : NumericType.of(JdbcTypeMapper.mapSchemaToJdbcType(value), value);
+    if (value == null) {
+      return null;
+    }
+    int type = JdbcTypeMapper.mapSchemaToJdbcType(value);
+    if (type == Types.TINYINT || type == Types.SMALLINT) {
+      return new NumericType(type, NumericType.jdbcPrecision(type, 0), 0);
+    }
+    return NumericType.of(type, value);
   }
 
   /**

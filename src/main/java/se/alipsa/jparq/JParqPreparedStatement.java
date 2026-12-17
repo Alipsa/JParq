@@ -5433,8 +5433,9 @@ public class JParqPreparedStatement implements PreparedStatement {
    *          declaration
    * @return the exact integer value
    * @throws SQLException
-   *           if the conversion would lose information or the value is outside a
-   *           retained narrow integer range (22003, ISO/IEC 9075-2 6.13 GR 8a ii)
+   *           if the value is not numeric, the conversion would lose information,
+   *           or the value is outside a retained narrow integer range (22003,
+   *           ISO/IEC 9075-2 6.13 GR 8a ii)
    */
   private Number toExactInteger(Object value, Schema schema) throws SQLException {
     Schema.Type type = schema.getType();
@@ -5443,7 +5444,7 @@ public class JParqPreparedStatement implements PreparedStatement {
       if (value instanceof Byte || value instanceof Short || value instanceof Integer) {
         Number number = (Number) value;
         if (type == Schema.Type.INT) {
-          return checkNarrowRange(number.intValue(), narrow);
+          return (int) NumericType.checkRange(narrow, number.intValue());
         }
         return number.longValue();
       }
@@ -5451,44 +5452,16 @@ public class JParqPreparedStatement implements PreparedStatement {
         if (type == Schema.Type.LONG) {
           return number;
         }
-        return checkNarrowRange(Math.toIntExact(number), narrow);
+        return (int) NumericType.checkRange(narrow, Math.toIntExact(number));
       }
       BigDecimal number = value instanceof BigDecimal decimal ? decimal : new BigDecimal(asNumber(value).toString());
       if (type == Schema.Type.INT) {
-        return checkNarrowRange(number.intValueExact(), narrow);
+        return (int) NumericType.checkRange(narrow, number.intValueExact());
       }
       return number.longValueExact();
     } catch (ArithmeticException | NumberFormatException e) {
-      throw new SQLException("Cannot convert value '" + value + "' to " + type + " without loss", "22003", e);
+      throw new SQLDataException("Cannot convert value '" + value + "' to " + type + " without loss", "22003", e);
     }
-  }
-
-  /**
-   * Validates an exact integer against a retained narrow integer declaration,
-   * rejecting out-of-range values instead of truncating them.
-   *
-   * @param value
-   *          the exact integer value
-   * @param narrow
-   *          the retained declaration: Types.TINYINT, Types.SMALLINT, or
-   *          Types.INTEGER
-   * @return the value
-   * @throws SQLException
-   *           if the value is outside the declared range (22003, ISO/IEC 9075-2
-   *           6.13 GR 8a ii)
-   */
-  private static int checkNarrowRange(int value, int narrow) throws SQLException {
-    long min = narrow == Types.TINYINT
-        ? Byte.MIN_VALUE
-        : narrow == Types.SMALLINT ? Short.MIN_VALUE : Integer.MIN_VALUE;
-    long max = narrow == Types.TINYINT
-        ? Byte.MAX_VALUE
-        : narrow == Types.SMALLINT ? Short.MAX_VALUE : Integer.MAX_VALUE;
-    if (value < min || value > max) {
-      throw new SQLException("Numeric value out of range for " + JDBCType.valueOf(narrow).getName() + ": " + value,
-          "22003");
-    }
-    return value;
   }
 
   private Boolean asBoolean(Object value) {
