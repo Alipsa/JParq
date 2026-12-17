@@ -766,6 +766,133 @@ class TimePrecisionTest {
   }
 
   /**
+   * Materializes timestamps across the SQL standard year range (0001 through
+   * 9999, ISO/IEC 9075-2 6.1 SR 6 and Table 9), both at the default precision and
+   * at TIMESTAMP(9), through VALUES, derived tables, windows, arithmetic, scalar
+   * subqueries, and set operations.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "0001-01-01 00:00:00", "1600-01-01 00:00:00", "2300-01-01 00:00:00", "9999-12-31 23:59:59"
+  })
+  void fullRangeTimestampsSurviveMaterialization(String dateTime) throws Exception {
+    String literal = "TIMESTAMP '" + dateTime + "'";
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      assertTimestampValues(statement, "SELECT t FROM (VALUES (" + literal + ")) v(t)", dateTime, 1);
+      assertTimestampValues(statement, "SELECT t FROM (VALUES (TIMESTAMP '" + dateTime + ".123456789')) v(t)",
+          dateTime + ".123456789", 1);
+      assertTimestampValues(statement, "SELECT MAX(t) FROM (SELECT t FROM (VALUES (" + literal + ")) v(t)) d", dateTime,
+          1);
+      assertTimestampValues(statement, "SELECT x FROM (SELECT CASE WHEN TRUE THEN " + literal + " END AS x) d",
+          dateTime, 1);
+      assertTimestampValues(statement, "SELECT x FROM (SELECT COALESCE(" + literal + ", NULL) AS x) d", dateTime, 1);
+      assertTimestampValues(statement, "SELECT (SELECT MAX(t) FROM (VALUES (" + literal + ")) v(t))", dateTime, 1);
+      assertTimestampValues(statement,
+          "SELECT x FROM (SELECT " + literal + " AS x UNION ALL SELECT " + literal + ") d ORDER BY x", dateTime, 2);
+      assertTimestampValues(statement, "SELECT x FROM (SELECT " + literal + " AS x UNION SELECT " + literal + ") d",
+          dateTime, 1);
+      assertTimestampValues(statement, "SELECT x FROM (SELECT MAX(" + literal + ") OVER () AS x) d WHERE x IS NOT NULL",
+          dateTime, 1);
+      assertTimestampValues(statement,
+          "SELECT l.x FROM (SELECT 1 a) o CROSS JOIN LATERAL (SELECT " + literal + " AS x) l", dateTime, 1);
+    }
+  }
+
+  /**
+   * Retains fractional digits 7 through 9 across the full year range when
+   * materializing TIMESTAMP(7..9) values (ISO/IEC 9075-2 6.1 SR 34, 6.13 SR 2).
+   *
+   * @param dateTime
+   *          timestamp literal text without trailing fractional digits
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "0001-01-01 00:00:00", "1600-01-01 00:00:00", "2300-01-01 00:00:00", "9999-12-31 23:59:59"
+  })
+  void highPrecisionTimestampsSurviveMaterialization(String dateTime) throws Exception {
+    String source = dateTime + ".123456789";
+    String literal = "TIMESTAMP '" + source + "'";
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      for (int digits = 7; digits <= 9; digits++) {
+        String cast = "CAST(" + literal + " AS TIMESTAMP(" + digits + "))";
+        String expected = dateTime + "." + "123456789".substring(0, digits);
+        assertTimestampValues(statement, "SELECT x FROM (SELECT " + cast + " AS x) d", expected, 1);
+        assertTimestampValues(statement, "SELECT x FROM (SELECT " + cast + " AS x UNION ALL SELECT " + cast + ") d",
+            expected, 2);
+        assertTimestampValues(statement, "SELECT x FROM (SELECT MAX(" + cast + ") OVER () AS x) d", expected, 1);
+        assertTimestampValues(statement,
+            "SELECT x FROM (SELECT " + literal + " + INTERVAL '0.000000001' SECOND AS x) d", dateTime + ".123456790",
+            1);
+        assertTimestampValues(statement,
+            "SELECT CAST(x AS TIMESTAMP(9)) FROM (SELECT CAST(" + literal + " AS TIMESTAMP(" + digits + ")) AS x) d",
+            expected, 1);
+      }
+    }
+  }
+
+  /**
+   * Retains INTERVAL declarations in a LATERAL projection that also exposes a
+   * TIMESTAMP column, so subsequent interval arithmetic remains valid.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void lateralTimestampDoesNotEraseFollowingIntervalType() throws Exception {
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      String sql = "SELECT l.iv, l.iv + INTERVAL '1' DAY FROM (SELECT 1 a) o"
+          + " CROSS JOIN LATERAL (SELECT TIMESTAMP '2000-01-01 00:00:00' ts, INTERVAL '1' DAY iv) l";
+      try (var result = statement.executeQuery(sql)) {
+        assertTrue(result.next());
+        assertEquals("INTERVAL", result.getMetaData().getColumnTypeName(1));
+        assertEquals("INTERVAL", result.getMetaData().getColumnTypeName(2));
+        TemporalInterval interval = assertInstanceOf(TemporalInterval.class, result.getObject(1));
+        TemporalInterval sum = assertInstanceOf(TemporalInterval.class, result.getObject(2));
+        assertEquals(1, interval.period().getDays());
+        assertEquals(2, sum.period().getDays());
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * Asserts that a materialized timestamp column returns the expected number of
+   * JDBC Timestamp rows with local fields and fractional nanoseconds matching the
+   * supplied literal.
+   *
+   * @param statement
+   *          statement executing the query
+   * @param sql
+   *          query returning a single timestamp column
+   * @param expectedText
+   *          expected local timestamp text
+   * @param expectedRows
+   *          expected number of rows
+   * @throws Exception
+   *           if the query fails
+   */
+  private static void assertTimestampValues(java.sql.Statement statement, String sql, String expectedText,
+      int expectedRows) throws Exception {
+    try (var result = statement.executeQuery(sql)) {
+      assertEquals(Types.TIMESTAMP, result.getMetaData().getColumnType(1), sql);
+      Timestamp expected = Timestamp.valueOf(expectedText);
+      for (int row = 0; row < expectedRows; row++) {
+        assertTrue(result.next(), sql);
+        Timestamp actual = result.getTimestamp(1);
+        assertNotNull(actual, sql);
+        assertEquals(expected.toLocalDateTime(), actual.toLocalDateTime(), sql);
+        assertEquals(expected.getNanos(), actual.getNanos(), sql);
+      }
+      assertFalse(result.next(), sql);
+    }
+  }
+
+  /**
    * Asserts the fractional nanoseconds and value class of every timestamp row.
    *
    * @param statement

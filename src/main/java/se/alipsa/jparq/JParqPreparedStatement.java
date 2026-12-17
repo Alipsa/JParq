@@ -4300,7 +4300,7 @@ public class JParqPreparedStatement implements PreparedStatement {
       case DECIMAL -> decimalSchemaForValues(values);
       case DATE -> LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT));
       case TIME -> LogicalTypes.timeMillis().addToSchema(Schema.create(Schema.Type.INT));
-      case TIMESTAMP -> LogicalTypes.timestampNanos().addToSchema(Schema.create(Schema.Type.LONG));
+      case TIMESTAMP -> timestampStorageSchema(values);
       case BINARY -> Schema.create(Schema.Type.BYTES);
       case INTERVAL -> IntervalType.infer(values);
       case LOCAL_TIME -> TemporalValueType.LOCAL_TIME.schema();
@@ -4861,8 +4861,29 @@ public class JParqPreparedStatement implements PreparedStatement {
   }
 
   /**
+   * Selects materialized storage for inferred JDBC timestamps. Microsecond epoch
+   * storage covers the SQL standard year range 0001 through 9999 (ISO/IEC 9075-2
+   * 6.1 SR 6, Table 9) with the implicit six-digit precision (6.1 SR 34). Values
+   * carrying sub-microsecond digits use the lossless UTC timestamp representation
+   * so nanoseconds never overflow a 64-bit epoch count.
+   *
+   * @param values
+   *          inferred column values
+   * @return non-null timestamp value schema
+   */
+  private static Schema timestampStorageSchema(List<Object> values) {
+    boolean subMicros = values.stream()
+        .anyMatch(value -> value instanceof Timestamp timestamp && timestamp.getNanos() % 1_000 != 0);
+    return subMicros
+        ? TemporalValueType.UTC_TIMESTAMP.schema()
+        : LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
+  }
+
+  /**
    * Widens a coarser UTC timestamp logical type when a declared fractional
-   * precision exceeds what its epoch units can represent.
+   * precision exceeds what its epoch units can represent. Precisions 7 through 9
+   * use the lossless UTC timestamp representation rather than 64-bit epoch
+   * nanoseconds, whose range is limited to 1677 through 2262.
    *
    * @param base
    *          metadata-derived value schema
@@ -4876,10 +4897,10 @@ public class JParqPreparedStatement implements PreparedStatement {
     String logicalName = base.getProp("logicalType");
     if (implied < digits && ("timestamp-millis".equals(logicalName) || "timestamp-micros".equals(logicalName))) {
       Schema widened = digits > 6
-          ? LogicalTypes.timestampNanos().addToSchema(Schema.create(Schema.Type.LONG))
+          ? TemporalValueType.UTC_TIMESTAMP.schema()
           : LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
       base.getObjectProps().forEach((name, value) -> {
-        if (!"logicalType".equals(name)) {
+        if (!"logicalType".equals(name) && !"jparq.temporalType".equals(name)) {
           widened.addProp(name, value);
         }
       });
@@ -4919,17 +4940,14 @@ public class JParqPreparedStatement implements PreparedStatement {
           ? Schema.create(Schema.Type.STRING)
           : columnSchema(meta, i);
       int columnType = meta.getColumnType(i);
-      if (declaredSource != null && declaredSchemas == null
-          && (requiresValueInference(meta, i) || columnType == Types.TIME || columnType == Types.TIMESTAMP)) {
-        declaredSchemas = declaredSource.declaredProjectionSchemas();
-      }
-      Schema declared = declaredSchemas != null && i <= declaredSchemas.size() ? declaredSchemas.get(i - 1) : null;
+      declaredSchemas = resolveDeclaredSchemas(meta, i, declaredSource, declaredSchemas);
+      Schema declared = declaredSchemaAt(declaredSchemas, i);
       // Non-LATERAL unknown columns are inferred by consumeResultSet instead.
       if (ref != null && ref.lateral() && columnType == Types.OTHER) {
         Schema inferred = inferSubqueryColumnSchema(ref, i);
         if (inferred != null) {
           valueSchema = inferred;
-        } else if (declared != null && ref.unnest() == null) {
+        } else if (declared != null && ref.unnest() == null && requiresValueInference(meta, i)) {
           valueSchema = inferredColumnSchema(columnType, List.of(), declared);
         }
       }
@@ -5212,11 +5230,8 @@ public class JParqPreparedStatement implements PreparedStatement {
         lookupKey = Identifier.lookupKey(columnName);
       }
       int columnType = meta.getColumnType(i);
-      if (declaredSource != null && declaredSchemas == null
-          && (requiresValueInference(meta, i) || columnType == Types.TIME || columnType == Types.TIMESTAMP)) {
-        declaredSchemas = declaredSource.declaredProjectionSchemas();
-      }
-      Schema declared = declaredSchemas != null && i <= declaredSchemas.size() ? declaredSchemas.get(i - 1) : null;
+      declaredSchemas = resolveDeclaredSchemas(meta, i, declaredSource, declaredSchemas);
+      Schema declared = declaredSchemaAt(declaredSchemas, i);
       Schema valueSchema;
       if (requiresValueInference(meta, i) && (!rawRows.isEmpty() || columnType == Types.ARRAY)) {
         List<Object> values = new ArrayList<>(rawRows.size());
@@ -5289,6 +5304,46 @@ public class JParqPreparedStatement implements PreparedStatement {
   }
 
   /**
+   * Resolves the producing statement's declared projection schemas once when a
+   * column needs value inference or declared temporal precision.
+   *
+   * @param meta
+   *          metadata describing the column
+   * @param column
+   *          one-based column index
+   * @param declaredSource
+   *          producing statement, or null when its declarations are unknown
+   * @param cached
+   *          previously resolved declarations, or null
+   * @return resolved declarations, or null when none are needed or available
+   * @throws SQLException
+   *           if column metadata or declarations cannot be accessed
+   */
+  private static List<Schema> resolveDeclaredSchemas(ResultSetMetaData meta, int column,
+      JParqPreparedStatement declaredSource, List<Schema> cached) throws SQLException {
+    if (declaredSource == null || cached != null) {
+      return cached;
+    }
+    int columnType = meta.getColumnType(column);
+    return requiresValueInference(meta, column) || columnType == Types.TIME || columnType == Types.TIMESTAMP
+        ? declaredSource.declaredProjectionSchemas()
+        : null;
+  }
+
+  /**
+   * Looks up a column's declared schema within the resolved projection list.
+   *
+   * @param declaredSchemas
+   *          resolved declarations, or null
+   * @param column
+   *          one-based column index
+   * @return declared schema, or null when unavailable
+   */
+  private static Schema declaredSchemaAt(List<Schema> declaredSchemas, int column) {
+    return declaredSchemas != null && column <= declaredSchemas.size() ? declaredSchemas.get(column - 1) : null;
+  }
+
+  /**
    * Determines whether materialized values are needed to infer a column schema.
    *
    * @param meta
@@ -5300,7 +5355,7 @@ public class JParqPreparedStatement implements PreparedStatement {
    * @throws SQLException
    *           if column metadata cannot be accessed
    */
-  private boolean requiresValueInference(ResultSetMetaData meta, int column) throws SQLException {
+  private static boolean requiresValueInference(ResultSetMetaData meta, int column) throws SQLException {
     int type = meta.getColumnType(column);
     Schema source = sourceColumnSchema(meta, column);
     return (type == Types.OTHER && !IntervalType.matches(source)
@@ -5345,7 +5400,7 @@ public class JParqPreparedStatement implements PreparedStatement {
       case Types.NUMERIC, Types.DECIMAL -> decimalSchema(meta, column);
       case Types.DATE -> LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT));
       case Types.TIME -> LogicalTypes.timeMillis().addToSchema(Schema.create(Schema.Type.INT));
-      case Types.TIMESTAMP -> LogicalTypes.timestampNanos().addToSchema(Schema.create(Schema.Type.LONG));
+      case Types.TIMESTAMP -> LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
       case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY -> Schema.create(Schema.Type.BYTES);
       case Types.ARRAY -> inferredArraySchema(List.of());
       default -> Schema.create(Schema.Type.STRING);
@@ -5361,7 +5416,7 @@ public class JParqPreparedStatement implements PreparedStatement {
    *          one-based output index
    * @return source schema, or null for computed columns
    */
-  private Schema sourceColumnSchema(ResultSetMetaData meta, int column) {
+  private static Schema sourceColumnSchema(ResultSetMetaData meta, int column) {
     return meta instanceof AvroColumnMetadata avro ? avro.columnValueSchema(column) : null;
   }
 

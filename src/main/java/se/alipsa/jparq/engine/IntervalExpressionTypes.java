@@ -38,6 +38,7 @@ import se.alipsa.jparq.helper.IntervalQualifier;
 import se.alipsa.jparq.helper.IntervalType;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
 import se.alipsa.jparq.helper.TemporalInterval;
+import se.alipsa.jparq.helper.TemporalValueType;
 
 /**
  * Resolves interval declarations without evaluating rows or losing empty-result
@@ -438,12 +439,15 @@ public final class IntervalExpressionTypes {
     if (type == Types.OTHER) {
       return null;
     }
+    int precision = temporalPrecision(expression, columns, subqueries);
     Schema schema = type == Types.DATE
         ? LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT))
         : type == Types.TIME
             ? LogicalTypes.timeMicros().addToSchema(Schema.create(Schema.Type.LONG))
-            : LogicalTypes.timestampNanos().addToSchema(Schema.create(Schema.Type.LONG));
-    schema.addProp("jparq.temporal.precision", Integer.toString(temporalPrecision(expression, columns, subqueries)));
+            : precision > 6
+                ? TemporalValueType.UTC_TIMESTAMP.schema()
+                : LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
+    schema.addProp("jparq.temporal.precision", Integer.toString(precision));
     return schema;
   }
 
