@@ -350,7 +350,9 @@ SQL:2016–2023.
 - Temporal values become ISO-8601 JSON strings. TIME includes seconds; explicit SQL fractional precision
   retains trailing zeros (for example, `TIME '01:02:03.120'` becomes `"01:02:03.120"`). TIME WITH TIME ZONE
   values print their cast or storage declaration's precision the same way the character text does; a value
-  without a precision declaration keeps the ISO offset form.
+  without a precision declaration keeps the ISO offset form. JSON uses one offset style throughout — a zero
+  offset prints as `Z`, any other as `±HH:MM` — so a declared and an undeclared offset time never mix
+  styles in one document; character text keeps the SQL literal offset `±HH:MM`, including `+00:00`.
   UTC-adjusted timestamps use UTC with a `Z` suffix, and local timestamps retain their wall-clock fields without
   a zone suffix, including literals, casts, arithmetic, subqueries, and materialized local columns.
   For example, a UTC-adjusted timestamp of 1,700,000,000,000 epoch milliseconds becomes
@@ -958,7 +960,8 @@ intended, such as `CAST(end_ts - start_ts AS VARCHAR)`. NULL operands still prod
   to `10:00:00.500`, `time-micros` to six digits, and a zero fraction pads to the declared precision
   (`10:00:00.000`), per ISO/IEC 9075-2 §6.13 GR 11 d. A `TIME(p) WITH TIME ZONE` value prints the same width
   followed by its offset, whether it reaches the cast directly or through a derived column, common table
-  expression, conditional branch, aggregate, or window expression whose declaration carries the precision; a
+  expression, conditional branch, aggregate, window expression, or set operation branch whose declaration
+  carries the precision — a set operation's combined declaration keeps the widest branch precision; a
   stored offset column or `CURRENT_TIME` keeps the shortest valid form. JDBC `getString` keeps the shortest valid
   literal form (`10:00:00.5`) because JDBC does not define the text format.
 - Stored `TIME` values outside the half-open range 00:00:00 to 24:00:00 raise `SQLDataException` with SQLState

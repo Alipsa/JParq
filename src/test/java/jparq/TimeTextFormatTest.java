@@ -7,6 +7,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Time;
 import java.util.List;
+import java.util.TimeZone;
 import java.util.regex.Pattern;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
@@ -244,9 +245,11 @@ class TimeTextFormatTest {
   /**
    * TIME WITH TIME ZONE precision resolves from the operand's declared schema
    * rather than the expression shape, so derived tables, common table
-   * expressions, conditionals, aggregates, window functions, and set operations
-   * deliver the same digit counts as a direct cast. The session offset varies
-   * with the machine zone, so only the fraction width is asserted.
+   * expressions, conditionals, aggregates, window functions — including window
+   * columns materialized through a derived table — and set operations, even with
+   * mixed branch precisions, deliver the same digit counts as a direct cast. The
+   * session offset varies with the machine zone, so only the fraction width is
+   * asserted.
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -295,6 +298,25 @@ class TimeTextFormatTest {
         assertTrue(offsetText(result.getString(1), "10:00:00.500"), result.getString(1));
       }
       try (var result = statement.executeQuery(
+          "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT id, LAG(CAST(t AS TIME(3) WITH TIME ZONE)) OVER (ORDER BY id)"
+              + " AS x FROM clocks) d ORDER BY id")) {
+        assertTrue(result.next());
+        assertNull(result.getString(1));
+        assertTrue(result.next());
+        assertTrue(offsetText(result.getString(1), "10:00:00.000"), result.getString(1));
+        assertTrue(result.next());
+        assertTrue(offsetText(result.getString(1), "10:00:00.500"), result.getString(1));
+      }
+      try (var result = statement
+          .executeQuery("SELECT CAST(x AS VARCHAR(40)) FROM (SELECT id, FIRST_VALUE(CAST(t AS TIME(3) WITH TIME ZONE))"
+              + " OVER (ORDER BY id) AS x FROM clocks) d ORDER BY id")) {
+        for (int row = 0; row < 3; row++) {
+          assertTrue(result.next());
+          assertTrue(offsetText(result.getString(1), "10:00:00.000"), result.getString(1));
+        }
+        assertFalse(result.next());
+      }
+      try (var result = statement.executeQuery(
           "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT CAST(TIME '12:00:00.5' AS TIME(3) WITH TIME ZONE) AS x"
               + " UNION ALL SELECT CAST(TIME '12:00:01' AS TIME(3) WITH TIME ZONE) AS x) d ORDER BY 1")) {
         assertTrue(result.next());
@@ -302,13 +324,36 @@ class TimeTextFormatTest {
         assertTrue(result.next());
         assertTrue(offsetText(result.getString(1), "12:00:01.000"), result.getString(1));
       }
+      // A set operation's combined declaration keeps the widest branch
+      // precision, so both rows print three digits although the second branch
+      // casts to TIME(0) and truncates its value to whole seconds.
+      try (var result = statement.executeQuery(
+          "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT CAST(TIME '12:00:00' AS TIME(3) WITH TIME ZONE) AS x"
+              + " UNION ALL SELECT CAST(TIME '13:00:00.5' AS TIME(0) WITH TIME ZONE) AS x) d ORDER BY 1")) {
+        assertTrue(result.next());
+        assertTrue(offsetText(result.getString(1), "12:00:00.000"), result.getString(1));
+        assertTrue(result.next());
+        assertTrue(offsetText(result.getString(1), "13:00:00.000"), result.getString(1));
+      }
+      // Branch order must not matter: the swapped union keeps the same three
+      // digits and the TIME(3) branch value keeps its half-second fraction.
+      try (var result = statement.executeQuery(
+          "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT CAST(TIME '12:00:00' AS TIME(0) WITH TIME ZONE) AS x"
+              + " UNION ALL SELECT CAST(TIME '13:00:00.5' AS TIME(3) WITH TIME ZONE) AS x) d ORDER BY 1")) {
+        assertTrue(result.next());
+        assertTrue(offsetText(result.getString(1), "12:00:00.000"), result.getString(1));
+        assertTrue(result.next());
+        assertTrue(offsetText(result.getString(1), "13:00:00.500"), result.getString(1));
+      }
     }
   }
 
   /**
    * JSON_OBJECT renders TIME WITH TIME ZONE with the declared precision of the
    * source cast, matching the character text, while an undeclared cast keeps the
-   * whole-seconds ISO form because the value truncates to zero digits.
+   * whole-seconds ISO form because the value truncates to zero digits. The offset
+   * style follows the session: a UTC session prints Z, any other zone prints
+   * ±HH:MM.
    *
    * @throws Exception
    *           if a query fails
@@ -321,10 +366,68 @@ class TimeTextFormatTest {
             .executeQuery("SELECT JSON_OBJECT('a' VALUE CAST(TIME '12:00:00.5' AS TIME(3) WITH TIME ZONE)),"
                 + " JSON_OBJECT('b' VALUE CAST(TIME '12:00:00.5' AS TIME WITH TIME ZONE))")) {
       assertTrue(result.next());
-      String precision = result.getString(1);
-      String whole = result.getString(2);
-      assertTrue(precision.matches("\\{\"a\":\"12:00:00\\.500[+-]\\d{2}:\\d{2}\"\\}"), precision);
-      assertTrue(whole.matches("\\{\"b\":\"12:00:00[+-]\\d{2}:\\d{2}\"\\}"), whole);
+      assertTrue(jsonOffsetText(result.getString(1), "12:00:00.500"), result.getString(1));
+      assertTrue(jsonOffsetText(result.getString(2), "12:00:00"), result.getString(2));
+    }
+  }
+
+  /**
+   * A window column materialized through a derived table keeps its declared
+   * precision in JSON: LAG over a TIME(3) WITH TIME ZONE cast prints the same
+   * digit width as the character text, with the session's offset style.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void jsonOverDerivedWindowColumnCarriesPrecision(boolean predicate, boolean projection) throws Exception {
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement
+            .executeQuery("SELECT JSON_OBJECT('a' VALUE x) FROM (SELECT id, LAG(CAST(t AS TIME(3) WITH TIME ZONE))"
+                + " OVER (ORDER BY id) AS x FROM clocks) d ORDER BY id")) {
+      assertTrue(result.next());
+      assertEquals("{\"a\":null}", result.getString(1));
+      assertTrue(result.next());
+      assertTrue(jsonOffsetText(result.getString(1), "10:00:00.000"), result.getString(1));
+      assertTrue(result.next());
+      assertTrue(jsonOffsetText(result.getString(1), "10:00:00.500"), result.getString(1));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * JSON uses one offset style for a whole document: in a UTC session a declared
+   * TIME(3) WITH TIME ZONE cast and CURRENT_TIME both end in Z, while the
+   * character text of the same cast keeps the SQL literal offset +00:00.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void jsonOffsetTimesShareOneStyleInUtcSession() throws Exception {
+    TimeZone original = TimeZone.getDefault();
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+      try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+          var statement = connection.createStatement();
+          var result = statement
+              .executeQuery("SELECT JSON_ARRAY(CAST(TIME '12:00:00.5' AS TIME(3) WITH TIME ZONE), CURRENT_TIME),"
+                  + " CAST(CAST(TIME '12:00:00.5' AS TIME(3) WITH TIME ZONE) AS VARCHAR(40))")) {
+        assertTrue(result.next());
+        assertTrue(result.getString(1).matches("\\[\"12:00:00\\.500Z\",\"\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z\"\\]"),
+            result.getString(1));
+        assertEquals("12:00:00.500+00:00", result.getString(2));
+      }
+    } finally {
+      TimeZone.setDefault(original);
     }
   }
 
@@ -340,6 +443,21 @@ class TimeTextFormatTest {
    */
   private static boolean offsetText(String text, String time) {
     return text != null && text.matches(Pattern.quote(time) + "[+-]\\d{2}:\\d{2}");
+  }
+
+  /**
+   * Tests whether a one-key JSON object holds the expected TIME WITH TIME ZONE
+   * text in the single JSON offset style: Z for a zero offset and ±HH:MM
+   * otherwise, so the assertion works in any session zone.
+   *
+   * @param json
+   *          rendered JSON object, possibly null
+   * @param time
+   *          expected clock and fraction, for example {@code 12:00:00.500}
+   * @return whether the object matches the expected time with a JSON offset
+   */
+  private static boolean jsonOffsetText(String json, String time) {
+    return json != null && json.matches("\\{\"[a-z]\":\"" + Pattern.quote(time) + "(Z|[+-]\\d{2}:\\d{2})\"\\}");
   }
 
   /**

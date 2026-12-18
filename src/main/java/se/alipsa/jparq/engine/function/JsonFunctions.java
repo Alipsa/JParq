@@ -890,7 +890,9 @@ public final class JsonFunctions {
   /**
    * Formats TIME WITH TIME ZONE as JSON text: a declared precision gives the same
    * SQL fractional width as the character cast, while an unknown precision keeps
-   * the ISO form.
+   * the ISO form. JSON uses one offset style throughout: ISO-8601 {@code Z} for a
+   * zero offset and {@code ±HH:MM} otherwise, so a declared and an undeclared
+   * offset time never mix styles in one document.
    *
    * @param time
    *          offset time value
@@ -900,10 +902,22 @@ public final class JsonFunctions {
    */
   private static JsonNode offsetTimeNode(OffsetTime time, Schema schema) {
     String declared = schema.getProp("jparq.temporal.precision");
-    return MAPPER.getNodeFactory()
-        .textNode(declared == null
-            ? DateTimeFormatter.ISO_OFFSET_TIME.format(time)
-            : SqlText.timeText(time, Integer.parseInt(declared)));
+    String text = declared == null
+        ? DateTimeFormatter.ISO_OFFSET_TIME.format(time)
+        : SqlText.timeText(time, Integer.parseInt(declared));
+    return MAPPER.getNodeFactory().textNode(jsonOffsetText(text));
+  }
+
+  /**
+   * Renders offset-time text in the single JSON offset style, replacing the zero
+   * offset with the ISO-8601 {@code Z} designator.
+   *
+   * @param text
+   *          offset-time text whose offset suffix is {@code ±HH:MM}
+   * @return text with a zero offset printed as {@code Z}
+   */
+  private static String jsonOffsetText(String text) {
+    return text.endsWith("+00:00") ? text.substring(0, text.length() - 6) + "Z" : text;
   }
 
   /**
