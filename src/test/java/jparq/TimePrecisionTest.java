@@ -66,13 +66,15 @@ class TimePrecisionTest {
     long nanos = instant.getEpochSecond() * 1_000_000_000L + instant.getNano();
     long micros = instant.getEpochSecond() * 1_000_000L + instant.getNano() / 1000;
     long localMicros = local.toEpochSecond(java.time.ZoneOffset.UTC) * 1_000_000L + 123456;
+    long localMillis = local.toEpochSecond(java.time.ZoneOffset.UTC) * 1000 + 123;
     write("precision", SchemaBuilder.record("precision").fields().requiredInt("id").name("tn")
         .type(LogicalTypes.timestampNanos().addToSchema(Schema.create(Schema.Type.LONG))).noDefault().name("tm")
         .type(LogicalTypes.timestampMillis().addToSchema(Schema.create(Schema.Type.LONG))).noDefault().name("tu")
         .type(LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG))).noDefault().name("lt")
-        .type(LogicalTypes.localTimestampMicros().addToSchema(Schema.create(Schema.Type.LONG))).noDefault().endRecord(),
-        List.of(List.of(1, nanos, instant.toEpochMilli(), micros, localMicros),
-            List.of(2, nanos, instant.toEpochMilli(), micros, localMicros)));
+        .type(LogicalTypes.localTimestampMicros().addToSchema(Schema.create(Schema.Type.LONG))).noDefault().name("lm")
+        .type(LogicalTypes.localTimestampMillis().addToSchema(Schema.create(Schema.Type.LONG))).noDefault().endRecord(),
+        List.of(List.of(1, nanos, instant.toEpochMilli(), micros, localMicros, localMillis),
+            List.of(2, nanos, instant.toEpochMilli(), micros, localMicros, localMillis)));
   }
 
   /**
@@ -1016,6 +1018,42 @@ class TimePrecisionTest {
         assertEquals(2, values.size(), sql);
         assertEquals(Timestamp.valueOf("2000-01-01 00:00:00.123"), values.get(0), sql);
         assertEquals(Timestamp.valueOf("2024-01-01 10:00:00.123"), values.get(1), sql);
+      }
+    }
+  }
+
+  /**
+   * Datetime plus interval arithmetic declares the greater operand precision
+   * (ISO/IEC 9075-2 6.31 SR 5b), so the microsecond digit of lm + INTERVAL
+   * '0.000001' SECOND survives window materialization: the local-timestamp
+   * declaration materializes losslessly, mirroring the source mapping in
+   * columnSchema, and keeps the wall-clock value exact.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void localTimestampWindowArithmeticDigitsSurviveMaterialization() throws Exception {
+    List<String> windows = List.of("LAG(lm + INTERVAL '0.000001' SECOND) OVER (ORDER BY id) AS x FROM precision",
+        "FIRST_VALUE(lm + INTERVAL '0.000001' SECOND) OVER (ORDER BY id) AS x FROM precision");
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      for (String window : windows) {
+        for (String sql : List.of("SELECT x FROM (SELECT " + window + ") d",
+            "WITH c AS (SELECT " + window + ") SELECT x FROM c")) {
+          List<Timestamp> values = new ArrayList<>();
+          try (var result = statement.executeQuery(sql)) {
+            while (result.next()) {
+              values.add(result.getTimestamp(1));
+            }
+          }
+          assertEquals(2, values.size(), sql);
+          if (window.startsWith("LAG")) {
+            assertNull(values.get(0), sql);
+          } else {
+            assertEquals(Timestamp.valueOf("2024-01-01 10:00:00.123001"), values.get(0), sql);
+          }
+          assertEquals(Timestamp.valueOf("2024-01-01 10:00:00.123001"), values.get(1), sql);
+        }
       }
     }
   }

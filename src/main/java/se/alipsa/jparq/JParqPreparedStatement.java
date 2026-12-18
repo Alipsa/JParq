@@ -5363,6 +5363,15 @@ public class JParqPreparedStatement implements PreparedStatement {
     if (type == ValueColumnType.TIMESTAMP
         || type == ValueColumnType.STRING && values.stream().allMatch(Objects::isNull)) {
       Schema copy = fullRangeTimestampStorage(IntervalExpressionTypes.copyWithProps(declaration));
+      Schema declaredStorage = JdbcTypeMapper.nonNullSchema(copy);
+      if (declaredStorage != null && AvroCoercions.isLocalTimestamp(declaredStorage)) {
+        // Mirror columnSchema for local-timestamp declarations: the lossless
+        // local representation keeps wall-clock values exact, and widening
+        // only recognizes UTC epoch names (6.31 SR 5b digits must survive).
+        Schema local = TemporalValueType.JDBC_LOCAL_TIMESTAMP.schema();
+        copyStorageProps(declaredStorage, local);
+        copy = local;
+      }
       Schema valueStorage = JdbcTypeMapper.nonNullSchema(inferred);
       int valueDigits = TemporalValueType.fromSchema(valueStorage) == TemporalValueType.UTC_TIMESTAMP
           ? 9
