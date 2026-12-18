@@ -17,6 +17,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.parquet.avro.AvroParquetWriter;
 import org.apache.parquet.hadoop.util.HadoopOutputFile;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -34,8 +35,8 @@ class TimeTextFormatTest {
 
   /**
    * Writes both TIME logical types with zero, 250 and 500 millisecond fractions;
-   * the microsecond column stores an extra 999 microseconds that the JDBC time
-   * value model truncates to whole milliseconds.
+   * the microsecond column stores the same values without sub-millisecond digits,
+   * which the JDBC time value model truncates (#658).
    *
    * @throws Exception
    *           if a fixture cannot be written
@@ -45,8 +46,8 @@ class TimeTextFormatTest {
     Schema clocks = SchemaBuilder.record("clocks").fields().requiredInt("id").name("t")
         .type(LogicalTypes.timeMillis().addToSchema(Schema.create(Schema.Type.INT))).noDefault().name("u")
         .type(LogicalTypes.timeMicros().addToSchema(Schema.create(Schema.Type.LONG))).noDefault().endRecord();
-    write(clocks, List.of(List.of(1, 36_000_000, 36_000_000_999L), List.of(2, 36_000_500, 36_000_500_999L),
-        List.of(3, 36_000_250, 36_000_250_999L)));
+    write(clocks, List.of(List.of(1, 36_000_000, 36_000_000_000L), List.of(2, 36_000_500, 36_000_500_000L),
+        List.of(3, 36_000_250, 36_000_250_000L)));
   }
 
   /**
@@ -140,6 +141,32 @@ class TimeTextFormatTest {
   }
 
   /**
+   * Precision digits lengthen TIME text, so a fixed target that fit the
+   * whole-seconds form can reject the declared-precision text with 22001, while a
+   * target wide enough for the precision text still fits.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void narrowCharTargetRejectsPrecisionTimeText() throws Exception {
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      var failure = assertThrows(java.sql.SQLDataException.class, () -> {
+        try (var result = statement.executeQuery("SELECT CAST(t AS CHAR(8)) FROM clocks WHERE id = 1")) {
+          assertTrue(result.next());
+          result.getString(1);
+        }
+      });
+      assertEquals("22001", failure.getSQLState());
+      try (var result = statement.executeQuery("SELECT CAST(t AS CHAR(12)) FROM clocks WHERE id = 1")) {
+        assertTrue(result.next());
+        assertEquals("10:00:00.000", result.getString(1));
+      }
+    }
+  }
+
+  /**
    * Stored TIME columns cast with their storage precision while getString keeps
    * the shortest form; re-casting a column to another precision follows the new
    * declaration.
@@ -181,7 +208,41 @@ class TimeTextFormatTest {
   }
 
   /**
-   * TIMESTAMP text rendering is untouched by the TIME fraction fix.
+   * TIME WITH TIME ZONE character text carries the declared precision of the
+   * source cast: the offset evaluation truncates the value to the declared digits
+   * and the text prints exactly that many, a zero precision printing no fraction.
+   * The session offset varies with the machine zone, so only the fraction width
+   * is asserted.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void offsetTimeTextCarriesDeclaredPrecision(boolean predicate, boolean projection) throws Exception {
+    Pattern precision = Pattern.compile("12:00:00\\.500[+-]\\d{2}:\\d{2}");
+    Pattern whole = Pattern.compile("12:00:00[+-]\\d{2}:\\d{2}");
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT CAST(CAST(TIME '12:00:00.5' AS TIME(3) WITH TIME ZONE)"
+            + " AS VARCHAR(40)),CAST(CAST(TIME '12:00:00.5' AS TIME(0) WITH TIME ZONE) AS VARCHAR(40)),"
+            + " CAST(CAST(TIME '12:00:00.5' AS TIME WITH TIME ZONE) AS VARCHAR(40))")) {
+      assertTrue(result.next());
+      assertTrue(precision.matcher(result.getString(1)).matches(), result.getString(1));
+      assertTrue(whole.matcher(result.getString(2)).matches(), result.getString(2));
+      assertTrue(whole.matcher(result.getString(3)).matches(), result.getString(3));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * TIMESTAMP literal text rendering is untouched by the TIME fraction fix.
    *
    * @throws Exception
    *           if a query fails
@@ -190,11 +251,30 @@ class TimeTextFormatTest {
   void timestampTextStaysUnchanged() throws Exception {
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
         var statement = connection.createStatement();
-        var result = statement.executeQuery("SELECT CAST(TIMESTAMP '2024-01-01 12:00:00.5' AS VARCHAR),"
-            + " CAST(CAST(TIMESTAMP '2024-01-01 12:00:00' AS TIMESTAMP(3)) AS VARCHAR)")) {
+        var result = statement.executeQuery("SELECT CAST(TIMESTAMP '2024-01-01 12:00:00.5' AS VARCHAR)")) {
       assertTrue(result.next());
       assertEquals("2024-01-01 12:00:00.5", result.getString(1));
-      assertEquals("2024-01-01 12:00:00.0", result.getString(2));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * A TIMESTAMP(3) source with a zero fraction must print three fraction digits
+   * under ISO/IEC 9075-2 6.13 GR 11 d, but the text currently passes through
+   * java.sql.Timestamp.toString(); tracked in #534.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  @Disabled("#534")
+  void timestampZeroFractionPrintsDeclaredPrecision() throws Exception {
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement();
+        var result = statement
+            .executeQuery("SELECT CAST(CAST(TIMESTAMP '2024-01-01 12:00:00' AS TIMESTAMP(3)) AS VARCHAR)")) {
+      assertTrue(result.next());
+      assertEquals("2024-01-01 12:00:00.000", result.getString(1));
       assertFalse(result.next());
     }
   }

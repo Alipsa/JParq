@@ -1387,6 +1387,18 @@ public final class DateTimeFunctions {
   }
 
   /**
+   * Resolves the fractional-second precision argument declared by a datetime CAST
+   * target type, such as the 3 of {@code TIME(3) WITH TIME ZONE}.
+   *
+   * @param cast
+   *          datetime CAST expression
+   * @return the declared precision, or null when the target declares none
+   */
+  public static Integer castDeclaredPrecision(CastExpression cast) {
+    return firstIntegerArgument(cast);
+  }
+
+  /**
    * Converts character CAST input, padding fixed-width targets by code points.
    *
    * @param cast

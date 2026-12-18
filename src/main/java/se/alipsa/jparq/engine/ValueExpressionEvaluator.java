@@ -706,6 +706,9 @@ public final class ValueExpressionEvaluator {
    *         form
    */
   private Integer characterTimePrecision(CastExpression cast, Object value) {
+    if (value instanceof OffsetTime) {
+      return offsetTimeTextPrecision(cast);
+    }
     if (!(value instanceof Time) && !(value instanceof LocalTime)) {
       return null;
     }
@@ -716,6 +719,27 @@ public final class ValueExpressionEvaluator {
     return JdbcTypeMapper.mapSchemaToJdbcType(source) == Types.TIME
         ? IntervalExpressionTypes.declaredPrecision(source)
         : null;
+  }
+
+  /**
+   * Resolves the source declared precision of TIME WITH TIME ZONE character text.
+   * The offset evaluation path truncates the value to the declared precision of
+   * its source cast, zero when the cast declares none, so a cast source fixes the
+   * digit count; any other source keeps the shortest valid literal form.
+   *
+   * @param cast
+   *          character CAST whose operand produced the offset time value
+   * @return fractional-second digit count for time text, or null for the shortest
+   *         form
+   */
+  private Integer offsetTimeTextPrecision(CastExpression cast) {
+    Expression source = ExpressionEvaluator.unwrapParenthesis(cast.getLeftExpression());
+    if (!(source instanceof CastExpression inner) || inner.getColDataType() == null || !"timewithtimezone"
+        .equals(ScalarExpressionSchemas.normalizeTypeName(inner.getColDataType().getDataType()))) {
+      return null;
+    }
+    Integer precision = DateTimeFunctions.castDeclaredPrecision(inner);
+    return precision == null ? 0 : precision;
   }
 
   /**

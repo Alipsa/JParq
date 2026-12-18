@@ -952,13 +952,18 @@ intended, such as `CAST(end_ts - start_ts AS VARCHAR)`. NULL operands still prod
   while `CAST(... AS TIME)` without a precision truncates to whole seconds (see the `CAST` default below).
 - Interval addition and subtraction keep milliseconds and wrap at midnight.
 - Stored `TIME` columns report JDBC `TIME` metadata and return `java.sql.Time` from `getObject()` and `getTime()`.
-  `CAST(t AS VARCHAR)` returns `10:00:00` for a stored 10:00 clock value. `java.sql.Time.toString()` shows whole
-  seconds even when the value has milliseconds.
+- `CAST(t AS VARCHAR)` renders the source's declared precision: a stored `time-millis` value of 10:00:00.500 casts
+  to `10:00:00.500`, `time-micros` to six digits, and a zero fraction pads to the declared precision
+  (`10:00:00.000`), per ISO/IEC 9075-2 §6.13 GR 11 d. A `TIME(p) WITH TIME ZONE` cast prints the same width
+  followed by its offset. JDBC `getString` keeps the shortest valid literal form (`10:00:00.5`) because JDBC does
+  not define the text format.
 - Stored `TIME` values outside the half-open range 00:00:00 to 24:00:00 raise `SQLDataException` with SQLState
   `22008`. Rows excluded by a pushed-down `TIME` predicate are pruned before decoding and are therefore not
   validated; see [predicate pushdown](parquet-and-hugging-face.md#predicate-pushdown).
 - `CAST` defaults to six fractional seconds for `TIMESTAMP` and zero for `TIME`; an explicit precision overrides the
-  default. Casts truncate excess fractional digits before arithmetic.
+  default. Casts truncate excess fractional digits before arithmetic. TIME character text carries the declared
+  precision digits, so a fixed target narrow enough to have fit the whole-seconds text, such as `CHAR(8)` of a
+  `time-millis` column, can raise SQLState `22001`.
 
 **Parameters**
 

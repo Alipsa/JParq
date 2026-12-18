@@ -51,7 +51,13 @@ public final class SqlText {
    * SQL time character forms with an exact fractional digit width, indexed by the
    * source declared precision.
    */
-  private static final DateTimeFormatter[] TIME_FORMATTERS = timeFormatters();
+  private static final DateTimeFormatter[] TIME_FORMATTERS = timeFormatters(false);
+
+  /**
+   * SQL time character forms with an exact fractional digit width and an explicit
+   * offset, indexed by the source declared precision.
+   */
+  private static final DateTimeFormatter[] OFFSET_TIME_FORMATTERS = timeFormatters(true);
 
   /** Prevents utility class instantiation. */
   private SqlText() {
@@ -114,12 +120,12 @@ public final class SqlText {
   }
 
   /**
-   * Renders a wall-clock TIME value as SQL character text with the fractional
-   * digit count of its source declaration. ISO/IEC 9075-2 6.13 GR 11 d) requires
-   * the interpreted precision of the text to equal the precision of the source
-   * type, so a known precision prints exactly that many fraction digits; an
-   * unknown precision, a non-time value, or SQL NULL uses the shortest valid
-   * literal form.
+   * Renders a TIME value as SQL character text with the fractional digit count of
+   * its source declaration. ISO/IEC 9075-2 6.13 GR 11 d) requires the interpreted
+   * precision of the text to equal the precision of the source type, so a known
+   * precision prints exactly that many fraction digits; an unknown precision, a
+   * non-time value, or SQL NULL uses the shortest valid literal form. OffsetTime
+   * values keep their SQL time zone interval offset.
    *
    * @param value
    *          time value, possibly null
@@ -131,13 +137,18 @@ public final class SqlText {
     if (value == null) {
       return null;
     }
+    if (value instanceof OffsetTime time) {
+      return precision != null && precision >= 0 && precision <= 9
+          ? OFFSET_TIME_FORMATTERS[precision].format(time)
+          : OFFSET_TIME.format(time);
+    }
     LocalTime local = value instanceof Time time
         ? DateTimeFunctions.toLocalTime(time)
         : value instanceof LocalTime wall ? wall : null;
     if (local == null) {
       return cast(value);
     }
-    return precision != null && precision >= 1 && precision <= 9
+    return precision != null && precision >= 0 && precision <= 9
         ? TIME_FORMATTERS[precision].format(local)
         : TIME_TEXT.format(local);
   }
@@ -146,14 +157,19 @@ public final class SqlText {
    * Builds immutable exact-width SQL time formatters once for supported
    * fractional precisions.
    *
+   * @param offset
+   *          whether to append the SQL time zone interval offset
    * @return formatters indexed by fractional-second digit count
    */
-  private static DateTimeFormatter[] timeFormatters() {
+  private static DateTimeFormatter[] timeFormatters(boolean offset) {
     DateTimeFormatter[] formatters = new DateTimeFormatter[10];
     for (int digits = 0; digits < formatters.length; digits++) {
       var builder = new DateTimeFormatterBuilder().appendPattern("HH:mm:ss");
       if (digits > 0) {
         builder.appendFraction(ChronoField.NANO_OF_SECOND, digits, digits, true);
+      }
+      if (offset) {
+        builder.appendOffset("+HH:MM", "+00:00");
       }
       formatters[digits] = builder.toFormatter(Locale.ROOT);
     }
