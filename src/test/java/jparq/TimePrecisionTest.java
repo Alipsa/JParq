@@ -9,6 +9,8 @@ import java.sql.SQLDataException;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
@@ -21,6 +23,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.parquet.avro.AvroParquetWriter;
 import org.apache.parquet.hadoop.util.HadoopOutputFile;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -58,6 +61,20 @@ class TimePrecisionTest {
       rows.add(List.of(id++, text, timestamp.toInstant().getEpochSecond() * 1_000_000 + timestamp.getNanos() / 1000));
     }
     write("dated", timestamps, rows);
+    LocalDateTime local = LocalDateTime.of(2024, 1, 1, 10, 0, 0, 123456789);
+    Instant instant = local.atZone(java.time.ZoneId.systemDefault()).toInstant();
+    long nanos = instant.getEpochSecond() * 1_000_000_000L + instant.getNano();
+    long micros = instant.getEpochSecond() * 1_000_000L + instant.getNano() / 1000;
+    long localMicros = local.toEpochSecond(java.time.ZoneOffset.UTC) * 1_000_000L + 123456;
+    long localMillis = local.toEpochSecond(java.time.ZoneOffset.UTC) * 1000 + 123;
+    write("precision", SchemaBuilder.record("precision").fields().requiredInt("id").name("tn")
+        .type(LogicalTypes.timestampNanos().addToSchema(Schema.create(Schema.Type.LONG))).noDefault().name("tm")
+        .type(LogicalTypes.timestampMillis().addToSchema(Schema.create(Schema.Type.LONG))).noDefault().name("tu")
+        .type(LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG))).noDefault().name("lt")
+        .type(LogicalTypes.localTimestampMicros().addToSchema(Schema.create(Schema.Type.LONG))).noDefault().name("lm")
+        .type(LogicalTypes.localTimestampMillis().addToSchema(Schema.create(Schema.Type.LONG))).noDefault().endRecord(),
+        List.of(List.of(1, nanos, instant.toEpochMilli(), micros, localMicros, localMillis),
+            List.of(2, nanos, instant.toEpochMilli(), micros, localMicros, localMillis)));
   }
 
   /**
@@ -625,6 +642,565 @@ class TimePrecisionTest {
           }
         }
       }
+    }
+  }
+
+  /**
+   * Physical microsecond timestamps retain their fractional digits through
+   * derived tables, CTEs, DISTINCT, and set operations (ISO/IEC 9075-2 7.12 GR 2,
+   * 7.13 SR 5a).
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void storedTimestampPrecisionSurvivesMaterialization() throws Exception {
+    List<String> queries = List.of("SELECT ts FROM dated WHERE id = 1",
+        "SELECT x FROM (SELECT ts AS x FROM dated WHERE id = 1) q",
+        "WITH c AS (SELECT ts AS x FROM dated WHERE id = 1) SELECT x FROM c",
+        "SELECT DISTINCT ts FROM dated WHERE id = 1",
+        "SELECT x FROM (SELECT DISTINCT ts AS x FROM dated WHERE id = 1) q",
+        "SELECT x FROM (SELECT ts AS x FROM dated WHERE id = 1 UNION ALL SELECT ts FROM dated WHERE id = 1) q",
+        "WITH c AS (SELECT ts AS x FROM dated WHERE id = 1 UNION ALL SELECT ts FROM dated WHERE id = 1) "
+            + "SELECT x FROM c",
+        "SELECT CAST(x AS TIMESTAMP(9)) FROM (SELECT ts AS x FROM dated WHERE id = 1) q");
+    int nanos = Timestamp.valueOf("2024-01-01 10:00:00.500999").getNanos();
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      for (String sql : queries) {
+        assertTimestamps(statement, sql, nanos, sql.contains("UNION ALL") ? 2 : 1);
+      }
+    }
+  }
+
+  /**
+   * Window and aggregate results over microsecond and nanosecond timestamp
+   * expressions keep every fractional digit when materialized through derived
+   * tables, CTEs, set operations, and LATERAL inputs (ISO/IEC 9075-2 6.11 SR 4,
+   * 6.13 SR 2, 7.12 GR 2).
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void windowTimestampPrecisionSurvivesMaterialization() throws Exception {
+    int micros = Timestamp.valueOf("2024-01-02 00:00:00.123456").getNanos();
+    int nanos = Timestamp.valueOf("2024-01-02 00:00:00.123456789").getNanos();
+    int storedMicros = Timestamp.valueOf("2024-01-01 10:00:00.500999").getNanos();
+    List<String[]> cases = List.of(new String[]{
+        "FIRST_VALUE(CAST(s AS TIMESTAMP(6))) OVER (ORDER BY id)", "1", Integer.toString(micros)
+    }, new String[]{
+        "LAG(CAST(s AS TIMESTAMP(6))) OVER (ORDER BY id)", "2", Integer.toString(micros)
+    }, new String[]{
+        "LEAD(CAST(s AS TIMESTAMP(6))) OVER (ORDER BY id)", "1", Integer.toString(micros)
+    }, new String[]{
+        "LAST_VALUE(CAST(s AS TIMESTAMP(6))) OVER (ORDER BY id)", "2", Integer.toString(micros)
+    }, new String[]{
+        "NTH_VALUE(CAST(s AS TIMESTAMP(6)), 1) OVER (ORDER BY id)", "1", Integer.toString(micros)
+    }, new String[]{
+        "MIN(CAST(s AS TIMESTAMP(6))) OVER ()", "2", Integer.toString(micros)
+    }, new String[]{
+        "MAX(CAST(s AS TIMESTAMP(6))) OVER ()", "2", Integer.toString(micros)
+    }, new String[]{
+        "LEAD(CAST(s AS TIMESTAMP(9))) OVER (ORDER BY id)", "1", Integer.toString(nanos)
+    }, new String[]{
+        "MAX(CAST(s AS TIMESTAMP(9))) OVER ()", "2", Integer.toString(nanos)
+    }, new String[]{
+        "FIRST_VALUE(ts) OVER (ORDER BY id)", "1", Integer.toString(storedMicros)
+    }, new String[]{
+        "LAG(ts) OVER (ORDER BY id)", "2", Integer.toString(storedMicros)
+    }, new String[]{
+        "CAST(ts AS TIMESTAMP(9))", "1", Integer.toString(storedMicros)
+    });
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      for (String[] sample : cases) {
+        String expression = sample[0];
+        int id = Integer.parseInt(sample[1]);
+        int expectedNanos = Integer.parseInt(sample[2]);
+        String inner = "id, " + expression + " AS x FROM dated";
+        String where = " WHERE id = " + id;
+        assertTimestamps(statement, "SELECT x FROM (SELECT " + inner + ") q" + where, expectedNanos, 1);
+        assertTimestamps(statement, "WITH c AS (SELECT " + inner + ") SELECT x FROM c" + where, expectedNanos, 1);
+        assertTimestamps(statement, "SELECT x FROM (SELECT " + inner + " UNION ALL SELECT " + inner + ") q" + where,
+            expectedNanos, 2);
+        assertTimestamps(statement,
+            "WITH c AS (SELECT " + inner + " UNION ALL SELECT " + inner + ") SELECT x FROM c" + where, expectedNanos,
+            2);
+      }
+    }
+  }
+
+  /**
+   * LATERAL projections and windows over LATERAL timestamp casts retain their
+   * declared fractional-second precision (ISO/IEC 9075-2 7.7 SR 5, 6.13 SR 2).
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void lateralTimestampPrecisionSurvivesMaterialization() throws Exception {
+    int nanos = Timestamp.valueOf("2024-01-02 00:00:00.123456789").getNanos();
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      assertTimestamps(statement, "SELECT w.x FROM (SELECT d.id, q.v AS x FROM dated d"
+          + " CROSS JOIN LATERAL (SELECT CAST(d.s AS TIMESTAMP(9)) AS v FROM (VALUES (1)) seed(k)) q) w WHERE w.id = 2",
+          nanos, 1);
+      assertTimestamps(statement, "SELECT w.x FROM (SELECT d.id, MAX(q.v) OVER () AS x FROM dated d"
+          + " CROSS JOIN LATERAL (SELECT CAST(d.s AS TIMESTAMP(9)) AS v FROM (VALUES (1)) seed(k)) q) w WHERE w.id = 1",
+          nanos, 1);
+      assertTimestamps(statement,
+          "SELECT x FROM (VALUES (1)) seed(k) CROSS JOIN LATERAL"
+              + " (SELECT FIRST_VALUE(CAST(s AS TIMESTAMP(9))) OVER (ORDER BY id) AS x FROM dated WHERE id = 2) w",
+          nanos, 1);
+    }
+  }
+
+  /**
+   * Empty and all-NULL window results retain their declared timestamp type and
+   * fractional precision when materialized.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void emptyAndNullWindowTimestampsKeepDeclaredType() throws Exception {
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      String window = "FIRST_VALUE(CAST(s AS TIMESTAMP(6))) OVER (ORDER BY id) AS x FROM dated WHERE id > 5";
+      for (String sql : List.of("SELECT x FROM (SELECT " + window + ") q",
+          "WITH c AS (SELECT " + window + ") SELECT x FROM c")) {
+        try (var result = statement.executeQuery(sql)) {
+          assertEquals(Types.TIMESTAMP, result.getMetaData().getColumnType(1), sql);
+          assertFalse(result.next(), sql);
+        }
+      }
+      String nullSql = "WITH c AS (SELECT FIRST_VALUE(CAST(NULL AS TIMESTAMP(6))) OVER (ORDER BY id) AS x "
+          + "FROM dated WHERE id = 1) SELECT x FROM c";
+      try (var result = statement.executeQuery(nullSql)) {
+        assertEquals(Types.TIMESTAMP, result.getMetaData().getColumnType(1), nullSql);
+        assertTrue(result.next(), nullSql);
+        assertNull(result.getObject(1), nullSql);
+        assertFalse(result.next(), nullSql);
+      }
+    }
+  }
+
+  /**
+   * Materializes timestamps across the SQL standard year range (0001 through
+   * 9999, ISO/IEC 9075-2 6.1 SR 6 and Table 9), both at the default precision and
+   * at TIMESTAMP(9), through VALUES, derived tables, windows, arithmetic, scalar
+   * subqueries, and set operations.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "0001-01-01 00:00:00", "1600-01-01 00:00:00", "2300-01-01 00:00:00", "9999-12-31 23:59:59"
+  })
+  void fullRangeTimestampsSurviveMaterialization(String dateTime) throws Exception {
+    String literal = "TIMESTAMP '" + dateTime + "'";
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      assertTimestampValues(statement, "SELECT t FROM (VALUES (" + literal + ")) v(t)", dateTime, 1);
+      assertTimestampValues(statement, "SELECT t FROM (VALUES (TIMESTAMP '" + dateTime + ".123456789')) v(t)",
+          dateTime + ".123456789", 1);
+      assertTimestampValues(statement, "SELECT MAX(t) FROM (SELECT t FROM (VALUES (" + literal + ")) v(t)) d", dateTime,
+          1);
+      assertTimestampValues(statement, "SELECT x FROM (SELECT CASE WHEN TRUE THEN " + literal + " END AS x) d",
+          dateTime, 1);
+      assertTimestampValues(statement, "SELECT x FROM (SELECT COALESCE(" + literal + ", NULL) AS x) d", dateTime, 1);
+      assertTimestampValues(statement, "SELECT (SELECT MAX(t) FROM (VALUES (" + literal + ")) v(t))", dateTime, 1);
+      assertTimestampValues(statement,
+          "SELECT x FROM (SELECT " + literal + " AS x UNION ALL SELECT " + literal + ") d ORDER BY x", dateTime, 2);
+      assertTimestampValues(statement, "SELECT x FROM (SELECT " + literal + " AS x UNION SELECT " + literal + ") d",
+          dateTime, 1);
+      assertTimestampValues(statement, "SELECT x FROM (SELECT MAX(" + literal + ") OVER () AS x) d WHERE x IS NOT NULL",
+          dateTime, 1);
+      assertTimestampValues(statement,
+          "SELECT l.x FROM (SELECT 1 a) o CROSS JOIN LATERAL (SELECT " + literal + " AS x) l", dateTime, 1);
+    }
+  }
+
+  /**
+   * Retains fractional digits 7 through 9 across the full year range when
+   * materializing TIMESTAMP(7..9) values (ISO/IEC 9075-2 6.1 SR 34, 6.13 SR 2).
+   *
+   * @param dateTime
+   *          timestamp literal text without trailing fractional digits
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "0001-01-01 00:00:00", "1600-01-01 00:00:00", "2300-01-01 00:00:00", "9999-12-31 23:59:59"
+  })
+  void highPrecisionTimestampsSurviveMaterialization(String dateTime) throws Exception {
+    String source = dateTime + ".123456789";
+    String literal = "TIMESTAMP '" + source + "'";
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      for (int digits = 7; digits <= 9; digits++) {
+        String cast = "CAST(" + literal + " AS TIMESTAMP(" + digits + "))";
+        String expected = dateTime + "." + "123456789".substring(0, digits);
+        assertTimestampValues(statement, "SELECT x FROM (SELECT " + cast + " AS x) d", expected, 1);
+        assertTimestampValues(statement, "SELECT x FROM (SELECT " + cast + " AS x UNION ALL SELECT " + cast + ") d",
+            expected, 2);
+        assertTimestampValues(statement, "SELECT x FROM (SELECT MAX(" + cast + ") OVER () AS x) d", expected, 1);
+        assertTimestampValues(statement,
+            "SELECT x FROM (SELECT " + literal + " + INTERVAL '0.000000001' SECOND AS x) d", dateTime + ".123456790",
+            1);
+        assertTimestampValues(statement,
+            "SELECT CAST(x AS TIMESTAMP(9)) FROM (SELECT CAST(" + literal + " AS TIMESTAMP(" + digits + ")) AS x) d",
+            expected, 1);
+      }
+    }
+  }
+
+  /**
+   * Retains INTERVAL declarations in a LATERAL projection that also exposes a
+   * TIMESTAMP column, so subsequent interval arithmetic remains valid.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void lateralTimestampDoesNotEraseFollowingIntervalType() throws Exception {
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      String sql = "SELECT l.iv, l.iv + INTERVAL '1' DAY FROM (SELECT 1 a) o"
+          + " CROSS JOIN LATERAL (SELECT TIMESTAMP '2000-01-01 00:00:00' ts, INTERVAL '1' DAY iv) l";
+      try (var result = statement.executeQuery(sql)) {
+        assertTrue(result.next());
+        assertEquals("INTERVAL", result.getMetaData().getColumnTypeName(1));
+        assertEquals("INTERVAL", result.getMetaData().getColumnTypeName(2));
+        TemporalInterval interval = assertInstanceOf(TemporalInterval.class, result.getObject(1));
+        TemporalInterval sum = assertInstanceOf(TemporalInterval.class, result.getObject(2));
+        assertEquals(1, interval.period().getDays());
+        assertEquals(2, sum.period().getDays());
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * Nanosecond-backed timestamp expressions stay lossless and cover the SQL
+   * standard year range (0001 through 9999, ISO/IEC 9075-2 6.1 SR 6 and Table 9)
+   * when materialized: 64-bit epoch nanoseconds overflow after 2262, so the
+   * lossless UTC timestamp storage carries computed values past that limit.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void nanosTimestampArithmeticSurvivesPast2262() throws Exception {
+    String expected = "2324-01-01 10:00:00.123456789";
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      for (String sql : List.of("SELECT x FROM (SELECT tn + INTERVAL '300' YEAR AS x FROM precision WHERE id = 1) d",
+          "WITH c AS (SELECT tn + INTERVAL '300' YEAR AS x FROM precision WHERE id = 1) SELECT x FROM c",
+          "SELECT x FROM (SELECT LAG(tn + INTERVAL '300' YEAR) OVER (ORDER BY id) AS x FROM precision) d"
+              + " WHERE x IS NOT NULL")) {
+        assertTimestampValues(statement, sql, expected, 1);
+      }
+      for (String sql : List.of("SELECT x FROM (SELECT tn AS x FROM precision WHERE id = 1) d",
+          "WITH c AS (SELECT tn AS x FROM precision WHERE id = 1) SELECT x FROM c")) {
+        assertTimestampValues(statement, sql, "2024-01-01 10:00:00.123456789", 1);
+      }
+      assertTimestampValues(statement, "SELECT x FROM (SELECT lt AS x FROM precision WHERE id = 1) d",
+          "2024-01-01 10:00:00.123456", 1);
+    }
+  }
+
+  /**
+   * Interval arithmetic widening beyond the source storage keeps every fractional
+   * digit when materialized: per ISO/IEC 9075-2 6.31 SR 5b the result precision
+   * is the greater of the operands' precisions, so a millis-backed timestamp plus
+   * a microsecond interval must not lose the microsecond digit.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void intervalArithmeticWidensCoarserStorage() throws Exception {
+    String arithmetic = "tm + INTERVAL '0.000001' SECOND";
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      for (String sql : List.of("SELECT " + arithmetic + " AS x FROM precision WHERE id = 1",
+          "SELECT x FROM (SELECT " + arithmetic + " AS x FROM precision WHERE id = 1) d",
+          "WITH c AS (SELECT " + arithmetic + " AS x FROM precision WHERE id = 1) SELECT x FROM c")) {
+        assertTimestampValues(statement, sql, "2024-01-01 10:00:00.123001", 1);
+      }
+    }
+  }
+
+  /**
+   * A window default whose digits fit the value expression's declared
+   * TIMESTAMP(9) precision survives materialization: the declared precision
+   * exceeds the micros storage default, so the storage is lossless and every
+   * digit of the default is kept. ISO/IEC 9075-2 6.10 SR 7j makes the LAG result
+   * the value expression's type.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void subMicrosecondWindowDefaultsSurviveMaterialization() throws Exception {
+    String window = "LAG(CAST(tm AS TIMESTAMP(9)), 1, TIMESTAMP '2000-01-01 00:00:00.123456789') "
+        + "OVER (ORDER BY id) AS x FROM precision";
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      for (String sql : List.of("SELECT x FROM (SELECT " + window + ") d",
+          "WITH c AS (SELECT " + window + ") SELECT x FROM c")) {
+        List<Integer> nanos = new ArrayList<>();
+        try (var result = statement.executeQuery(sql)) {
+          while (result.next()) {
+            nanos.add(result.getTimestamp(1).getNanos());
+          }
+        }
+        assertEquals(2, nanos.size(), sql);
+        assertTrue(nanos.contains(123456789), sql);
+        assertTrue(nanos.contains(123000000), sql);
+      }
+    }
+  }
+
+  /**
+   * A window default carrying more fractional digits than the materialized
+   * storage can hold is truncated to the storage units when materialized, not to
+   * the declared precision itself: storage defaults to the micros unit (ISO/IEC
+   * 9075-2 6.1 SR 34's implicit six-digit precision), which for the TIMESTAMP(6)
+   * value expression coincides with its declared precision, so the default keeps
+   * six digits (6.10 SR 7j v makes the LAG result the value expression's type).
+   * The local-timestamp expression widens to microsecond storage under the same
+   * rule, keeping the UTC and local materialization consistent. Casting the
+   * default at evaluation is tracked in #729.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void windowDefaultBeyondDeclaredPrecisionTruncatesWhenMaterialized() throws Exception {
+    List<String> windows = List.of("LAG(tu, 1, TIMESTAMP '2000-01-01 00:00:00.123456789')",
+        "LAG(tu + INTERVAL '0' SECOND, 1, TIMESTAMP '2000-01-01 00:00:00.123456789')",
+        "LAG(tm + INTERVAL '0' SECOND, 1, TIMESTAMP '2000-01-01 00:00:00.123456789')",
+        "LAG(lm + INTERVAL '0' SECOND, 1, TIMESTAMP '2000-01-01 00:00:00.123456789')");
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      for (String window : windows) {
+        String select = window + " OVER (ORDER BY id) AS x FROM precision";
+        for (String sql : List.of("SELECT x FROM (SELECT " + select + ") d",
+            "WITH c AS (SELECT " + select + ") SELECT x FROM c")) {
+          List<Timestamp> values = new ArrayList<>();
+          try (var result = statement.executeQuery(sql)) {
+            while (result.next()) {
+              values.add(result.getTimestamp(1));
+            }
+          }
+          assertEquals(2, values.size(), sql);
+          assertEquals(Timestamp.valueOf("2000-01-01 00:00:00.123456"), values.get(0), sql);
+          // The second row keeps the source column's stored digits: the micros
+          // column keeps six, the millis columns three.
+          assertEquals(
+              Timestamp.valueOf(window.contains("(tu") ? "2024-01-01 10:00:00.123456" : "2024-01-01 10:00:00.123"),
+              values.get(1), sql);
+        }
+      }
+    }
+  }
+
+  /**
+   * A window default over a TIMESTAMP(3) value expression keeps only three
+   * fractional digits per ISO/IEC 9075-2 6.10 SR 7j v, which makes the LAG result
+   * the value expression's type. Materialization truncates only to the storage
+   * units (micros by default), so the default must be cast at evaluation; that
+   * cast is tracked in #729 and the query currently returns .123456 instead of
+   * .123.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Disabled("#729: the window default must be cast to the value expression's TIMESTAMP(3) type at evaluation")
+  @Test
+  void windowDefaultBeyondMillisPrecisionTruncatesToDeclaredPrecision() throws Exception {
+    String window = "LAG(tm, 1, TIMESTAMP '2000-01-01 00:00:00.123456789') OVER (ORDER BY id) AS x FROM precision";
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      for (String sql : List.of("SELECT x FROM (SELECT " + window + ") d",
+          "WITH c AS (SELECT " + window + ") SELECT x FROM c")) {
+        List<Timestamp> values = new ArrayList<>();
+        try (var result = statement.executeQuery(sql)) {
+          while (result.next()) {
+            values.add(result.getTimestamp(1));
+          }
+        }
+        assertEquals(2, values.size(), sql);
+        assertEquals(Timestamp.valueOf("2000-01-01 00:00:00.123"), values.get(0), sql);
+        assertEquals(Timestamp.valueOf("2024-01-01 10:00:00.123"), values.get(1), sql);
+      }
+    }
+  }
+
+  /**
+   * Datetime plus interval arithmetic declares the greater operand precision
+   * (ISO/IEC 9075-2 6.31 SR 5b), so the microsecond digit of lm + INTERVAL
+   * '0.000001' SECOND survives window materialization: the local-timestamp
+   * declaration widens to microsecond storage, keeping the wall-clock value exact
+   * at the declared precision.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void localTimestampWindowArithmeticDigitsSurviveMaterialization() throws Exception {
+    List<String> windows = List.of("LAG(lm + INTERVAL '0.000001' SECOND) OVER (ORDER BY id) AS x FROM precision",
+        "FIRST_VALUE(lm + INTERVAL '0.000001' SECOND) OVER (ORDER BY id) AS x FROM precision");
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      for (String window : windows) {
+        for (String sql : List.of("SELECT x FROM (SELECT " + window + ") d",
+            "WITH c AS (SELECT " + window + ") SELECT x FROM c")) {
+          List<Timestamp> values = new ArrayList<>();
+          try (var result = statement.executeQuery(sql)) {
+            while (result.next()) {
+              values.add(result.getTimestamp(1));
+            }
+          }
+          assertEquals(2, values.size(), sql);
+          if (window.startsWith("LAG")) {
+            assertNull(values.get(0), sql);
+          } else {
+            assertEquals(Timestamp.valueOf("2024-01-01 10:00:00.123001"), values.get(0), sql);
+          }
+          assertEquals(Timestamp.valueOf("2024-01-01 10:00:00.123001"), values.get(1), sql);
+        }
+      }
+    }
+  }
+
+  /**
+   * Datetime plus interval arithmetic declares the greater operand precision
+   * (ISO/IEC 9075-2 6.31 SR 5b), so nanosecond sources keep all nine digits in
+   * serialized output.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void intervalArithmeticDeclaresMaxOperandPrecision() throws Exception {
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      // The nanosecond source declares all nine digits for the result
+      // (ISO/IEC 9075-2 6.31 SR 5b), visible in the interval it forms.
+      for (String sql : List.of(
+          "SELECT x - TIMESTAMP '2324-01-01 10:00:00' AS iv"
+              + " FROM (SELECT tn + INTERVAL '300' YEAR AS x FROM precision WHERE id = 1) d",
+          "WITH c AS (SELECT tn + INTERVAL '300' YEAR AS x FROM precision WHERE id = 1) "
+              + "SELECT x - TIMESTAMP '2324-01-01 10:00:00' AS iv FROM c")) {
+        try (var result = statement.executeQuery(sql)) {
+          assertEquals("INTERVAL", result.getMetaData().getColumnTypeName(1), sql);
+          assertTrue(result.next(), sql);
+          TemporalInterval interval = assertInstanceOf(TemporalInterval.class, result.getObject(1), sql);
+          assertEquals(123456789, interval.duration().getNano(), sql);
+          assertEquals(9, interval.fractionalPrecision(), sql);
+        }
+      }
+      for (String sql : List.of(
+          "SELECT x - TIMESTAMP '2024-01-01 10:00:00' AS iv"
+              + " FROM (SELECT tm + INTERVAL '0.000001' SECOND AS x FROM precision WHERE id = 1) d",
+          "WITH c AS (SELECT tm + INTERVAL '0.000001' SECOND AS x FROM precision WHERE id = 1) "
+              + "SELECT x - TIMESTAMP '2024-01-01 10:00:00' AS iv FROM c")) {
+        try (var result = statement.executeQuery(sql)) {
+          assertEquals("INTERVAL", result.getMetaData().getColumnTypeName(1), sql);
+          assertTrue(result.next(), sql);
+          TemporalInterval interval = assertInstanceOf(TemporalInterval.class, result.getObject(1), sql);
+          assertEquals(Timestamp.valueOf("2024-01-01 10:00:00.123001").getNanos(), interval.duration().getNano(), sql);
+          assertEquals(6, interval.fractionalPrecision(), sql);
+        }
+      }
+    }
+  }
+
+  /**
+   * JSON serialization of materialized interval arithmetic matches the direct
+   * query, both for nanosecond sources stored losslessly and for millis storage
+   * widened to microseconds.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void materializedIntervalArithmeticJsonMatchesDirectQuery() throws Exception {
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      for (String[] sample : new String[][]{
+          {
+              "tn + INTERVAL '300' YEAR", "precision WHERE id = 1"
+          }, {
+              "tm + INTERVAL '0.000001' SECOND", "precision WHERE id = 1"
+          }
+      }) {
+        String reference;
+        try (var result = statement.executeQuery("SELECT JSON_ARRAY(" + sample[0] + ") FROM " + sample[1])) {
+          assertTrue(result.next());
+          reference = result.getString(1);
+          assertFalse(result.next());
+        }
+        for (String sql : List.of("SELECT JSON_ARRAY(x) FROM (SELECT " + sample[0] + " AS x FROM " + sample[1] + ") d",
+            "WITH c AS (SELECT " + sample[0] + " AS x FROM " + sample[1] + ") SELECT JSON_ARRAY(x) FROM c")) {
+          try (var result = statement.executeQuery(sql)) {
+            assertTrue(result.next(), sql);
+            assertEquals(reference, result.getString(1), sql);
+            assertFalse(result.next(), sql);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Asserts that a materialized timestamp column returns the expected number of
+   * JDBC Timestamp rows with local fields and fractional nanoseconds matching the
+   * supplied literal.
+   *
+   * @param statement
+   *          statement executing the query
+   * @param sql
+   *          query returning a single timestamp column
+   * @param expectedText
+   *          expected local timestamp text
+   * @param expectedRows
+   *          expected number of rows
+   * @throws Exception
+   *           if the query fails
+   */
+  private static void assertTimestampValues(java.sql.Statement statement, String sql, String expectedText,
+      int expectedRows) throws Exception {
+    try (var result = statement.executeQuery(sql)) {
+      assertEquals(Types.TIMESTAMP, result.getMetaData().getColumnType(1), sql);
+      Timestamp expected = Timestamp.valueOf(expectedText);
+      for (int row = 0; row < expectedRows; row++) {
+        assertTrue(result.next(), sql);
+        Timestamp actual = result.getTimestamp(1);
+        assertNotNull(actual, sql);
+        assertEquals(expected.toLocalDateTime(), actual.toLocalDateTime(), sql);
+        assertEquals(expected.getNanos(), actual.getNanos(), sql);
+      }
+      assertFalse(result.next(), sql);
+    }
+  }
+
+  /**
+   * Asserts the fractional nanoseconds and value class of every timestamp row.
+   *
+   * @param statement
+   *          statement executing the query
+   * @param sql
+   *          query returning timestamp rows
+   * @param expectedNanos
+   *          expected fractional nanoseconds
+   * @param expectedRows
+   *          expected row count
+   * @throws Exception
+   *           if the query fails
+   */
+  private static void assertTimestamps(java.sql.Statement statement, String sql, int expectedNanos, int expectedRows)
+      throws Exception {
+    try (var result = statement.executeQuery(sql)) {
+      for (int row = 0; row < expectedRows; row++) {
+        assertTrue(result.next(), sql);
+        Timestamp timestamp = result.getTimestamp(1);
+        assertNotNull(timestamp, sql);
+        assertEquals(expectedNanos, timestamp.getNanos(), sql);
+        assertEquals(expectedNanos, assertInstanceOf(Timestamp.class, result.getObject(1), sql).getNanos(), sql);
+      }
+      assertFalse(result.next(), sql);
     }
   }
 

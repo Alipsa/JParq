@@ -38,6 +38,7 @@ import se.alipsa.jparq.helper.IntervalQualifier;
 import se.alipsa.jparq.helper.IntervalType;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
 import se.alipsa.jparq.helper.TemporalInterval;
+import se.alipsa.jparq.helper.TemporalValueType;
 
 /**
  * Resolves interval declarations without evaluating rows or losing empty-result
@@ -438,12 +439,15 @@ public final class IntervalExpressionTypes {
     if (type == Types.OTHER) {
       return null;
     }
+    int precision = temporalPrecision(expression, columns, subqueries);
     Schema schema = type == Types.DATE
         ? LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT))
         : type == Types.TIME
             ? LogicalTypes.timeMicros().addToSchema(Schema.create(Schema.Type.LONG))
-            : LogicalTypes.timestampNanos().addToSchema(Schema.create(Schema.Type.LONG));
-    schema.addProp("jparq.temporal.precision", Integer.toString(temporalPrecision(expression, columns, subqueries)));
+            : precision > 6
+                ? TemporalValueType.UTC_TIMESTAMP.schema()
+                : LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
+    schema.addProp("jparq.temporal.precision", Integer.toString(precision));
     return schema;
   }
 
@@ -564,6 +568,30 @@ public final class IntervalExpressionTypes {
   }
 
   /**
+   * Resolves one arithmetic operand's fractional-second digits, keeping the two
+   * arithmetic precision paths consistent: interval operands contribute their
+   * declared precision through {@link IntervalType#precision(Schema)}, the same
+   * declaration the datetime/interval arithmetic result folds in, while datetime
+   * operands resolve from their own expression.
+   *
+   * @param operand
+   *          arithmetic operand
+   * @param columns
+   *          input declarations
+   * @param subqueries
+   *          independently scoped scalar declarations
+   * @return fractional-second digits
+   */
+  private static int operandPrecision(Expression operand, Function<Column, Schema> columns,
+      Function<Select, Schema> subqueries) {
+    Schema interval = resolve(operand, columns, subqueries);
+    if (interval != null) {
+      return IntervalType.precision(JdbcTypeMapper.nonNullSchema(interval));
+    }
+    return temporalPrecision(operand, columns, subqueries);
+  }
+
+  /**
    * Resolves conditional, aggregate, window, and scalar datetime operands.
    *
    * @param value
@@ -636,6 +664,13 @@ public final class IntervalExpressionTypes {
     Expression value = ExpressionEvaluator.unwrapParenthesis(expression);
     if (temporalType(value, columns, subqueries) == Types.DATE) {
       return 0;
+    }
+    if (value instanceof Addition || value instanceof Subtraction) {
+      // Datetime arithmetic takes the greater operand precision (ISO/IEC 9075-2
+      // 6.31 SR 5b); the literal-fraction fallback below cannot see operands.
+      BinaryExpression arithmetic = (BinaryExpression) value;
+      return Math.max(operandPrecision(arithmetic.getLeftExpression(), columns, subqueries),
+          operandPrecision(arithmetic.getRightExpression(), columns, subqueries));
     }
     Schema schema = compositeTemporal(value, columns, subqueries);
     if (schema == null) {
