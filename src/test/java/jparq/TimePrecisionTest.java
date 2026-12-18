@@ -23,6 +23,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.parquet.avro.AvroParquetWriter;
 import org.apache.parquet.hadoop.util.HadoopOutputFile;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -926,8 +927,9 @@ class TimePrecisionTest {
   /**
    * A window default whose digits fit the value expression's declared
    * TIMESTAMP(9) precision survives materialization: the declared precision
-   * selects lossless storage (ISO/IEC 9075-2 6.10 SR 7j), so every digit of the
-   * default is kept instead of truncated to the micros fallback.
+   * exceeds the micros storage default, so the storage is lossless and every
+   * digit of the default is kept. ISO/IEC 9075-2 6.10 SR 7j makes the LAG result
+   * the value expression's type.
    *
    * @throws Exception
    *           if a query fails
@@ -953,18 +955,55 @@ class TimePrecisionTest {
   }
 
   /**
-   * A window default carrying more fractional digits than the value expression's
-   * declared precision is truncated to that precision when materialized: per
-   * ISO/IEC 9075-2 6.10 SR 7j v the LAG result type is the value expression's
-   * type, so the TIMESTAMP(6) column's default keeps six digits. The direct query
-   * leaving the default uncast is tracked in #729.
+   * A window default carrying more fractional digits than the materialized
+   * storage can hold is truncated to the storage units when materialized, not to
+   * the declared precision itself: storage defaults to the micros unit (ISO/IEC
+   * 9075-2 6.1 SR 34's implicit six-digit precision), which for the TIMESTAMP(6)
+   * value expression coincides with its declared precision, so the default keeps
+   * six digits (6.10 SR 7j v makes the LAG result the value expression's type).
+   * Casting the default at evaluation is tracked in #729.
    *
    * @throws Exception
    *           if a query fails
    */
   @Test
   void windowDefaultBeyondDeclaredPrecisionTruncatesWhenMaterialized() throws Exception {
-    String window = "LAG(tu, 1, TIMESTAMP '2000-01-01 00:00:00.123456789') OVER (ORDER BY id) AS x FROM precision";
+    List<String> windows = List.of("LAG(tu, 1, TIMESTAMP '2000-01-01 00:00:00.123456789')",
+        "LAG(tu + INTERVAL '0' SECOND, 1, TIMESTAMP '2000-01-01 00:00:00.123456789')");
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      for (String window : windows) {
+        String select = window + " OVER (ORDER BY id) AS x FROM precision";
+        for (String sql : List.of("SELECT x FROM (SELECT " + select + ") d",
+            "WITH c AS (SELECT " + select + ") SELECT x FROM c")) {
+          List<Timestamp> values = new ArrayList<>();
+          try (var result = statement.executeQuery(sql)) {
+            while (result.next()) {
+              values.add(result.getTimestamp(1));
+            }
+          }
+          assertEquals(2, values.size(), sql);
+          assertEquals(Timestamp.valueOf("2000-01-01 00:00:00.123456"), values.get(0), sql);
+          assertEquals(Timestamp.valueOf("2024-01-01 10:00:00.123456"), values.get(1), sql);
+        }
+      }
+    }
+  }
+
+  /**
+   * A window default over a TIMESTAMP(3) value expression keeps only three
+   * fractional digits per ISO/IEC 9075-2 6.10 SR 7j v, which makes the LAG result
+   * the value expression's type. Materialization truncates only to the storage
+   * units (micros by default), so the default must be cast at evaluation; that
+   * cast is tracked in #729 and the query currently returns .123456 instead of
+   * .123.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Disabled("#729: the window default must be cast to the value expression's TIMESTAMP(3) type at evaluation")
+  @Test
+  void windowDefaultBeyondMillisPrecisionTruncatesToDeclaredPrecision() throws Exception {
+    String window = "LAG(tm, 1, TIMESTAMP '2000-01-01 00:00:00.123456789') OVER (ORDER BY id) AS x FROM precision";
     try (var connection = connection(true, true); var statement = connection.createStatement()) {
       for (String sql : List.of("SELECT x FROM (SELECT " + window + ") d",
           "WITH c AS (SELECT " + window + ") SELECT x FROM c")) {
@@ -975,8 +1014,8 @@ class TimePrecisionTest {
           }
         }
         assertEquals(2, values.size(), sql);
-        assertEquals(Timestamp.valueOf("2000-01-01 00:00:00.123456"), values.get(0), sql);
-        assertEquals(Timestamp.valueOf("2024-01-01 10:00:00.123456"), values.get(1), sql);
+        assertEquals(Timestamp.valueOf("2000-01-01 00:00:00.123"), values.get(0), sql);
+        assertEquals(Timestamp.valueOf("2024-01-01 10:00:00.123"), values.get(1), sql);
       }
     }
   }

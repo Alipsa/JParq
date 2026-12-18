@@ -5363,17 +5363,21 @@ public class JParqPreparedStatement implements PreparedStatement {
     if (type == ValueColumnType.TIMESTAMP
         || type == ValueColumnType.STRING && values.stream().allMatch(Objects::isNull)) {
       Schema copy = fullRangeTimestampStorage(IntervalExpressionTypes.copyWithProps(declaration));
-      // The values can carry finer digits than the declaration's storage (for
-      // example a nanosecond default in a window function over a millis
-      // column); keep the declared properties on storage covering the values.
       Schema valueStorage = JdbcTypeMapper.nonNullSchema(inferred);
       int valueDigits = TemporalValueType.fromSchema(valueStorage) == TemporalValueType.UTC_TIMESTAMP
           ? 9
           : IntervalExpressionTypes.logicalPrecision(valueStorage.getLogicalType());
       int declaredDigits = IntervalExpressionTypes.logicalPrecision(copy.getLogicalType());
-      if (declaredDigits < valueDigits) {
-        Schema widened = widenTimestampStorage(copy, valueDigits, declaredDigits);
-        String declaredPrecision = copy.getProp("jparq.temporal.precision");
+      String declaredPrecision = copy.getProp("jparq.temporal.precision");
+      // Storage covers the declared precision, never the values' finer digits:
+      // a value beyond the declared precision truncates when written, and #729
+      // casts window defaults to the value expression's type at evaluation.
+      // The micros floor keeps materialized TIMESTAMP storage at the implicit
+      // six-digit precision (6.1 SR 34); without a declaration the values
+      // choose the storage.
+      int targetDigits = declaredPrecision != null ? Math.max(Integer.parseInt(declaredPrecision), 6) : valueDigits;
+      if (declaredDigits < targetDigits) {
+        Schema widened = widenTimestampStorage(copy, targetDigits, declaredDigits);
         if (declaredPrecision != null && widened.getProp("jparq.temporal.precision") == null) {
           widened.addProp("jparq.temporal.precision", declaredPrecision);
         }
