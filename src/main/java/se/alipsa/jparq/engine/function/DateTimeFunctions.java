@@ -1156,6 +1156,26 @@ public final class DateTimeFunctions {
    *           text (42000), carried by the cause
    */
   public static Object castLiteral(CastExpression cast, Object value) {
+    return castLiteral(cast, value, null);
+  }
+
+  /**
+   * Apply a CAST expression for literals, fixing the fraction digit count of time
+   * character text from the source declaration per ISO/IEC 9075-2 6.13 GR 11 d).
+   *
+   * @param cast
+   *          the cast expression
+   * @param value
+   *          the evaluated inner value
+   * @param timePrecision
+   *          source declared TIME precision, or null for the shortest valid time
+   *          text form
+   * @return the cast result converted to the requested type when possible
+   * @throws IllegalArgumentException
+   *           if the conversion is invalid, carried by the cause as documented
+   *           for {@link #castLiteral(CastExpression, Object)}
+   */
+  public static Object castLiteral(CastExpression cast, Object value, Integer timePrecision) {
     if (cast != null && cast.getColDataType() != null
         && DecimalCasts.isDecimalType(cast.getColDataType().getDataType())) {
       return castToBigDecimal(cast, value);
@@ -1200,12 +1220,14 @@ public final class DateTimeFunctions {
       return NumericCasts.convert(value, target, colType.toString());
     }
     if (FIXED_CHARACTER_TARGETS.contains(normalized)) {
-      return castToString(cast, value);
+      return castToString(cast, value, timePrecision);
     }
     return switch (normalized) {
       case "boolean", "bool" -> BooleanCasts.toBoolean(value);
-      case "varchar", "charactervarying", "nvarchar", "nationalcharactervarying", "string" -> castToString(cast, value);
-      case "text", "clob", "characterlargeobject", "nclob", "nationalcharacterlargeobject" -> characterCastText(value);
+      case "varchar", "charactervarying", "nvarchar", "nationalcharactervarying", "string" ->
+        castToString(cast, value, timePrecision);
+      case "text", "clob", "characterlargeobject", "nclob", "nationalcharacterlargeobject" ->
+        characterCastText(value, timePrecision);
       case "binary", "varbinary", "binaryvarying", "blob", "binarylargeobject" ->
         compileBinaryCast(cast).convert(value);
       default -> unsupportedCastTarget(normalized, dataType, value);
@@ -1371,13 +1393,16 @@ public final class DateTimeFunctions {
    *          character target declaration
    * @param value
    *          source value
+   * @param timePrecision
+   *          source declared TIME precision fixing the fraction digit count of
+   *          time text, or null for the shortest valid form
    * @return converted text, or null for SQL NULL
    * @throws IllegalArgumentException
    *           carrying SQLState 22018 if Boolean text does not fit, or 22001 if
    *           numeric, datetime, or interval text does not fit
    */
-  private static String castToString(CastExpression cast, Object value) {
-    String text = characterCastText(value);
+  private static String castToString(CastExpression cast, Object value, Integer timePrecision) {
+    String text = characterCastText(value, timePrecision);
     if (text == null) {
       return null;
     }
@@ -1412,10 +1437,16 @@ public final class DateTimeFunctions {
    *
    * @param value
    *          source value, possibly null
+   * @param timePrecision
+   *          source declared TIME precision fixing the fraction digit count of
+   *          time text, or null for the shortest valid form
    * @return SQL Boolean spelling or the ordinary character CAST representation
    */
-  private static String characterCastText(Object value) {
-    return value instanceof Boolean bool ? (bool ? "TRUE" : "FALSE") : SqlText.cast(value);
+  private static String characterCastText(Object value, Integer timePrecision) {
+    if (value instanceof Boolean bool) {
+      return bool ? "TRUE" : "FALSE";
+    }
+    return timePrecision == null ? SqlText.cast(value) : SqlText.timeText(value, timePrecision);
   }
 
   /**

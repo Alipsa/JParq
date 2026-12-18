@@ -375,7 +375,9 @@ class TimePrecisionTest {
       try (var statement = connection.createStatement();
           var result = statement.executeQuery("SELECT CAST(t AS VARCHAR) FROM clocks WHERE id = 1")) {
         assertTrue(result.next());
-        assertEquals("10:00:00", result.getString(1));
+        // time-millis declares precision 3, so the cast text pads the zero
+        // fraction to three digits (issue 374, ISO/IEC 9075-2 6.13 GR 11 d)
+        assertEquals("10:00:00.000", result.getString(1));
       }
     }
   }

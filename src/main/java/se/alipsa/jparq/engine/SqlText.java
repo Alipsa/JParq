@@ -5,6 +5,8 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLDataException;
+import java.sql.Time;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
 import java.time.format.DateTimeFormatter;
@@ -14,6 +16,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.StringJoiner;
+import se.alipsa.jparq.engine.function.DateTimeFunctions;
 import se.alipsa.jparq.helper.TemporalInterval;
 
 /**
@@ -36,6 +39,19 @@ public final class SqlText {
    */
   private static final DateTimeFormatter OFFSET_TIME = new DateTimeFormatterBuilder().appendPattern("HH:mm:ss")
       .appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true).appendOffset("+HH:MM", "+00:00").toFormatter(Locale.ROOT);
+
+  /**
+   * SQL time character form without an offset. Seconds are always printed and the
+   * fraction uses the shortest valid literal form, omitted when zero.
+   */
+  private static final DateTimeFormatter TIME_TEXT = new DateTimeFormatterBuilder().appendPattern("HH:mm:ss")
+      .appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true).toFormatter(Locale.ROOT);
+
+  /**
+   * SQL time character forms with an exact fractional digit width, indexed by the
+   * source declared precision.
+   */
+  private static final DateTimeFormatter[] TIME_FORMATTERS = timeFormatters();
 
   /** Prevents utility class instantiation. */
   private SqlText() {
@@ -88,7 +104,60 @@ public final class SqlText {
     if (value instanceof OffsetTime time) {
       return OFFSET_TIME.format(time);
     }
+    if (value instanceof Time time) {
+      return TIME_TEXT.format(DateTimeFunctions.toLocalTime(time));
+    }
+    if (value instanceof LocalTime local) {
+      return TIME_TEXT.format(local);
+    }
     return value == null ? null : value.toString();
+  }
+
+  /**
+   * Renders a wall-clock TIME value as SQL character text with the fractional
+   * digit count of its source declaration. ISO/IEC 9075-2 6.13 GR 11 d) requires
+   * the interpreted precision of the text to equal the precision of the source
+   * type, so a known precision prints exactly that many fraction digits; an
+   * unknown precision, a non-time value, or SQL NULL uses the shortest valid
+   * literal form.
+   *
+   * @param value
+   *          time value, possibly null
+   * @param precision
+   *          source fractional-second digit count, or null when unknown
+   * @return SQL time text, or null for SQL NULL
+   */
+  public static String timeText(Object value, Integer precision) {
+    if (value == null) {
+      return null;
+    }
+    LocalTime local = value instanceof Time time
+        ? DateTimeFunctions.toLocalTime(time)
+        : value instanceof LocalTime wall ? wall : null;
+    if (local == null) {
+      return cast(value);
+    }
+    return precision != null && precision >= 1 && precision <= 9
+        ? TIME_FORMATTERS[precision].format(local)
+        : TIME_TEXT.format(local);
+  }
+
+  /**
+   * Builds immutable exact-width SQL time formatters once for supported
+   * fractional precisions.
+   *
+   * @return formatters indexed by fractional-second digit count
+   */
+  private static DateTimeFormatter[] timeFormatters() {
+    DateTimeFormatter[] formatters = new DateTimeFormatter[10];
+    for (int digits = 0; digits < formatters.length; digits++) {
+      var builder = new DateTimeFormatterBuilder().appendPattern("HH:mm:ss");
+      if (digits > 0) {
+        builder.appendFraction(ChronoField.NANO_OF_SECOND, digits, digits, true);
+      }
+      formatters[digits] = builder.toFormatter(Locale.ROOT);
+    }
+    return formatters;
   }
 
   /**

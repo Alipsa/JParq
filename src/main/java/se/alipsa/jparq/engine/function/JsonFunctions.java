@@ -16,8 +16,6 @@ import java.time.OffsetDateTime;
 import java.time.OffsetTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
-import java.time.format.DateTimeFormatterBuilder;
-import java.time.temporal.ChronoField;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
@@ -49,7 +47,6 @@ import se.alipsa.jparq.helper.TemporalValueType;
 public final class JsonFunctions {
 
   private static final ObjectMapper MAPPER = new ObjectMapper();
-  private static final DateTimeFormatter[] TIME_FORMATTERS = timeFormatters();
 
   private static final long MAX_ARRAY_LITERAL = Integer.MAX_VALUE + 1L;
   private static final String LAST_INDEX = "last";
@@ -883,25 +880,8 @@ public final class JsonFunctions {
             : schema.getLogicalType() instanceof LogicalTypes.TimeMillis
                 ? 3
                 : schema.getLogicalType() instanceof LogicalTypes.TimeMicros ? 6 : -1;
-    DateTimeFormatter formatter = precision < 0 ? DateTimeFormatter.ISO_LOCAL_TIME : TIME_FORMATTERS[precision];
-    return MAPPER.getNodeFactory().textNode(formatter.format(time));
-  }
-
-  /**
-   * Builds immutable TIME formatters once for supported SQL precisions.
-   *
-   * @return formatters indexed by fractional-second precision
-   */
-  private static DateTimeFormatter[] timeFormatters() {
-    DateTimeFormatter[] formatters = new DateTimeFormatter[10];
-    for (int digits = 0; digits < formatters.length; digits++) {
-      var builder = new DateTimeFormatterBuilder().appendPattern("HH:mm:ss");
-      if (digits > 0) {
-        builder.appendFraction(ChronoField.NANO_OF_SECOND, digits, digits, true);
-      }
-      formatters[digits] = builder.toFormatter();
-    }
-    return formatters;
+    return MAPPER.getNodeFactory()
+        .textNode(precision < 0 ? DateTimeFormatter.ISO_LOCAL_TIME.format(time) : SqlText.timeText(time, precision));
   }
 
   /**
