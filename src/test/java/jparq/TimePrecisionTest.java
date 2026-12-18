@@ -924,16 +924,19 @@ class TimePrecisionTest {
   }
 
   /**
-   * TIMESTAMP columns without a source schema choose their storage from the
-   * materialized values, so sub-microsecond digits in window defaults survive
-   * materialization instead of being truncated to the micros fallback.
+   * TIMESTAMP columns choose their storage to cover the materialized values, so
+   * sub-microsecond digits in window defaults survive materialization instead of
+   * being truncated to the micros fallback. The value expression is declared
+   * TIMESTAMP(9), so keeping every digit is standard behavior (ISO/IEC 9075-2
+   * 6.10 SR 7j).
    *
    * @throws Exception
    *           if a query fails
    */
   @Test
   void subMicrosecondWindowDefaultsSurviveMaterialization() throws Exception {
-    String window = "LAG(tm, 1, TIMESTAMP '2000-01-01 00:00:00.123456789') OVER (ORDER BY id) AS x FROM precision";
+    String window = "LAG(CAST(tm AS TIMESTAMP(9)), 1, TIMESTAMP '2000-01-01 00:00:00.123456789') "
+        + "OVER (ORDER BY id) AS x FROM precision";
     try (var connection = connection(true, true); var statement = connection.createStatement()) {
       for (String sql : List.of("SELECT x FROM (SELECT " + window + ") d",
           "WITH c AS (SELECT " + window + ") SELECT x FROM c")) {

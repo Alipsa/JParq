@@ -568,6 +568,30 @@ public final class IntervalExpressionTypes {
   }
 
   /**
+   * Resolves one arithmetic operand's fractional-second digits, keeping the two
+   * arithmetic precision paths consistent: interval operands contribute their
+   * declared precision through {@link IntervalType#precision(Schema)}, the same
+   * declaration the datetime/interval arithmetic result folds in, while datetime
+   * operands resolve from their own expression.
+   *
+   * @param operand
+   *          arithmetic operand
+   * @param columns
+   *          input declarations
+   * @param subqueries
+   *          independently scoped scalar declarations
+   * @return fractional-second digits
+   */
+  private static int operandPrecision(Expression operand, Function<Column, Schema> columns,
+      Function<Select, Schema> subqueries) {
+    Schema interval = resolve(operand, columns, subqueries);
+    if (interval != null) {
+      return IntervalType.precision(JdbcTypeMapper.nonNullSchema(interval));
+    }
+    return temporalPrecision(operand, columns, subqueries);
+  }
+
+  /**
    * Resolves conditional, aggregate, window, and scalar datetime operands.
    *
    * @param value
@@ -645,8 +669,8 @@ public final class IntervalExpressionTypes {
       // Datetime arithmetic takes the greater operand precision (ISO/IEC 9075-2
       // 6.31 SR 5b); the literal-fraction fallback below cannot see operands.
       BinaryExpression arithmetic = (BinaryExpression) value;
-      return Math.max(temporalPrecision(arithmetic.getLeftExpression(), columns, subqueries),
-          temporalPrecision(arithmetic.getRightExpression(), columns, subqueries));
+      return Math.max(operandPrecision(arithmetic.getLeftExpression(), columns, subqueries),
+          operandPrecision(arithmetic.getRightExpression(), columns, subqueries));
     }
     Schema schema = compositeTemporal(value, columns, subqueries);
     if (schema == null) {

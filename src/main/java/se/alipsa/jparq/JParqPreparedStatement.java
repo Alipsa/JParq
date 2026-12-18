@@ -4571,26 +4571,34 @@ public class JParqPreparedStatement implements PreparedStatement {
             return new SubqueryTableData(data.schema(), List.copyOf(data.rows()));
           }
         }
-        // Read the values before choosing the schema: timestamp storage is
-        // selected to cover the values' fractional digits.
-        List<List<Object>> rawValues = new ArrayList<>();
-        while (rs.next()) {
-          List<Object> values = new ArrayList<>(columnCount);
-          for (int i = 1; i <= columnCount; i++) {
-            values.add(materializedValue(rs, i));
-          }
-          rawValues.add(values);
+        // Buffer the values only when a timestamp column needs them to choose
+        // storage fine enough to keep every fractional digit.
+        boolean valueAwareTimestamps = false;
+        for (int i = 1; i <= columnCount; i++) {
+          valueAwareTimestamps |= meta.getColumnType(i) == Types.TIMESTAMP;
         }
-        schemaToUse = buildSubquerySchema(meta, ref, fieldNames, valueSchemas, declaredSource, rawValues);
-        List<GenericRecord> rows = new ArrayList<>(rawValues.size());
-        for (List<Object> values : rawValues) {
-          GenericData.Record record = new GenericData.Record(schemaToUse);
-          for (int i = 1; i <= columnCount; i++) {
-            record.put(fieldNames.get(i - 1), toAvroValue(values.get(i - 1), valueSchemas.get(i - 1)));
+        if (valueAwareTimestamps) {
+          List<List<Object>> rawValues = new ArrayList<>();
+          while (rs.next()) {
+            List<Object> values = new ArrayList<>(columnCount);
+            for (int i = 1; i <= columnCount; i++) {
+              values.add(materializedValue(rs, i));
+            }
+            rawValues.add(values);
           }
-          rows.add(record);
+          schemaToUse = buildSubquerySchema(meta, ref, fieldNames, valueSchemas, declaredSource, rawValues);
+          List<GenericRecord> rows = new ArrayList<>(rawValues.size());
+          for (int i = 0; i < rawValues.size(); i++) {
+            List<Object> values = rawValues.set(i, null);
+            GenericData.Record record = new GenericData.Record(schemaToUse);
+            for (int column = 1; column <= columnCount; column++) {
+              record.put(fieldNames.get(column - 1), toAvroValue(values.get(column - 1), valueSchemas.get(column - 1)));
+            }
+            rows.add(record);
+          }
+          return new SubqueryTableData(schemaToUse, List.copyOf(rows));
         }
-        return new SubqueryTableData(schemaToUse, List.copyOf(rows));
+        schemaToUse = buildSubquerySchema(meta, ref, fieldNames, valueSchemas, declaredSource, List.of());
       } else if (fieldNames.size() != columnCount || valueSchemas.size() != columnCount) {
         throw new SQLException("LATERAL subquery column count mismatch");
       }
@@ -4879,7 +4887,9 @@ public class JParqPreparedStatement implements PreparedStatement {
     // and JSON resolutions see the intended precision.
     if (implied < digits || base.getProp("jparq.temporal.precision") == null) {
       Schema copy = widenTimestampStorage(base, digits, implied);
-      copy.addProp("jparq.temporal.precision", precision);
+      if (copy.getProp("jparq.temporal.precision") == null) {
+        copy.addProp("jparq.temporal.precision", precision);
+      }
       return copy;
     }
     return valueSchema;
@@ -4969,7 +4979,9 @@ public class JParqPreparedStatement implements PreparedStatement {
       Schema widened = digits > 6
           ? TemporalValueType.UTC_TIMESTAMP.schema()
           : LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
-      copyStorageProps(base, widened);
+      // The precision declaration is excluded: callers re-declare it, and
+      // Avro refuses to overwrite an existing property with a different value.
+      copyStorageProps(base, widened, "jparq.temporal.precision");
       return widened;
     }
     return IntervalExpressionTypes.copyWithProps(base);
@@ -5011,8 +5023,23 @@ public class JParqPreparedStatement implements PreparedStatement {
    *          schema receiving the properties
    */
   private static void copyStorageProps(Schema source, Schema target) {
+    copyStorageProps(source, target, null);
+  }
+
+  /**
+   * Copies a storage schema's properties except those describing the storage
+   * representation itself and one additional excluded property.
+   *
+   * @param source
+   *          schema whose properties are copied
+   * @param target
+   *          schema receiving the properties
+   * @param excluded
+   *          property name to skip, or null to copy every representation property
+   */
+  private static void copyStorageProps(Schema source, Schema target, String excluded) {
     source.getObjectProps().forEach((name, value) -> {
-      if (!"logicalType".equals(name) && !"jparq.temporalType".equals(name)) {
+      if (!"logicalType".equals(name) && !"jparq.temporalType".equals(name) && !name.equals(excluded)) {
         target.addProp(name, value);
       }
     });
@@ -5435,7 +5462,15 @@ public class JParqPreparedStatement implements PreparedStatement {
           ? 9
           : IntervalExpressionTypes.logicalPrecision(valueStorage.getLogicalType());
       int declaredDigits = IntervalExpressionTypes.logicalPrecision(copy.getLogicalType());
-      return declaredDigits < valueDigits ? widenTimestampStorage(copy, valueDigits, declaredDigits) : copy;
+      if (declaredDigits < valueDigits) {
+        Schema widened = widenTimestampStorage(copy, valueDigits, declaredDigits);
+        String declaredPrecision = copy.getProp("jparq.temporal.precision");
+        if (declaredPrecision != null && widened.getProp("jparq.temporal.precision") == null) {
+          widened.addProp("jparq.temporal.precision", declaredPrecision);
+        }
+        return widened;
+      }
+      return copy;
     }
     return inferred;
   }
