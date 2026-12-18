@@ -963,7 +963,9 @@ class TimePrecisionTest {
    * 9075-2 6.1 SR 34's implicit six-digit precision), which for the TIMESTAMP(6)
    * value expression coincides with its declared precision, so the default keeps
    * six digits (6.10 SR 7j v makes the LAG result the value expression's type).
-   * Casting the default at evaluation is tracked in #729.
+   * The local-timestamp expression widens to microsecond storage under the same
+   * rule, keeping the UTC and local materialization consistent. Casting the
+   * default at evaluation is tracked in #729.
    *
    * @throws Exception
    *           if a query fails
@@ -971,7 +973,9 @@ class TimePrecisionTest {
   @Test
   void windowDefaultBeyondDeclaredPrecisionTruncatesWhenMaterialized() throws Exception {
     List<String> windows = List.of("LAG(tu, 1, TIMESTAMP '2000-01-01 00:00:00.123456789')",
-        "LAG(tu + INTERVAL '0' SECOND, 1, TIMESTAMP '2000-01-01 00:00:00.123456789')");
+        "LAG(tu + INTERVAL '0' SECOND, 1, TIMESTAMP '2000-01-01 00:00:00.123456789')",
+        "LAG(tm + INTERVAL '0' SECOND, 1, TIMESTAMP '2000-01-01 00:00:00.123456789')",
+        "LAG(lm + INTERVAL '0' SECOND, 1, TIMESTAMP '2000-01-01 00:00:00.123456789')");
     try (var connection = connection(true, true); var statement = connection.createStatement()) {
       for (String window : windows) {
         String select = window + " OVER (ORDER BY id) AS x FROM precision";
@@ -985,7 +989,11 @@ class TimePrecisionTest {
           }
           assertEquals(2, values.size(), sql);
           assertEquals(Timestamp.valueOf("2000-01-01 00:00:00.123456"), values.get(0), sql);
-          assertEquals(Timestamp.valueOf("2024-01-01 10:00:00.123456"), values.get(1), sql);
+          // The second row keeps the source column's stored digits: the micros
+          // column keeps six, the millis columns three.
+          assertEquals(
+              Timestamp.valueOf(window.contains("(tu") ? "2024-01-01 10:00:00.123456" : "2024-01-01 10:00:00.123"),
+              values.get(1), sql);
         }
       }
     }
@@ -1026,8 +1034,8 @@ class TimePrecisionTest {
    * Datetime plus interval arithmetic declares the greater operand precision
    * (ISO/IEC 9075-2 6.31 SR 5b), so the microsecond digit of lm + INTERVAL
    * '0.000001' SECOND survives window materialization: the local-timestamp
-   * declaration materializes losslessly, mirroring the source mapping in
-   * columnSchema, and keeps the wall-clock value exact.
+   * declaration widens to microsecond storage, keeping the wall-clock value exact
+   * at the declared precision.
    *
    * @throws Exception
    *           if a query fails

@@ -4888,10 +4888,12 @@ public class JParqPreparedStatement implements PreparedStatement {
   }
 
   /**
-   * Widens a coarser UTC timestamp logical type when a declared fractional
-   * precision exceeds what its epoch units can represent. Precisions 7 through 9
-   * use the lossless UTC timestamp representation rather than 64-bit epoch
-   * nanoseconds, whose range is limited to 1677 through 2262.
+   * Widens a coarser UTC or local timestamp logical type when a declared
+   * fractional precision exceeds what its epoch units can represent. Millisecond
+   * storage widens to the matching microsecond storage at six digits or fewer;
+   * precisions 7 through 9 use the lossless UTC or local timestamp representation
+   * rather than 64-bit epoch nanoseconds, whose range is limited to 1677 through
+   * 2262.
    *
    * @param base
    *          metadata-derived value schema
@@ -4903,10 +4905,14 @@ public class JParqPreparedStatement implements PreparedStatement {
    */
   private static Schema widenTimestampStorage(Schema base, int digits, int implied) {
     String logicalName = base.getProp("logicalType");
-    if (implied < digits && ("timestamp-millis".equals(logicalName) || "timestamp-micros".equals(logicalName))) {
+    boolean utc = "timestamp-millis".equals(logicalName) || "timestamp-micros".equals(logicalName);
+    boolean local = "local-timestamp-millis".equals(logicalName) || "local-timestamp-micros".equals(logicalName);
+    if (implied < digits && (utc || local)) {
       Schema widened = digits > 6
-          ? TemporalValueType.UTC_TIMESTAMP.schema()
-          : LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
+          ? (utc ? TemporalValueType.UTC_TIMESTAMP.schema() : TemporalValueType.JDBC_LOCAL_TIMESTAMP.schema())
+          : (utc
+              ? LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG))
+              : LogicalTypes.localTimestampMicros().addToSchema(Schema.create(Schema.Type.LONG)));
       // The precision declaration is excluded: callers re-declare it, and
       // Avro refuses to overwrite an existing property with a different value.
       copyStorageProps(base, widened, "jparq.temporal.precision");
@@ -5363,15 +5369,6 @@ public class JParqPreparedStatement implements PreparedStatement {
     if (type == ValueColumnType.TIMESTAMP
         || type == ValueColumnType.STRING && values.stream().allMatch(Objects::isNull)) {
       Schema copy = fullRangeTimestampStorage(IntervalExpressionTypes.copyWithProps(declaration));
-      Schema declaredStorage = JdbcTypeMapper.nonNullSchema(copy);
-      if (declaredStorage != null && AvroCoercions.isLocalTimestamp(declaredStorage)) {
-        // Mirror columnSchema for local-timestamp declarations: the lossless
-        // local representation keeps wall-clock values exact, and widening
-        // only recognizes UTC epoch names (6.31 SR 5b digits must survive).
-        Schema local = TemporalValueType.JDBC_LOCAL_TIMESTAMP.schema();
-        copyStorageProps(declaredStorage, local);
-        copy = local;
-      }
       Schema valueStorage = JdbcTypeMapper.nonNullSchema(inferred);
       int valueDigits = TemporalValueType.fromSchema(valueStorage) == TemporalValueType.UTC_TIMESTAMP
           ? 9
