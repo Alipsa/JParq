@@ -924,11 +924,10 @@ class TimePrecisionTest {
   }
 
   /**
-   * TIMESTAMP columns choose their storage to cover the materialized values, so
-   * sub-microsecond digits in window defaults survive materialization instead of
-   * being truncated to the micros fallback. The value expression is declared
-   * TIMESTAMP(9), so keeping every digit is standard behavior (ISO/IEC 9075-2
-   * 6.10 SR 7j).
+   * A window default whose digits fit the value expression's declared
+   * TIMESTAMP(9) precision survives materialization: the declared precision
+   * selects lossless storage (ISO/IEC 9075-2 6.10 SR 7j), so every digit of the
+   * default is kept instead of truncated to the micros fallback.
    *
    * @throws Exception
    *           if a query fails
@@ -949,6 +948,35 @@ class TimePrecisionTest {
         assertEquals(2, nanos.size(), sql);
         assertTrue(nanos.contains(123456789), sql);
         assertTrue(nanos.contains(123000000), sql);
+      }
+    }
+  }
+
+  /**
+   * A window default carrying more fractional digits than the value expression's
+   * declared precision is truncated to that precision when materialized: per
+   * ISO/IEC 9075-2 6.10 SR 7j v the LAG result type is the value expression's
+   * type, so the TIMESTAMP(6) column's default keeps six digits. The direct query
+   * leaving the default uncast is tracked in #729.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void windowDefaultBeyondDeclaredPrecisionTruncatesWhenMaterialized() throws Exception {
+    String window = "LAG(tu, 1, TIMESTAMP '2000-01-01 00:00:00.123456789') OVER (ORDER BY id) AS x FROM precision";
+    try (var connection = connection(true, true); var statement = connection.createStatement()) {
+      for (String sql : List.of("SELECT x FROM (SELECT " + window + ") d",
+          "WITH c AS (SELECT " + window + ") SELECT x FROM c")) {
+        List<Timestamp> values = new ArrayList<>();
+        try (var result = statement.executeQuery(sql)) {
+          while (result.next()) {
+            values.add(result.getTimestamp(1));
+          }
+        }
+        assertEquals(2, values.size(), sql);
+        assertEquals(Timestamp.valueOf("2000-01-01 00:00:00.123456"), values.get(0), sql);
+        assertEquals(Timestamp.valueOf("2024-01-01 10:00:00.123456"), values.get(1), sql);
       }
     }
   }

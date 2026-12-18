@@ -4571,34 +4571,7 @@ public class JParqPreparedStatement implements PreparedStatement {
             return new SubqueryTableData(data.schema(), List.copyOf(data.rows()));
           }
         }
-        // Buffer the values only when a timestamp column needs them to choose
-        // storage fine enough to keep every fractional digit.
-        boolean valueAwareTimestamps = false;
-        for (int i = 1; i <= columnCount; i++) {
-          valueAwareTimestamps |= meta.getColumnType(i) == Types.TIMESTAMP;
-        }
-        if (valueAwareTimestamps) {
-          List<List<Object>> rawValues = new ArrayList<>();
-          while (rs.next()) {
-            List<Object> values = new ArrayList<>(columnCount);
-            for (int i = 1; i <= columnCount; i++) {
-              values.add(materializedValue(rs, i));
-            }
-            rawValues.add(values);
-          }
-          schemaToUse = buildSubquerySchema(meta, ref, fieldNames, valueSchemas, declaredSource, rawValues);
-          List<GenericRecord> rows = new ArrayList<>(rawValues.size());
-          for (int i = 0; i < rawValues.size(); i++) {
-            List<Object> values = rawValues.set(i, null);
-            GenericData.Record record = new GenericData.Record(schemaToUse);
-            for (int column = 1; column <= columnCount; column++) {
-              record.put(fieldNames.get(column - 1), toAvroValue(values.get(column - 1), valueSchemas.get(column - 1)));
-            }
-            rows.add(record);
-          }
-          return new SubqueryTableData(schemaToUse, List.copyOf(rows));
-        }
-        schemaToUse = buildSubquerySchema(meta, ref, fieldNames, valueSchemas, declaredSource, List.of());
+        schemaToUse = buildSubquerySchema(meta, ref, fieldNames, valueSchemas, declaredSource);
       } else if (fieldNames.size() != columnCount || valueSchemas.size() != columnCount) {
         throw new SQLException("LATERAL subquery column count mismatch");
       }
@@ -4915,51 +4888,6 @@ public class JParqPreparedStatement implements PreparedStatement {
   }
 
   /**
-   * Collects one column's materialized values in row order.
-   *
-   * @param rawRows
-   *          materialized rows
-   * @param column
-   *          one-based column index
-   * @return the column's values
-   */
-  private static List<Object> columnValues(List<List<Object>> rawRows, int column) {
-    List<Object> values = new ArrayList<>(rawRows.size());
-    for (List<Object> row : rawRows) {
-      values.add(row.get(column - 1));
-    }
-    return values;
-  }
-
-  /**
-   * Widens epoch millis or micros timestamp storage to the lossless UTC
-   * representation when the materialized values carry sub-microsecond digits that
-   * storage would truncate. Values are inspected only when present, so
-   * schema-only callers keep their metadata-driven choice.
-   *
-   * @param chosen
-   *          schema selected from metadata and declarations
-   * @param values
-   *          materialized column values, possibly empty
-   * @return storage covering the values' fractional digits, or the chosen schema
-   *         when it already covers them
-   */
-  private static Schema storageCoveringValues(Schema chosen, List<Object> values) {
-    Schema base = JdbcTypeMapper.nonNullSchema(chosen);
-    if (base == null || values.isEmpty() || values.stream()
-        .noneMatch(value -> value instanceof Timestamp timestamp && timestamp.getNanos() % 1_000 != 0)) {
-      return chosen;
-    }
-    LogicalType logical = base.getLogicalType();
-    if (logical instanceof LogicalTypes.TimestampMillis || logical instanceof LogicalTypes.TimestampMicros) {
-      Schema widened = TemporalValueType.UTC_TIMESTAMP.schema();
-      copyStorageProps(base, widened);
-      return widened;
-    }
-    return chosen;
-  }
-
-  /**
    * Widens a coarser UTC timestamp logical type when a declared fractional
    * precision exceeds what its epoch units can represent. Precisions 7 through 9
    * use the lossless UTC timestamp representation rather than 64-bit epoch
@@ -5059,15 +4987,12 @@ public class JParqPreparedStatement implements PreparedStatement {
    *          receives the non-null value schemas in projection order
    * @param declaredSource
    *          producing statement, or null when its declarations are unknown
-   * @param rawRows
-   *          materialized subquery rows, empty when the values are not yet read
    * @return record schema for the materialized derived table
    * @throws SQLException
    *           if column metadata cannot be accessed
    */
   private Schema buildSubquerySchema(ResultSetMetaData meta, SqlParser.TableReference ref, List<String> fieldNames,
-      List<Schema> valueSchemas, JParqPreparedStatement declaredSource, List<List<Object>> rawRows)
-      throws SQLException {
+      List<Schema> valueSchemas, JParqPreparedStatement declaredSource) throws SQLException {
     String recordName = derivedRecordName(ref);
     int columnCount = meta.getColumnCount();
     List<Field> fields = new ArrayList<>(columnCount);
@@ -5090,15 +5015,7 @@ public class JParqPreparedStatement implements PreparedStatement {
           valueSchema = inferredColumnSchema(columnType, List.of(), declared);
         }
       }
-      if (columnType == Types.TIMESTAMP) {
-        // The values can carry finer fractional digits than the metadata
-        // storage (for example a nanosecond window default over a millis
-        // column), so the storage must cover the values to stay lossless.
-        Schema chosen = storageCoveringValues(columnSchema(meta, i), columnValues(rawRows, i));
-        valueSchema = declaredSource != null
-            ? withDeclaredPrecision(chosen, sourceColumnSchema(meta, i), declared)
-            : chosen;
-      } else if (declaredSource != null && columnType == Types.TIME) {
+      if (declaredSource != null && (columnType == Types.TIME || columnType == Types.TIMESTAMP)) {
         valueSchema = withDeclaredPrecision(valueSchema, sourceColumnSchema(meta, i), declared);
       }
       String alias = ref == null || ref.columnAliases().isEmpty() ? null : ref.columnAliases().get(i - 1);
@@ -5388,15 +5305,7 @@ public class JParqPreparedStatement implements PreparedStatement {
         valueSchema = inferredColumnSchema(columnType, values, declared);
       } else if (columnType == Types.OTHER && requiresValueInference(meta, i) && declared != null) {
         valueSchema = inferredColumnSchema(columnType, List.of(), declared);
-      } else if (columnType == Types.TIMESTAMP) {
-        // The values can carry finer fractional digits than the metadata
-        // storage (for example a nanosecond window default over a millis
-        // column), so the storage must cover the values to stay lossless.
-        Schema chosen = storageCoveringValues(columnSchema(meta, i), columnValues(rawRows, i));
-        valueSchema = declaredSource != null
-            ? withDeclaredPrecision(chosen, sourceColumnSchema(meta, i), declared)
-            : chosen;
-      } else if (declaredSource != null && columnType == Types.TIME) {
+      } else if (declaredSource != null && (columnType == Types.TIME || columnType == Types.TIMESTAMP)) {
         valueSchema = withDeclaredPrecision(columnSchema(meta, i), sourceColumnSchema(meta, i), declared);
       } else {
         valueSchema = columnSchema(meta, i);
@@ -6122,9 +6031,7 @@ public class JParqPreparedStatement implements PreparedStatement {
     List<Schema> valueSchemas = new ArrayList<>(meta.getColumnCount());
     boolean inferTypes = false;
     for (int i = 1; i <= meta.getColumnCount(); i++) {
-      // Timestamp columns buffer their rows so the values can select storage
-      // fine enough to keep every fractional digit.
-      inferTypes |= requiresValueInference(meta, i) || meta.getColumnType(i) == Types.TIMESTAMP;
+      inferTypes |= requiresValueInference(meta, i);
     }
     List<List<Object>> rawRows = new ArrayList<>();
     Schema schema = inferTypes
