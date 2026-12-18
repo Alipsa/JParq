@@ -822,7 +822,10 @@ public final class JsonFunctions {
     if (value instanceof Number number && effective.getLogicalType() instanceof LogicalTypes.TimeMicros) {
       return timeNode(LocalTime.ofNanoOfDay(number.longValue() * 1_000L), effective);
     }
-    if (value instanceof LocalDateTime || value instanceof OffsetDateTime || value instanceof OffsetTime) {
+    if (value instanceof OffsetTime time) {
+      return offsetTimeNode(time, effective);
+    }
+    if (value instanceof LocalDateTime || value instanceof OffsetDateTime) {
       return toNode(value);
     }
     TemporalValueType temporal = TemporalValueType.fromSchema(effective);
@@ -882,6 +885,25 @@ public final class JsonFunctions {
                 : schema.getLogicalType() instanceof LogicalTypes.TimeMicros ? 6 : -1;
     return MAPPER.getNodeFactory()
         .textNode(precision < 0 ? DateTimeFormatter.ISO_LOCAL_TIME.format(time) : SqlText.timeText(time, precision));
+  }
+
+  /**
+   * Formats TIME WITH TIME ZONE as JSON text: a declared precision gives the same
+   * SQL fractional width as the character cast, while an unknown precision keeps
+   * the ISO form.
+   *
+   * @param time
+   *          offset time value
+   * @param schema
+   *          value declaration
+   * @return JSON text node
+   */
+  private static JsonNode offsetTimeNode(OffsetTime time, Schema schema) {
+    String declared = schema.getProp("jparq.temporal.precision");
+    return MAPPER.getNodeFactory()
+        .textNode(declared == null
+            ? DateTimeFormatter.ISO_OFFSET_TIME.format(time)
+            : SqlText.timeText(time, Integer.parseInt(declared)));
   }
 
   /**

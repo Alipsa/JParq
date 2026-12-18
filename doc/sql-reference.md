@@ -348,7 +348,9 @@ SQL:2016–2023.
   `[["{\"a\":1}"]]`.
 - Direct constructor arguments keep the heuristic that embeds JSON-looking text as JSON.
 - Temporal values become ISO-8601 JSON strings. TIME includes seconds; explicit SQL fractional precision
-  retains trailing zeros (for example, `TIME '01:02:03.120'` becomes `"01:02:03.120"`).
+  retains trailing zeros (for example, `TIME '01:02:03.120'` becomes `"01:02:03.120"`). TIME WITH TIME ZONE
+  values print their cast or storage declaration's precision the same way the character text does; a value
+  without a precision declaration keeps the ISO offset form.
   UTC-adjusted timestamps use UTC with a `Z` suffix, and local timestamps retain their wall-clock fields without
   a zone suffix, including literals, casts, arithmetic, subqueries, and materialized local columns.
   For example, a UTC-adjusted timestamp of 1,700,000,000,000 epoch milliseconds becomes
@@ -954,9 +956,11 @@ intended, such as `CAST(end_ts - start_ts AS VARCHAR)`. NULL operands still prod
 - Stored `TIME` columns report JDBC `TIME` metadata and return `java.sql.Time` from `getObject()` and `getTime()`.
 - `CAST(t AS VARCHAR)` renders the source's declared precision: a stored `time-millis` value of 10:00:00.500 casts
   to `10:00:00.500`, `time-micros` to six digits, and a zero fraction pads to the declared precision
-  (`10:00:00.000`), per ISO/IEC 9075-2 §6.13 GR 11 d. A `TIME(p) WITH TIME ZONE` cast prints the same width
-  followed by its offset. JDBC `getString` keeps the shortest valid literal form (`10:00:00.5`) because JDBC does
-  not define the text format.
+  (`10:00:00.000`), per ISO/IEC 9075-2 §6.13 GR 11 d. A `TIME(p) WITH TIME ZONE` value prints the same width
+  followed by its offset, whether it reaches the cast directly or through a derived column, common table
+  expression, conditional branch, aggregate, or window expression whose declaration carries the precision; a
+  stored offset column or `CURRENT_TIME` keeps the shortest valid form. JDBC `getString` keeps the shortest valid
+  literal form (`10:00:00.5`) because JDBC does not define the text format.
 - Stored `TIME` values outside the half-open range 00:00:00 to 24:00:00 raise `SQLDataException` with SQLState
   `22008`. Rows excluded by a pushed-down `TIME` predicate are pruned before decoding and are therefore not
   validated; see [predicate pushdown](parquet-and-hugging-face.md#predicate-pushdown).

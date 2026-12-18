@@ -722,10 +722,12 @@ public final class ValueExpressionEvaluator {
   }
 
   /**
-   * Resolves the source declared precision of TIME WITH TIME ZONE character text.
-   * The offset evaluation path truncates the value to the declared precision of
-   * its source cast, zero when the cast declares none, so a cast source fixes the
-   * digit count; any other source keeps the shortest valid literal form.
+   * Resolves the source declared precision of TIME WITH TIME ZONE character text
+   * from the operand's declared schema, the same way the wall-clock path resolves
+   * it. Offset cast declarations record their precision, zero when the cast
+   * declares none because the evaluation path truncates the value to whole
+   * seconds; a declaration without precision, such as a stored offset column or
+   * CURRENT_TIME, keeps the shortest valid literal form.
    *
    * @param cast
    *          character CAST whose operand produced the offset time value
@@ -733,13 +735,12 @@ public final class ValueExpressionEvaluator {
    *         form
    */
   private Integer offsetTimeTextPrecision(CastExpression cast) {
-    Expression source = ExpressionEvaluator.unwrapParenthesis(cast.getLeftExpression());
-    if (!(source instanceof CastExpression inner) || inner.getColDataType() == null || !"timewithtimezone"
-        .equals(ScalarExpressionSchemas.normalizeTypeName(inner.getColDataType().getDataType()))) {
+    Schema source = valueSchema(cast.getLeftExpression());
+    if (source == null || JdbcTypeMapper.mapSchemaToJdbcType(source) != Types.TIME_WITH_TIMEZONE) {
       return null;
     }
-    Integer precision = DateTimeFunctions.castDeclaredPrecision(inner);
-    return precision == null ? 0 : precision;
+    String declared = source.getProp("jparq.temporal.precision");
+    return declared == null ? null : Integer.parseInt(declared);
   }
 
   /**

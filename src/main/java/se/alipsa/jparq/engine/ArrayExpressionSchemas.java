@@ -240,7 +240,7 @@ public final class ArrayExpressionSchemas {
       }
       Schema declared = nonnumericSchema(cast.getColDataType().getDataType());
       if (declared != null) {
-        return declared;
+        return ScalarExpressionSchemas.offsetCastPrecision(cast, declared);
       }
     }
     if (expression instanceof DateTimeLiteralExpression literal) {
@@ -467,7 +467,8 @@ public final class ArrayExpressionSchemas {
         && (rightType == Types.TIMESTAMP || rightType == Types.TIMESTAMP_WITH_TIMEZONE) && leftType != rightType) {
       return TemporalValueType.OFFSET_TIMESTAMP.schema();
     }
-    if (leftType == Types.TIME && rightType == Types.TIME) {
+    if ((leftType == Types.TIME && rightType == Types.TIME)
+        || (leftType == Types.TIME_WITH_TIMEZONE && rightType == Types.TIME_WITH_TIMEZONE)) {
       // Keep the widest fractional-second precision so every combined row
       // serializes with the same width.
       return IntervalExpressionTypes.commonTemporal(left, right);

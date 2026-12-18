@@ -242,6 +242,107 @@ class TimeTextFormatTest {
   }
 
   /**
+   * TIME WITH TIME ZONE precision resolves from the operand's declared schema
+   * rather than the expression shape, so derived tables, common table
+   * expressions, conditionals, aggregates, window functions, and set operations
+   * deliver the same digit counts as a direct cast. The session offset varies
+   * with the machine zone, so only the fraction width is asserted.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void offsetTimeTextResolvesPrecisionThroughNestedRoutes(boolean predicate, boolean projection) throws Exception {
+    try (var connection = connection(predicate, projection); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery(
+          "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT CAST(TIME '12:00:00.5' AS TIME(3) WITH TIME ZONE) AS x) d")) {
+        assertTrue(result.next());
+        assertTrue(offsetText(result.getString(1), "12:00:00.500"), result.getString(1));
+      }
+      try (var result = statement.executeQuery("WITH c AS (SELECT CAST(TIME '12:00:00' AS TIME(3) WITH TIME ZONE) AS x)"
+          + " SELECT CAST(x AS VARCHAR(40)) FROM c")) {
+        assertTrue(result.next());
+        assertTrue(offsetText(result.getString(1), "12:00:00.000"), result.getString(1));
+      }
+      try (var result = statement.executeQuery(
+          "SELECT CAST(CASE WHEN id = 1 THEN CAST(TIME '12:00:00' AS TIME(3) WITH TIME ZONE) END AS VARCHAR(40)),"
+              + " CAST(COALESCE(CAST(TIME '12:00:00' AS TIME(3) WITH TIME ZONE),"
+              + " CAST(TIME '12:00:01' AS TIME(3) WITH TIME ZONE)) AS VARCHAR(40))" + " FROM clocks WHERE id = 1")) {
+        assertTrue(result.next());
+        assertTrue(offsetText(result.getString(1), "12:00:00.000"), result.getString(1));
+        assertTrue(offsetText(result.getString(2), "12:00:00.000"), result.getString(2));
+      }
+      try (var result = statement
+          .executeQuery("SELECT CAST(MAX(CAST(t AS TIME(3) WITH TIME ZONE)) AS VARCHAR(40)) FROM clocks")) {
+        assertTrue(result.next());
+        assertTrue(offsetText(result.getString(1), "10:00:00.500"), result.getString(1));
+      }
+      try (var result = statement.executeQuery(
+          "SELECT CAST(LAG(CAST(t AS TIME(3) WITH TIME ZONE)) OVER (ORDER BY id) AS VARCHAR(40)) FROM clocks"
+              + " ORDER BY id")) {
+        assertTrue(result.next());
+        assertNull(result.getString(1));
+        assertTrue(result.next());
+        assertTrue(offsetText(result.getString(1), "10:00:00.000"), result.getString(1));
+        assertTrue(result.next());
+        assertTrue(offsetText(result.getString(1), "10:00:00.500"), result.getString(1));
+      }
+      try (var result = statement.executeQuery(
+          "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT CAST(TIME '12:00:00.5' AS TIME(3) WITH TIME ZONE) AS x"
+              + " UNION ALL SELECT CAST(TIME '12:00:01' AS TIME(3) WITH TIME ZONE) AS x) d ORDER BY 1")) {
+        assertTrue(result.next());
+        assertTrue(offsetText(result.getString(1), "12:00:00.500"), result.getString(1));
+        assertTrue(result.next());
+        assertTrue(offsetText(result.getString(1), "12:00:01.000"), result.getString(1));
+      }
+    }
+  }
+
+  /**
+   * JSON_OBJECT renders TIME WITH TIME ZONE with the declared precision of the
+   * source cast, matching the character text, while an undeclared cast keeps the
+   * whole-seconds ISO form because the value truncates to zero digits.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void jsonOffsetTimeCarriesDeclaredPrecision() throws Exception {
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement();
+        var result = statement
+            .executeQuery("SELECT JSON_OBJECT('a' VALUE CAST(TIME '12:00:00.5' AS TIME(3) WITH TIME ZONE)),"
+                + " JSON_OBJECT('b' VALUE CAST(TIME '12:00:00.5' AS TIME WITH TIME ZONE))")) {
+      assertTrue(result.next());
+      String precision = result.getString(1);
+      String whole = result.getString(2);
+      assertTrue(precision.matches("\\{\"a\":\"12:00:00\\.500[+-]\\d{2}:\\d{2}\"\\}"), precision);
+      assertTrue(whole.matches("\\{\"b\":\"12:00:00[+-]\\d{2}:\\d{2}\"\\}"), whole);
+    }
+  }
+
+  /**
+   * Tests whether text is the expected TIME WITH TIME ZONE literal carrying any
+   * session offset.
+   *
+   * @param text
+   *          rendered text, possibly null
+   * @param time
+   *          expected clock and fraction, for example {@code 12:00:00.500}
+   * @return whether the text matches the expected time followed by an offset
+   */
+  private static boolean offsetText(String text, String time) {
+    return text != null && text.matches(Pattern.quote(time) + "[+-]\\d{2}:\\d{2}");
+  }
+
+  /**
    * TIMESTAMP literal text rendering is untouched by the TIME fraction fix.
    *
    * @throws Exception
