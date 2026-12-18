@@ -641,6 +641,13 @@ public final class IntervalExpressionTypes {
     if (temporalType(value, columns, subqueries) == Types.DATE) {
       return 0;
     }
+    if (value instanceof Addition || value instanceof Subtraction) {
+      // Datetime arithmetic takes the greater operand precision (ISO/IEC 9075-2
+      // 6.31 SR 5b); the literal-fraction fallback below cannot see operands.
+      BinaryExpression arithmetic = (BinaryExpression) value;
+      return Math.max(temporalPrecision(arithmetic.getLeftExpression(), columns, subqueries),
+          temporalPrecision(arithmetic.getRightExpression(), columns, subqueries));
+    }
     Schema schema = compositeTemporal(value, columns, subqueries);
     if (schema == null) {
       schema = value instanceof Column column
