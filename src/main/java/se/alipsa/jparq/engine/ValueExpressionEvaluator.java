@@ -687,7 +687,78 @@ public final class ValueExpressionEvaluator {
       }
       return promoted;
     }
-    return evaluateCast(cast, evalInternal(cast.getLeftExpression(), record));
+    Object value = evalInternal(cast.getLeftExpression(), record);
+    return evaluateCast(cast, value, characterCastTarget(cast) ? characterTimePrecision(cast, value) : null);
+  }
+
+  /**
+   * Identifies CAST targets whose converted value is character text, the only
+   * targets that consume the source TIME precision fixing the fraction digit
+   * count of the text.
+   *
+   * @param cast
+   *          cast expression
+   * @return whether the target is a character type
+   */
+  private static boolean characterCastTarget(CastExpression cast) {
+    ColDataType type = cast.getColDataType();
+    if (type == null) {
+      return false;
+    }
+    JDBCType declared = ScalarExpressionSchemas.declaredJdbcType(type.getDataType());
+    return declared != null && (JdbcTypeMapper.isCharacterType(declared.getVendorTypeNumber())
+        || declared == JDBCType.CLOB || declared == JDBCType.NCLOB);
+  }
+
+  /**
+   * Resolves the source declared precision fixing the fraction digit count of
+   * TIME character text per ISO/IEC 9075-2 6.13 GR 11 d): a storage-backed TIME
+   * declaration prints exactly its precision, while native-precision
+   * declarations, non-time sources, and unknown declarations keep the shortest
+   * valid literal form.
+   *
+   * @param cast
+   *          character CAST whose operand produced the value
+   * @param value
+   *          evaluated operand
+   * @return fractional-second digit count for time text, or null for the shortest
+   *         form
+   */
+  private Integer characterTimePrecision(CastExpression cast, Object value) {
+    if (value instanceof OffsetTime) {
+      return offsetTimeTextPrecision(cast);
+    }
+    if (!(value instanceof Time) && !(value instanceof LocalTime)) {
+      return null;
+    }
+    Schema source = valueSchema(cast.getLeftExpression());
+    if (source == null || IntervalExpressionTypes.isNativePrecision(source)) {
+      return null;
+    }
+    return JdbcTypeMapper.mapSchemaToJdbcType(source) == Types.TIME
+        ? IntervalExpressionTypes.declaredPrecision(source)
+        : null;
+  }
+
+  /**
+   * Resolves the source declared precision of TIME WITH TIME ZONE character text
+   * from the operand's declared schema, the same way the wall-clock path resolves
+   * it. Offset cast declarations record their precision, zero when the cast
+   * declares none because the evaluation path truncates the value to whole
+   * seconds; a declaration without precision, such as a stored offset column or
+   * CURRENT_TIME, keeps the shortest valid literal form.
+   *
+   * @param cast
+   *          character CAST whose operand produced the offset time value
+   * @return fractional-second digit count for time text, or null for the shortest
+   *         form
+   */
+  private Integer offsetTimeTextPrecision(CastExpression cast) {
+    Schema source = valueSchema(cast.getLeftExpression());
+    if (source == null || JdbcTypeMapper.mapSchemaToJdbcType(source) != Types.TIME_WITH_TIMEZONE) {
+      return null;
+    }
+    return IntervalExpressionTypes.declaredPrecisionOrNull(source);
   }
 
   /**
@@ -703,6 +774,25 @@ public final class ValueExpressionEvaluator {
    *           if the conversion is invalid
    */
   private Object evaluateCast(CastExpression cast, Object value) {
+    return evaluateCast(cast, value, null);
+  }
+
+  /**
+   * Converts a current row value using cached interval or binary rules or the
+   * ordinary CAST path.
+   *
+   * @param cast
+   *          stable CAST expression
+   * @param value
+   *          current row value
+   * @param timePrecision
+   *          source declared TIME precision fixing the fraction digit count of
+   *          time character text, or null for the shortest valid form
+   * @return converted value, possibly null
+   * @throws IllegalArgumentException
+   *           if the conversion is invalid
+   */
+  private Object evaluateCast(CastExpression cast, Object value, Integer timePrecision) {
     IntervalCasts.Converter interval = intervalCasts
         .computeIfAbsent(cast, shape -> Optional.ofNullable(IntervalCasts.compile(shape))).orElse(null);
     if (interval != null) {
@@ -710,7 +800,7 @@ public final class ValueExpressionEvaluator {
     }
     DateTimeFunctions.BinaryCast binary = binaryCasts
         .computeIfAbsent(cast, shape -> Optional.ofNullable(DateTimeFunctions.compileBinaryCast(shape))).orElse(null);
-    return binary == null ? DateTimeFunctions.castLiteral(cast, value) : binary.convert(value);
+    return binary == null ? DateTimeFunctions.castLiteral(cast, value, timePrecision) : binary.convert(value);
   }
 
   /**

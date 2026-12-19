@@ -348,7 +348,11 @@ SQL:2016–2023.
   `[["{\"a\":1}"]]`.
 - Direct constructor arguments keep the heuristic that embeds JSON-looking text as JSON.
 - Temporal values become ISO-8601 JSON strings. TIME includes seconds; explicit SQL fractional precision
-  retains trailing zeros (for example, `TIME '01:02:03.120'` becomes `"01:02:03.120"`).
+  retains trailing zeros (for example, `TIME '01:02:03.120'` becomes `"01:02:03.120"`). TIME WITH TIME ZONE
+  values print their cast or storage declaration's precision the same way the character text does; a value
+  without a precision declaration keeps the ISO offset form. JSON uses one offset style throughout — a zero
+  offset prints as `Z`, any other as `±HH:MM` — so a declared and an undeclared offset time never mix
+  styles in one document; character text keeps the SQL literal offset `±HH:MM`, including `+00:00`.
   UTC-adjusted timestamps use UTC with a `Z` suffix, and local timestamps retain their wall-clock fields without
   a zone suffix, including literals, casts, arithmetic, subqueries, and materialized local columns.
   For example, a UTC-adjusted timestamp of 1,700,000,000,000 epoch milliseconds becomes
@@ -952,13 +956,23 @@ intended, such as `CAST(end_ts - start_ts AS VARCHAR)`. NULL operands still prod
   while `CAST(... AS TIME)` without a precision truncates to whole seconds (see the `CAST` default below).
 - Interval addition and subtraction keep milliseconds and wrap at midnight.
 - Stored `TIME` columns report JDBC `TIME` metadata and return `java.sql.Time` from `getObject()` and `getTime()`.
-  `CAST(t AS VARCHAR)` returns `10:00:00` for a stored 10:00 clock value. `java.sql.Time.toString()` shows whole
-  seconds even when the value has milliseconds.
+- `CAST(t AS VARCHAR)` renders the source's declared precision: a stored `time-millis` value of 10:00:00.500 casts
+  to `10:00:00.500`, `time-micros` to six digits, and a zero fraction pads to the declared precision
+  (`10:00:00.000`), per ISO/IEC 9075-2 §6.13 GR 11 d. A `TIME(p) WITH TIME ZONE` value prints the same width
+  followed by its offset, whether it reaches the cast directly or through a derived column, common table
+  expression, conditional branch, aggregate, window expression, or set operation branch whose declaration
+  carries the precision — a set operation's combined declaration keeps the widest branch precision; a
+  stored offset column or `CURRENT_TIME` keeps the shortest valid form. The combined declaration governs
+  every branch value's text, so a `CURRENT_TIME` value combined with a precision-declaring branch renders
+  the combined width instead of its native digits until `CURRENT_TIME` itself defaults to precision 0 (#537).
+  JDBC `getString` keeps the shortest valid literal form (`10:00:00.5`) because JDBC does not define the text format.
 - Stored `TIME` values outside the half-open range 00:00:00 to 24:00:00 raise `SQLDataException` with SQLState
   `22008`. Rows excluded by a pushed-down `TIME` predicate are pruned before decoding and are therefore not
   validated; see [predicate pushdown](parquet-and-hugging-face.md#predicate-pushdown).
 - `CAST` defaults to six fractional seconds for `TIMESTAMP` and zero for `TIME`; an explicit precision overrides the
-  default. Casts truncate excess fractional digits before arithmetic.
+  default. Casts truncate excess fractional digits before arithmetic. TIME character text carries the declared
+  precision digits, so a fixed target narrow enough to have fit the whole-seconds text, such as `CHAR(8)` of a
+  `time-millis` column, can raise SQLState `22001`.
 
 **Parameters**
 

@@ -1573,6 +1573,12 @@ public class JParqResultSet extends ResultSetAdapter {
       case OffsetTime time -> {
         return SqlText.cast(time);
       }
+      case Time time -> {
+        return SqlText.cast(time);
+      }
+      case LocalTime local -> {
+        return SqlText.cast(local);
+      }
       case List<?> values -> {
         return sqlText(values);
       }

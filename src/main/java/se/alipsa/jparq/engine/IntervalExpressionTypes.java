@@ -439,7 +439,7 @@ public final class IntervalExpressionTypes {
     if (type == Types.OTHER) {
       return null;
     }
-    int precision = temporalPrecision(expression, columns, subqueries);
+    int precision = combinedTemporalPrecision(expression, columns, subqueries);
     Schema schema = type == Types.DATE
         ? LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT))
         : type == Types.TIME
@@ -484,7 +484,13 @@ public final class IntervalExpressionTypes {
   }
 
   /**
-   * Combines compatible datetime declarations, keeping the larger precision.
+   * Combines compatible datetime declarations, keeping the larger precision. A
+   * native-precision side such as LOCALTIME contributes no digits of its own: it
+   * is TIME(0) per ISO/IEC 9075-2 6.32 SR 2 b and 6.1 SR 34, while JParq's
+   * wall-clock value keeps microseconds (#537). When the other side declares a
+   * precision, that precision wins and the shortest-form marker is dropped from
+   * the combined declaration; when neither side declares one, the marker keeps
+   * the shortest valid text form.
    *
    * @param first
    *          first declaration, possibly null
@@ -500,20 +506,70 @@ public final class IntervalExpressionTypes {
       return null;
     }
     Schema combined = StructArrayTypes.common(first, second);
+    boolean nativeFirst = isNativePrecision(first);
+    boolean nativeSecond = isNativePrecision(second);
+    Schema candidate = nativeFirst != nativeSecond ? (nativeFirst ? second : first) : null;
+    Schema knownSide = candidate != null
+        && (candidate.getProp("jparq.temporal.precision") != null || logicalPrecision(candidate.getLogicalType()) > 0)
+            ? candidate
+            : null;
     Schema common = Schema.create(combined.getType());
     combined.getObjectProps().forEach((name, value) -> {
-      if (!"jparq.temporal.precision".equals(name)) {
+      if (!"jparq.temporal.precision".equals(name)
+          && !(knownSide != null && "jparq.temporal.nativePrecision".equals(name))) {
         common.addProp(name, value);
       }
     });
     if (combined.getLogicalType() != null) {
       combined.getLogicalType().addToSchema(common);
     }
-    if (first.getProp("jparq.temporal.precision") != null || second.getProp("jparq.temporal.precision") != null) {
+    if (knownSide != null) {
+      common.addProp("jparq.temporal.precision", Integer.toString(declaredPrecision(knownSide)));
+    } else if (first.getProp("jparq.temporal.precision") != null
+        || second.getProp("jparq.temporal.precision") != null) {
       common.addProp("jparq.temporal.precision",
           Integer.toString(Math.max(declaredPrecision(first), declaredPrecision(second))));
     }
     return common;
+  }
+
+  /**
+   * Combines a wall-clock TIME declaration with a TIME WITH TIME ZONE declaration
+   * into the offset-time family: the result has a time zone because one input
+   * does, and keeps the largest fractional-second precision of the two (ISO/IEC
+   * 9075-2 9.5 SR 3 e). The precision declaration is added when either input
+   * declares one explicitly or stores a datetime logical type that implies one,
+   * so a stored TIME branch contributes its storage precision even without an
+   * explicit declaration; two inputs with neither keep the shortest valid text
+   * form. A null input carries the other side's declared precision, matching
+   * {@link #commonTemporal}.
+   *
+   * @param first
+   *          one of the two declarations, possibly null
+   * @param second
+   *          the other declaration, one wall-clock TIME and one TIME WITH TIME
+   *          ZONE between them, possibly null
+   * @return offset-time declaration carrying the widest declared precision
+   */
+  public static Schema commonOffsetTime(Schema first, Schema second) {
+    if (first == null || second == null) {
+      Schema present = first == null ? second : first;
+      Schema merged = TemporalValueType.OFFSET_TIME.schema();
+      if (present != null) {
+        int precision = declaredPrecision(present);
+        if (precision > 0) {
+          merged.addProp("jparq.temporal.precision", Integer.toString(precision));
+        }
+      }
+      return merged;
+    }
+    Schema merged = TemporalValueType.OFFSET_TIME.schema();
+    if (first.getProp("jparq.temporal.precision") != null || second.getProp("jparq.temporal.precision") != null
+        || logicalPrecision(first.getLogicalType()) > 0 || logicalPrecision(second.getLogicalType()) > 0) {
+      merged.addProp("jparq.temporal.precision",
+          Integer.toString(Math.max(declaredPrecision(first), declaredPrecision(second))));
+    }
+    return merged;
   }
 
   /**
@@ -542,11 +598,35 @@ public final class IntervalExpressionTypes {
    * @return fractional-second precision
    */
   static int declaredPrecision(Schema schema) {
-    String precision = schema.getProp("jparq.temporal.precision");
-    if (precision != null) {
-      return Integer.parseInt(precision);
-    }
-    return logicalPrecision(schema.getLogicalType());
+    Integer declared = declaredPrecisionOrNull(schema);
+    return declared != null ? declared : logicalPrecision(schema.getLogicalType());
+  }
+
+  /**
+   * Reads the explicit fractional-second precision declaration without falling
+   * back to storage inference, so callers that keep the shortest valid text form
+   * for undeclared values see the same absence of digits.
+   *
+   * @param schema
+   *          declaration to inspect, possibly null
+   * @return the declared digit count, or null when the declaration carries none
+   */
+  public static Integer declaredPrecisionOrNull(Schema schema) {
+    String precision = schema == null ? null : schema.getProp("jparq.temporal.precision");
+    return precision == null ? null : Integer.parseInt(precision);
+  }
+
+  /**
+   * Reads the native-precision marker that keeps the shortest valid text form for
+   * a value function such as LOCALTIME, whose digits depend on the execution
+   * instant (#537).
+   *
+   * @param schema
+   *          declaration to inspect, possibly null
+   * @return whether the declaration keeps native value digits
+   */
+  public static boolean isNativePrecision(Schema schema) {
+    return schema != null && "true".equals(schema.getProp("jparq.temporal.nativePrecision"));
   }
 
   /**
@@ -638,13 +718,38 @@ public final class IntervalExpressionTypes {
         return null;
       }
       type = branchType;
-      int digits = temporalPrecision(branch, columns, subqueries);
+      int digits = combinedTemporalPrecision(branch, columns, subqueries);
       if (digits > precision) {
         widest = branch;
         precision = digits;
       }
     }
     return widest == null ? null : resolveTemporal(widest, columns, subqueries);
+  }
+
+  /**
+   * Resolves the fractional-second digits an expression contributes to a combined
+   * temporal declaration. LOCALTIME is the native-precision current local time
+   * value: ISO/IEC 9075-2 6.32 SR 2 b defines it as a CAST of CURRENT_TIME to
+   * TIME without time zone, and 6.1 SR 34 gives an unstated time precision the
+   * implicit 0, so it is TIME(0) and contributes no digits of its own even though
+   * JParq's wall-clock value keeps microseconds (#537). Arithmetic results keep
+   * the value's own precision through {@link #temporalPrecision}.
+   *
+   * @param expression
+   *          temporal expression
+   * @param columns
+   *          input declarations
+   * @param subqueries
+   *          scalar declarations
+   * @return digits contributed to a combined declaration
+   */
+  private static int combinedTemporalPrecision(Expression expression, Function<Column, Schema> columns,
+      Function<Select, Schema> subqueries) {
+    Expression value = ExpressionEvaluator.unwrapParenthesis(expression);
+    return value instanceof TimeKeyExpression key && "LOCALTIME".equalsIgnoreCase(key.getStringValue())
+        ? 0
+        : temporalPrecision(expression, columns, subqueries);
   }
 
   /**

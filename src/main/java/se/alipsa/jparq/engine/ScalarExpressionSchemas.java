@@ -66,7 +66,11 @@ public final class ScalarExpressionSchemas {
     CastExpression cast = CastExpressions.asCast(expression, columns);
     if (cast != null && cast.getColDataType() != null) {
       Schema interval = IntervalCasts.schema(cast);
-      return interval == null ? declaredSchema(cast.getColDataType().getDataType()) : interval;
+      if (interval != null) {
+        return interval;
+      }
+      Schema declared = declaredSchema(cast.getColDataType().getDataType());
+      return declared == null ? null : offsetCastPrecision(cast, declared);
     }
     Schema nativeTimestamp = nativeTimestampConditional(expression);
     if (nativeTimestamp != null) {
@@ -340,6 +344,33 @@ public final class ScalarExpressionSchemas {
             : JdbcTypeMapper.declaredSchema(type);
       }
     };
+  }
+
+  /**
+   * Records the declared fractional-second precision on TIME WITH TIME ZONE cast
+   * declarations so character text and JSON render the source precision per
+   * ISO/IEC 9075-2 6.13 GR 11 d, whatever route delivers the value. Wall-clock
+   * TIME casts resolve their precision through
+   * {@link IntervalExpressionTypes#resolveTemporal}; offset casts keep their
+   * string storage schema and only gain the precision declaration, zero when the
+   * cast declares none because the offset evaluation path truncates the value to
+   * whole seconds.
+   *
+   * @param cast
+   *          cast expression whose target may declare a precision
+   * @param declared
+   *          resolved target schema, not null
+   * @return the declaration, carrying a precision property for TIME WITH TIME
+   *         ZONE targets
+   */
+  static Schema offsetCastPrecision(CastExpression cast, Schema declared) {
+    if (JdbcTypeMapper.mapSchemaToJdbcType(declared) != Types.TIME_WITH_TIMEZONE) {
+      return declared;
+    }
+    Integer precision = DateTimeFunctions.castDeclaredPrecision(cast);
+    Schema copy = IntervalExpressionTypes.copyWithProps(declared);
+    copy.addProp("jparq.temporal.precision", Integer.toString(precision == null ? 0 : precision));
+    return copy;
   }
 
   /**

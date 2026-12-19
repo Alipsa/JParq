@@ -2058,7 +2058,11 @@ public class JParqPreparedStatement implements PreparedStatement {
   /**
    * Merges a branch column into the common set-operation declaration. Local
    * timestamp representations take precedence over UTC timestamp encodings,
-   * independently of branch order.
+   * independently of branch order. Two declarations of the same temporal family
+   * keep the widest declared fractional-second precision, wall-clock TIME
+   * declarations without a temporal descriptor combine through the shared
+   * datetime rule, and mixing TIME with TIME WITH TIME ZONE keeps the widest
+   * precision in the offset family (ISO/IEC 9075-2 9.5 SR 3 e).
    *
    * @param types
    *          common JDBC types
@@ -2097,7 +2101,9 @@ public class JParqPreparedStatement implements PreparedStatement {
     } else if ((previous == Types.TIME && type == Types.TIME_WITH_TIMEZONE)
         || (type == Types.TIME && previous == Types.TIME_WITH_TIMEZONE)) {
       types.set(index, Types.TIME_WITH_TIMEZONE);
-      schemas.set(index, TemporalValueType.OFFSET_TIME.schema());
+      // The combined declaration has a time zone because one branch does and
+      // keeps the widest declared precision (ISO/IEC 9075-2 9.5 SR 3 e).
+      schemas.set(index, IntervalExpressionTypes.commonOffsetTime(prior, schema));
     } else if ((previous == Types.TIMESTAMP && type == Types.TIMESTAMP_WITH_TIMEZONE)
         || (type == Types.TIMESTAMP && previous == Types.TIMESTAMP_WITH_TIMEZONE)) {
       types.set(index, Types.TIMESTAMP_WITH_TIMEZONE);
@@ -2118,6 +2124,23 @@ public class JParqPreparedStatement implements PreparedStatement {
     } else if (!Objects.equals(prior, schema)) {
       TemporalValueType temporal = TemporalValueType.fromSchema(prior);
       TemporalValueType branchTemporal = TemporalValueType.fromSchema(schema);
+      if (temporal != null && temporal == branchTemporal && temporal.jdbcType() == type) {
+        // Same-family temporal declarations combine through the shared
+        // datetime rule so the widest declared fractional-second precision
+        // survives and every branch's character text and JSON render the
+        // same digit count.
+        schemas.set(index, IntervalExpressionTypes.commonTemporal(prior, schema));
+        return;
+      }
+      if (temporal == null && branchTemporal == null && prior != null && schema != null && type == Types.TIME) {
+        // Wall-clock TIME declarations without a temporal descriptor combine
+        // through the shared datetime rule like the TIMESTAMP branch above,
+        // so stored logical types and declared precisions alike keep the
+        // widest digits and every branch renders the same width. Declarations
+        // that carry a descriptor keep their lossless representation below.
+        schemas.set(index, IntervalExpressionTypes.commonTemporal(prior, schema));
+        return;
+      }
       if (temporal == null) {
         temporal = branchTemporal;
       } else if (temporal == TemporalValueType.UTC_TIMESTAMP && branchTemporal == TemporalValueType.LOCAL_TIMESTAMP) {
@@ -5363,6 +5386,18 @@ public class JParqPreparedStatement implements PreparedStatement {
       return inferred;
     }
     Schema declaration = JdbcTypeMapper.nonNullSchema(declared);
+    String declaredTimePrecision = declaration == null ? null : declaration.getProp("jparq.temporal.precision");
+    TemporalValueType family = TemporalValueType.fromSchema(inferred);
+    if (declaredTimePrecision != null
+        && (family == TemporalValueType.OFFSET_TIME || family == TemporalValueType.LOCAL_TIME)) {
+      // Value inference cannot recover a declared offset-time or local-time
+      // precision: window, set-operation and conditional columns carry it from
+      // the producing statement's declaration so character text and JSON print
+      // the same digits (ISO/IEC 9075-2 6.13 GR 11 d).
+      Schema copy = IntervalExpressionTypes.copyWithProps(inferred);
+      copy.addProp("jparq.temporal.precision", declaredTimePrecision);
+      return copy;
+    }
     if (JdbcTypeMapper.mapSchemaToJdbcType(declaration) != Types.TIMESTAMP) {
       return inferred;
     }
