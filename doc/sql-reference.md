@@ -962,8 +962,10 @@ intended, such as `CAST(end_ts - start_ts AS VARCHAR)`. NULL operands still prod
   followed by its offset, whether it reaches the cast directly or through a derived column, common table
   expression, conditional branch, aggregate, window expression, or set operation branch whose declaration
   carries the precision — a set operation's combined declaration keeps the widest branch precision; a
-  stored offset column or `CURRENT_TIME` keeps the shortest valid form. JDBC `getString` keeps the shortest valid
-  literal form (`10:00:00.5`) because JDBC does not define the text format.
+  stored offset column or `CURRENT_TIME` keeps the shortest valid form. The combined declaration governs
+  every branch value's text, so a `CURRENT_TIME` value combined with a precision-declaring branch renders
+  the combined width instead of its native digits until `CURRENT_TIME` itself defaults to precision 0 (#537).
+  JDBC `getString` keeps the shortest valid literal form (`10:00:00.5`) because JDBC does not define the text format.
 - Stored `TIME` values outside the half-open range 00:00:00 to 24:00:00 raise `SQLDataException` with SQLState
   `22008`. Rows excluded by a pushed-down `TIME` predicate are pruned before decoding and are therefore not
   validated; see [predicate pushdown](parquet-and-hugging-face.md#predicate-pushdown).

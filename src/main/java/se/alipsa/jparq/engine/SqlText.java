@@ -51,13 +51,20 @@ public final class SqlText {
    * SQL time character forms with an exact fractional digit width, indexed by the
    * source declared precision.
    */
-  private static final DateTimeFormatter[] TIME_FORMATTERS = timeFormatters(false);
+  private static final DateTimeFormatter[] TIME_FORMATTERS = timeFormatters(false, null);
 
   /**
    * SQL time character forms with an exact fractional digit width and an explicit
    * offset, indexed by the source declared precision.
    */
-  private static final DateTimeFormatter[] OFFSET_TIME_FORMATTERS = timeFormatters(true);
+  private static final DateTimeFormatter[] OFFSET_TIME_FORMATTERS = timeFormatters(true, "+00:00");
+
+  /**
+   * TIME WITH TIME ZONE forms for JSON text with an exact fractional digit width
+   * and the single JSON offset style, indexed by the source declared precision: a
+   * zero offset prints as the ISO-8601 {@code Z} designator.
+   */
+  private static final DateTimeFormatter[] JSON_OFFSET_TIME_FORMATTERS = timeFormatters(true, "Z");
 
   /** Prevents utility class instantiation. */
   private SqlText() {
@@ -154,14 +161,37 @@ public final class SqlText {
   }
 
   /**
+   * Renders TIME WITH TIME ZONE as JSON text: a declared precision gives the same
+   * SQL fractional width as the character text while the single JSON offset style
+   * prints a zero offset as the ISO-8601 {@code Z} designator; an unknown
+   * precision keeps the ISO form, which already prints {@code Z}.
+   *
+   * @param value
+   *          offset time value, possibly null
+   * @param precision
+   *          declared fractional-second digit count, or null when unknown
+   * @return JSON offset-time text, or null for SQL NULL
+   */
+  public static String jsonOffsetTimeText(OffsetTime value, Integer precision) {
+    if (value == null) {
+      return null;
+    }
+    return precision != null && precision >= 0 && precision <= 9
+        ? JSON_OFFSET_TIME_FORMATTERS[precision].format(value)
+        : DateTimeFormatter.ISO_OFFSET_TIME.format(value);
+  }
+
+  /**
    * Builds immutable exact-width SQL time formatters once for supported
    * fractional precisions.
    *
    * @param offset
    *          whether to append the SQL time zone interval offset
+   * @param zeroOffset
+   *          offset text printed for a zero offset, ignored without an offset
    * @return formatters indexed by fractional-second digit count
    */
-  private static DateTimeFormatter[] timeFormatters(boolean offset) {
+  private static DateTimeFormatter[] timeFormatters(boolean offset, String zeroOffset) {
     DateTimeFormatter[] formatters = new DateTimeFormatter[10];
     for (int digits = 0; digits < formatters.length; digits++) {
       var builder = new DateTimeFormatterBuilder().appendPattern("HH:mm:ss");
@@ -169,7 +199,7 @@ public final class SqlText {
         builder.appendFraction(ChronoField.NANO_OF_SECOND, digits, digits, true);
       }
       if (offset) {
-        builder.appendOffset("+HH:MM", "+00:00");
+        builder.appendOffset("+HH:MM", zeroOffset);
       }
       formatters[digits] = builder.toFormatter(Locale.ROOT);
     }

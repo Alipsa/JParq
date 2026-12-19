@@ -2059,7 +2059,10 @@ public class JParqPreparedStatement implements PreparedStatement {
    * Merges a branch column into the common set-operation declaration. Local
    * timestamp representations take precedence over UTC timestamp encodings,
    * independently of branch order. Two declarations of the same temporal family
-   * keep the widest declared fractional-second precision.
+   * keep the widest declared fractional-second precision, wall-clock TIME
+   * declarations without a temporal descriptor combine through the shared
+   * datetime rule, and mixing TIME with TIME WITH TIME ZONE keeps the widest
+   * precision in the offset family (ISO/IEC 9075-2 9.5 SR 3 e).
    *
    * @param types
    *          common JDBC types
@@ -2098,7 +2101,9 @@ public class JParqPreparedStatement implements PreparedStatement {
     } else if ((previous == Types.TIME && type == Types.TIME_WITH_TIMEZONE)
         || (type == Types.TIME && previous == Types.TIME_WITH_TIMEZONE)) {
       types.set(index, Types.TIME_WITH_TIMEZONE);
-      schemas.set(index, TemporalValueType.OFFSET_TIME.schema());
+      // The combined declaration has a time zone because one branch does and
+      // keeps the widest declared precision (ISO/IEC 9075-2 9.5 SR 3 e).
+      schemas.set(index, IntervalExpressionTypes.commonOffsetTime(prior, schema));
     } else if ((previous == Types.TIMESTAMP && type == Types.TIMESTAMP_WITH_TIMEZONE)
         || (type == Types.TIMESTAMP && previous == Types.TIMESTAMP_WITH_TIMEZONE)) {
       types.set(index, Types.TIMESTAMP_WITH_TIMEZONE);
@@ -2124,6 +2129,15 @@ public class JParqPreparedStatement implements PreparedStatement {
         // datetime rule so the widest declared fractional-second precision
         // survives and every branch's character text and JSON render the
         // same digit count.
+        schemas.set(index, IntervalExpressionTypes.commonTemporal(prior, schema));
+        return;
+      }
+      if (temporal == null && branchTemporal == null && prior != null && schema != null && type == Types.TIME) {
+        // Wall-clock TIME declarations without a temporal descriptor combine
+        // through the shared datetime rule like the TIMESTAMP branch above,
+        // so stored logical types and declared precisions alike keep the
+        // widest digits and every branch renders the same width. Declarations
+        // that carry a descriptor keep their lossless representation below.
         schemas.set(index, IntervalExpressionTypes.commonTemporal(prior, schema));
         return;
       }

@@ -688,7 +688,26 @@ public final class ValueExpressionEvaluator {
       return promoted;
     }
     Object value = evalInternal(cast.getLeftExpression(), record);
-    return evaluateCast(cast, value, characterTimePrecision(cast, value));
+    return evaluateCast(cast, value, characterCastTarget(cast) ? characterTimePrecision(cast, value) : null);
+  }
+
+  /**
+   * Identifies CAST targets whose converted value is character text, the only
+   * targets that consume the source TIME precision fixing the fraction digit
+   * count of the text.
+   *
+   * @param cast
+   *          cast expression
+   * @return whether the target is a character type
+   */
+  private static boolean characterCastTarget(CastExpression cast) {
+    ColDataType type = cast.getColDataType();
+    if (type == null) {
+      return false;
+    }
+    JDBCType declared = ScalarExpressionSchemas.declaredJdbcType(type.getDataType());
+    return declared != null && (JdbcTypeMapper.isCharacterType(declared.getVendorTypeNumber())
+        || declared == JDBCType.CLOB || declared == JDBCType.NCLOB);
   }
 
   /**
@@ -739,8 +758,7 @@ public final class ValueExpressionEvaluator {
     if (source == null || JdbcTypeMapper.mapSchemaToJdbcType(source) != Types.TIME_WITH_TIMEZONE) {
       return null;
     }
-    String declared = source.getProp("jparq.temporal.precision");
-    return declared == null ? null : Integer.parseInt(declared);
+    return IntervalExpressionTypes.declaredPrecisionOrNull(source);
   }
 
   /**

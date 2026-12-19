@@ -517,6 +517,33 @@ public final class IntervalExpressionTypes {
   }
 
   /**
+   * Combines a wall-clock TIME declaration with a TIME WITH TIME ZONE declaration
+   * into the offset-time family: the result has a time zone because one input
+   * does, and keeps the largest fractional-second precision of the two (ISO/IEC
+   * 9075-2 9.5 SR 3 e). The precision declaration is added only when one of the
+   * inputs declares one explicitly, matching {@link #commonTemporal}, so two
+   * undeclared declarations keep the shortest valid text form.
+   *
+   * @param first
+   *          one of the two declarations, possibly null
+   * @param second
+   *          the other declaration, one wall-clock TIME and one TIME WITH TIME
+   *          ZONE between them, possibly null
+   * @return offset-time declaration carrying the widest declared precision
+   */
+  public static Schema commonOffsetTime(Schema first, Schema second) {
+    if (first == null || second == null) {
+      return TemporalValueType.OFFSET_TIME.schema();
+    }
+    Schema merged = TemporalValueType.OFFSET_TIME.schema();
+    if (first.getProp("jparq.temporal.precision") != null || second.getProp("jparq.temporal.precision") != null) {
+      merged.addProp("jparq.temporal.precision",
+          Integer.toString(Math.max(declaredPrecision(first), declaredPrecision(second))));
+    }
+    return merged;
+  }
+
+  /**
    * Copies a schema's type, logical type, and properties without reparsing its
    * text form.
    *
@@ -542,11 +569,22 @@ public final class IntervalExpressionTypes {
    * @return fractional-second precision
    */
   static int declaredPrecision(Schema schema) {
-    String precision = schema.getProp("jparq.temporal.precision");
-    if (precision != null) {
-      return Integer.parseInt(precision);
-    }
-    return logicalPrecision(schema.getLogicalType());
+    Integer declared = declaredPrecisionOrNull(schema);
+    return declared != null ? declared : logicalPrecision(schema.getLogicalType());
+  }
+
+  /**
+   * Reads the explicit fractional-second precision declaration without falling
+   * back to storage inference, so callers that keep the shortest valid text form
+   * for undeclared values see the same absence of digits.
+   *
+   * @param schema
+   *          declaration to inspect, possibly null
+   * @return the declared digit count, or null when the declaration carries none
+   */
+  public static Integer declaredPrecisionOrNull(Schema schema) {
+    String precision = schema == null ? null : schema.getProp("jparq.temporal.precision");
+    return precision == null ? null : Integer.parseInt(precision);
   }
 
   /**

@@ -461,7 +461,9 @@ public final class ArrayExpressionSchemas {
 
     if ((leftType == Types.TIME || leftType == Types.TIME_WITH_TIMEZONE)
         && (rightType == Types.TIME || rightType == Types.TIME_WITH_TIMEZONE) && leftType != rightType) {
-      return TemporalValueType.OFFSET_TIME.schema();
+      // The result has a time zone because one branch does and keeps the
+      // widest declared precision (ISO/IEC 9075-2 9.5 SR 3 e).
+      return IntervalExpressionTypes.commonOffsetTime(left, right);
     }
     if ((leftType == Types.TIMESTAMP || leftType == Types.TIMESTAMP_WITH_TIMEZONE)
         && (rightType == Types.TIMESTAMP || rightType == Types.TIMESTAMP_WITH_TIMEZONE) && leftType != rightType) {

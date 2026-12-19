@@ -1,6 +1,7 @@
 package jparq;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
@@ -32,6 +33,26 @@ class TemporalCharacterFormatTest {
     }, List.of(time))));
     assertEquals("2024-07-01 12:00:00+00:00", SqlText.cast(OffsetDateTime.parse("2024-07-01T12:00:00Z")));
     assertEquals("12:00:00+00:00", SqlText.cast(OffsetTime.parse("12:00:00Z")));
+  }
+
+  /**
+   * Renders JSON offset-time text with the exact declared width and the single
+   * JSON offset style: a zero offset prints as {@code Z} at any precision, while
+   * an unknown precision keeps the ISO form. The character text of the same value
+   * keeps the SQL literal {@code +00:00} zero offset.
+   */
+  @Test
+  void formatsJsonOffsetTimeWithSingleStyle() {
+    OffsetTime zero = OffsetTime.parse("03:04:00.5Z");
+    OffsetTime displaced = OffsetTime.parse("03:04:00.5+01:00");
+    assertEquals("03:04:00Z", SqlText.jsonOffsetTimeText(zero, 0));
+    assertEquals("03:04:00.500Z", SqlText.jsonOffsetTimeText(zero, 3));
+    assertEquals("03:04:00.500000Z", SqlText.jsonOffsetTimeText(zero, 6));
+    assertEquals("03:04:00.5Z", SqlText.jsonOffsetTimeText(zero, null));
+    assertEquals("03:04:00.500+01:00", SqlText.jsonOffsetTimeText(displaced, 3));
+    assertEquals("03:04:00.5+01:00", SqlText.jsonOffsetTimeText(displaced, null));
+    assertNull(SqlText.jsonOffsetTimeText(null, 3));
+    assertEquals("03:04:00.500+00:00", SqlText.timeText(zero, 3));
   }
 
   /**

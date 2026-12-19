@@ -6,7 +6,10 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Time;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.TimeZone;
 import java.util.regex.Pattern;
 import org.apache.avro.LogicalTypes;
@@ -37,18 +40,24 @@ class TimeTextFormatTest {
   /**
    * Writes both TIME logical types with zero, 250 and 500 millisecond fractions;
    * the microsecond column stores the same values without sub-millisecond digits,
-   * which the JDBC time value model truncates (#658).
+   * which the JDBC time value model truncates (#658). The nullable column
+   * exercises nullable TIME declarations in conditionals and set operations.
    *
    * @throws Exception
    *           if a fixture cannot be written
    */
   @BeforeEach
   void createFixture() throws Exception {
+    Schema nullableTimeMillis = Schema.createUnion(Schema.create(Schema.Type.NULL),
+        LogicalTypes.timeMillis().addToSchema(Schema.create(Schema.Type.INT)));
     Schema clocks = SchemaBuilder.record("clocks").fields().requiredInt("id").name("t")
         .type(LogicalTypes.timeMillis().addToSchema(Schema.create(Schema.Type.INT))).noDefault().name("u")
-        .type(LogicalTypes.timeMicros().addToSchema(Schema.create(Schema.Type.LONG))).noDefault().endRecord();
-    write(clocks, List.of(List.of(1, 36_000_000, 36_000_000_000L), List.of(2, 36_000_500, 36_000_500_000L),
-        List.of(3, 36_000_250, 36_000_250_000L)));
+        .type(LogicalTypes.timeMicros().addToSchema(Schema.create(Schema.Type.LONG))).noDefault().name("n")
+        .type(nullableTimeMillis).noDefault().endRecord();
+    write(clocks,
+        List.of(Arrays.asList(1, 36_000_000, 36_000_000_000L, 36_000_500),
+            Arrays.asList(2, 36_000_500, 36_000_500_000L, null),
+            Arrays.asList(3, 36_000_250, 36_000_250_000L, 36_000_250)));
   }
 
   /**
@@ -345,6 +354,145 @@ class TimeTextFormatTest {
         assertTrue(result.next());
         assertTrue(offsetText(result.getString(1), "13:00:00.500"), result.getString(1));
       }
+    }
+  }
+
+  /**
+   * A conditional mixing wall-clock TIME with TIME WITH TIME ZONE takes the
+   * offset family and the widest fractional-second precision of the branches
+   * (ISO/IEC 9075-2 9.5 SR 3 e), so every row prints the same digit count. The
+   * session offset varies with the machine zone, so only the fraction width is
+   * asserted.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void caseMixingWallClockTimeWithOffsetTimeKeepsWidestPrecision(boolean predicate, boolean projection)
+      throws Exception {
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(
+            "SELECT CAST(CASE WHEN id = 1 THEN CAST(t AS TIME(3) WITH TIME ZONE) ELSE t END AS VARCHAR(40))"
+                + " FROM clocks ORDER BY id")) {
+      assertTrue(result.next());
+      assertTrue(offsetText(result.getString(1), "10:00:00.000"), result.getString(1));
+      assertTrue(result.next());
+      assertTrue(offsetText(result.getString(1), "10:00:00.500"), result.getString(1));
+      assertTrue(result.next());
+      assertTrue(offsetText(result.getString(1), "10:00:00.250"), result.getString(1));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * A set operation mixing wall-clock TIME with TIME WITH TIME ZONE keeps the
+   * widest branch precision in the combined offset declaration (ISO/IEC 9075-2
+   * 9.5 SR 3 e), and a NULL branch value survives the combination. The nullable
+   * time-millis branch contributes its storage precision, so every fraction row
+   * prints three digits.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void setOperationMixingWallClockTimeWithOffsetTimeKeepsWidestPrecision(boolean predicate, boolean projection)
+      throws Exception {
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(
+            "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT CAST(t AS TIME(3) WITH TIME ZONE) AS x FROM clocks"
+                + " UNION ALL SELECT n FROM clocks) d")) {
+      List<String> texts = new ArrayList<>();
+      while (result.next()) {
+        texts.add(result.getString(1));
+      }
+      assertEquals(6, texts.size());
+      assertEquals(1, texts.stream().filter(Objects::isNull).count(), texts.toString());
+      for (String text : texts) {
+        if (text != null) {
+          assertTrue(text.matches("10:00:00\\.\\d{3}[+-]\\d{2}:\\d{2}"), text);
+        }
+      }
+      List<String> fractions = texts.stream().filter(Objects::nonNull).map(text -> text.substring(8, 12)).sorted()
+          .toList();
+      assertEquals(List.of(".000", ".250", ".250", ".500", ".500"), fractions);
+    }
+  }
+
+  /**
+   * A UNION of time-millis and time-micros columns prints the widest storage
+   * precision in either branch order, matching the conditional route: the
+   * combined declaration keeps the microsecond storage, so every row prints six
+   * fraction digits.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void unionOfTimeMillisAndTimeMicrosPrintsStoragePrecision(boolean predicate, boolean projection) throws Exception {
+    for (String sql : List.of(
+        "SELECT CAST(x AS VARCHAR) FROM (SELECT t AS x FROM clocks UNION ALL SELECT u FROM clocks) d",
+        "SELECT CAST(x AS VARCHAR) FROM (SELECT u AS x FROM clocks UNION ALL SELECT t FROM clocks) d")) {
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        List<String> texts = new ArrayList<>();
+        while (result.next()) {
+          texts.add(result.getString(1));
+        }
+        assertEquals(6, texts.size());
+        assertTrue(texts.stream().allMatch(text -> text != null && text.matches("10:00:00\\.\\d{6}")),
+            texts.toString());
+        assertEquals(List.of("10:00:00.000000", "10:00:00.000000", "10:00:00.250000", "10:00:00.250000",
+            "10:00:00.500000", "10:00:00.500000"), texts.stream().sorted().toList());
+      }
+    }
+  }
+
+  /**
+   * A conditional over nullable TIME columns keeps the widest storage precision
+   * and lets a NULL branch value through: the combined declaration stays nullable
+   * and prints the microsecond digit count of the non-null branches.
+   *
+   * @throws Exception
+   *           if a query fails
+   */
+  @Test
+  void caseOverNullableTimeColumnsKeepsWidestPrecision() throws Exception {
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement();
+        var result = statement
+            .executeQuery("SELECT CAST(CASE WHEN id = 2 THEN n ELSE u END AS VARCHAR(40)) FROM clocks ORDER BY id")) {
+      assertTrue(result.next());
+      assertEquals("10:00:00.000000", result.getString(1));
+      assertTrue(result.next());
+      assertNull(result.getString(1));
+      assertTrue(result.wasNull());
+      assertTrue(result.next());
+      assertEquals("10:00:00.250000", result.getString(1));
+      assertFalse(result.next());
     }
   }
 
