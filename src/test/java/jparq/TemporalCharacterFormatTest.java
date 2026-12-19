@@ -44,11 +44,11 @@ class TemporalCharacterFormatTest {
   @Test
   void formatsJsonOffsetTimeWithSingleStyle() {
     OffsetTime zero = OffsetTime.parse("03:04:00.5Z");
-    OffsetTime displaced = OffsetTime.parse("03:04:00.5+01:00");
     assertEquals("03:04:00Z", SqlText.jsonOffsetTimeText(zero, 0));
     assertEquals("03:04:00.500Z", SqlText.jsonOffsetTimeText(zero, 3));
     assertEquals("03:04:00.500000Z", SqlText.jsonOffsetTimeText(zero, 6));
     assertEquals("03:04:00.5Z", SqlText.jsonOffsetTimeText(zero, null));
+    OffsetTime displaced = OffsetTime.parse("03:04:00.5+01:00");
     assertEquals("03:04:00.500+01:00", SqlText.jsonOffsetTimeText(displaced, 3));
     assertEquals("03:04:00.5+01:00", SqlText.jsonOffsetTimeText(displaced, null));
     assertNull(SqlText.jsonOffsetTimeText(null, 3));

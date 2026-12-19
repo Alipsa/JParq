@@ -439,7 +439,7 @@ public final class IntervalExpressionTypes {
     if (type == Types.OTHER) {
       return null;
     }
-    int precision = temporalPrecision(expression, columns, subqueries);
+    int precision = combinedTemporalPrecision(expression, columns, subqueries);
     Schema schema = type == Types.DATE
         ? LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT))
         : type == Types.TIME
@@ -484,7 +484,13 @@ public final class IntervalExpressionTypes {
   }
 
   /**
-   * Combines compatible datetime declarations, keeping the larger precision.
+   * Combines compatible datetime declarations, keeping the larger precision. A
+   * native-precision side such as LOCALTIME contributes no digits of its own: it
+   * is TIME(0) per ISO/IEC 9075-2 6.32 SR 2 b and 6.1 SR 34, while JParq's
+   * wall-clock value keeps microseconds (#537). When the other side declares a
+   * precision, that precision wins and the shortest-form marker is dropped from
+   * the combined declaration; when neither side declares one, the marker keeps
+   * the shortest valid text form.
    *
    * @param first
    *          first declaration, possibly null
@@ -500,16 +506,27 @@ public final class IntervalExpressionTypes {
       return null;
     }
     Schema combined = StructArrayTypes.common(first, second);
+    boolean nativeFirst = isNativePrecision(first);
+    boolean nativeSecond = isNativePrecision(second);
+    Schema candidate = nativeFirst != nativeSecond ? (nativeFirst ? second : first) : null;
+    Schema knownSide = candidate != null
+        && (candidate.getProp("jparq.temporal.precision") != null || logicalPrecision(candidate.getLogicalType()) > 0)
+            ? candidate
+            : null;
     Schema common = Schema.create(combined.getType());
     combined.getObjectProps().forEach((name, value) -> {
-      if (!"jparq.temporal.precision".equals(name)) {
+      if (!"jparq.temporal.precision".equals(name)
+          && !(knownSide != null && "jparq.temporal.nativePrecision".equals(name))) {
         common.addProp(name, value);
       }
     });
     if (combined.getLogicalType() != null) {
       combined.getLogicalType().addToSchema(common);
     }
-    if (first.getProp("jparq.temporal.precision") != null || second.getProp("jparq.temporal.precision") != null) {
+    if (knownSide != null) {
+      common.addProp("jparq.temporal.precision", Integer.toString(declaredPrecision(knownSide)));
+    } else if (first.getProp("jparq.temporal.precision") != null
+        || second.getProp("jparq.temporal.precision") != null) {
       common.addProp("jparq.temporal.precision",
           Integer.toString(Math.max(declaredPrecision(first), declaredPrecision(second))));
     }
@@ -597,6 +614,19 @@ public final class IntervalExpressionTypes {
   public static Integer declaredPrecisionOrNull(Schema schema) {
     String precision = schema == null ? null : schema.getProp("jparq.temporal.precision");
     return precision == null ? null : Integer.parseInt(precision);
+  }
+
+  /**
+   * Reads the native-precision marker that keeps the shortest valid text form for
+   * a value function such as LOCALTIME, whose digits depend on the execution
+   * instant (#537).
+   *
+   * @param schema
+   *          declaration to inspect, possibly null
+   * @return whether the declaration keeps native value digits
+   */
+  public static boolean isNativePrecision(Schema schema) {
+    return schema != null && "true".equals(schema.getProp("jparq.temporal.nativePrecision"));
   }
 
   /**
@@ -688,13 +718,38 @@ public final class IntervalExpressionTypes {
         return null;
       }
       type = branchType;
-      int digits = temporalPrecision(branch, columns, subqueries);
+      int digits = combinedTemporalPrecision(branch, columns, subqueries);
       if (digits > precision) {
         widest = branch;
         precision = digits;
       }
     }
     return widest == null ? null : resolveTemporal(widest, columns, subqueries);
+  }
+
+  /**
+   * Resolves the fractional-second digits an expression contributes to a combined
+   * temporal declaration. LOCALTIME is the native-precision current local time
+   * value: ISO/IEC 9075-2 6.32 SR 2 b defines it as a CAST of CURRENT_TIME to
+   * TIME without time zone, and 6.1 SR 34 gives an unstated time precision the
+   * implicit 0, so it is TIME(0) and contributes no digits of its own even though
+   * JParq's wall-clock value keeps microseconds (#537). Arithmetic results keep
+   * the value's own precision through {@link #temporalPrecision}.
+   *
+   * @param expression
+   *          temporal expression
+   * @param columns
+   *          input declarations
+   * @param subqueries
+   *          scalar declarations
+   * @return digits contributed to a combined declaration
+   */
+  private static int combinedTemporalPrecision(Expression expression, Function<Column, Schema> columns,
+      Function<Select, Schema> subqueries) {
+    Expression value = ExpressionEvaluator.unwrapParenthesis(expression);
+    return value instanceof TimeKeyExpression key && "LOCALTIME".equalsIgnoreCase(key.getStringValue())
+        ? 0
+        : temporalPrecision(expression, columns, subqueries);
   }
 
   /**
@@ -745,16 +800,7 @@ public final class IntervalExpressionTypes {
           ? Integer.parseInt(declared.group(1))
           : temporalType(value, columns, subqueries) == Types.TIMESTAMP ? 6 : 0;
     }
-    if (value instanceof TimeKeyExpression key) {
-      // LOCALTIME is the native-precision current local time value. The SQL
-      // standard types it as TIME without time zone (ISO/IEC 9075-2 6.32 SR 2 b)
-      // and carries no fixed fractional precision, so it must not contribute the
-      // conservative nine-digit default to a combined declaration; a stored
-      // branch's declared precision wins instead. Other time keywords keep the
-      // conservative default.
-      return "LOCALTIME".equalsIgnoreCase(key.getStringValue()) ? 0 : 9;
-    }
-    if (value instanceof net.sf.jsqlparser.expression.Function) {
+    if (value instanceof TimeKeyExpression || value instanceof net.sf.jsqlparser.expression.Function) {
       return 9;
     }
     String text = value == null ? "" : value.toString();

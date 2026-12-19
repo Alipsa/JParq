@@ -473,12 +473,13 @@ class TimeTextFormatTest {
 
   /**
    * A set operation mixing a stored millisecond TIME column with the native
-   * precision LOCALTIME keyword keeps the stored branch's declared precision: the
-   * keyword carries no fixed fractional precision of its own (LOCALTIME is TIME
-   * without time zone per ISO/IEC 9075-2 6.32 SR 2 b), so the combined
-   * declaration prints exactly three fraction digits in either branch order. The
-   * wall-clock LOCALTIME row is asserted only by its digit count because its
-   * value depends on the execution instant.
+   * precision LOCALTIME keyword keeps the stored branch's declared precision:
+   * LOCALTIME is TIME(0) (ISO/IEC 9075-2 6.32 SR 2 b defines it as a CAST of
+   * CURRENT_TIME to TIME without time zone; 6.1 SR 34 gives the implicit
+   * precision 0), so it contributes no digits and the combined declaration prints
+   * exactly three fraction digits in either branch order. The wall-clock
+   * LOCALTIME row is asserted only by its digit count because its value depends
+   * on the execution instant.
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -548,6 +549,122 @@ class TimeTextFormatTest {
         assertEquals(3, stored.size());
         assertTrue(stored.stream().allMatch(text -> text.matches("10:00:00\\.(?:000|250|500)[+-]\\d{2}:\\d{2}")),
             stored.toString());
+      }
+    }
+  }
+
+  /**
+   * LOCALTIME arithmetic keeps the value's own fractional precision: datetime
+   * subtraction declares the greater operand precision (ISO/IEC 9075-2 6.31 SR
+   * 5b) and LOCALTIME's wall-clock value keeps microseconds (#537), so the result
+   * prints the nine-digit fraction exactly like the other current-time keywords
+   * instead of dropping the fraction.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void localtimeArithmeticKeepsItsFraction(boolean predicate, boolean projection) throws Exception {
+    Pattern fraction = Pattern.compile("-?\\d{1,2}:\\d{2}:\\d{2}\\.\\d{9}");
+    for (String sql : List.of("SELECT LOCALTIME - TIME '00:00:00' FROM clocks",
+        "SELECT CAST((LOCALTIME - TIME '00:00:00') * 1 AS VARCHAR(40)) FROM clocks",
+        "SELECT JSON_OBJECT('a' VALUE LOCALTIME - TIME '00:00:00') FROM clocks", "SELECT LOCALTIME - t FROM clocks")) {
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        List<String> texts = new ArrayList<>();
+        while (result.next()) {
+          texts.add(result.getString(1));
+        }
+        assertEquals(3, texts.size());
+        for (String text : texts) {
+          assertTrue(text != null && (sql.startsWith("SELECT JSON_OBJECT")
+              ? text.matches("\\{\"a\":\"" + fraction.pattern() + "\"\\}")
+              : fraction.matcher(text).matches()), sql + " => " + texts);
+        }
+      }
+    }
+  }
+
+  /**
+   * A derived CASE or COALESCE mixing LOCALTIME with a stored millisecond TIME
+   * column declares TIME(max(0, 3)) (ISO/IEC 9075-2 9.5 SR 3 e; LOCALTIME is
+   * TIME(0) per 6.32 SR 2 b and 6.1 SR 34), so the value-inferred column keeps
+   * the stored precision and prints exactly three fraction digits in every branch
+   * order instead of dropping the stored fraction.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void derivedConditionalWithLocaltimeKeepsStoredPrecision(boolean predicate, boolean projection) throws Exception {
+    Pattern three = Pattern.compile("\\d{1,2}:\\d{2}:\\d{2}\\.\\d{3}");
+    for (String sql : List.of(
+        "SELECT CAST(x AS VARCHAR) FROM (SELECT CASE WHEN id = 1 THEN LOCALTIME ELSE t END AS x FROM clocks) d",
+        "SELECT CAST(x AS VARCHAR) FROM (SELECT CASE WHEN id = 1 THEN t ELSE LOCALTIME END AS x FROM clocks) d",
+        "SELECT CAST(x AS VARCHAR) FROM (SELECT COALESCE(LOCALTIME, t) AS x FROM clocks) d",
+        "SELECT CAST(x AS VARCHAR) FROM (SELECT COALESCE(t, LOCALTIME) AS x FROM clocks) d")) {
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        List<String> texts = new ArrayList<>();
+        while (result.next()) {
+          texts.add(result.getString(1));
+        }
+        assertEquals(3, texts.size());
+        assertTrue(texts.stream().allMatch(text -> text != null && three.matcher(text).matches()),
+            sql + " => " + texts);
+      }
+    }
+  }
+
+  /**
+   * A direct CASE or COALESCE mixing LOCALTIME with a stored millisecond TIME
+   * column prints the same uniform three-digit width in every branch order: the
+   * common declaration keeps the stored precision (ISO/IEC 9075-2 9.5 SR 3 e) and
+   * the native-precision LOCALTIME marker must not survive into it.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void directConditionalWithLocaltimeKeepsStoredPrecision(boolean predicate, boolean projection) throws Exception {
+    Pattern three = Pattern.compile("\\d{1,2}:\\d{2}:\\d{2}\\.\\d{3}");
+    for (String sql : List.of("SELECT CAST(CASE WHEN id = 1 THEN LOCALTIME ELSE t END AS VARCHAR) FROM clocks",
+        "SELECT CAST(CASE WHEN id = 1 THEN t ELSE LOCALTIME END AS VARCHAR) FROM clocks",
+        "SELECT CAST(COALESCE(LOCALTIME, t) AS VARCHAR) FROM clocks",
+        "SELECT CAST(COALESCE(t, LOCALTIME) AS VARCHAR) FROM clocks")) {
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        List<String> texts = new ArrayList<>();
+        while (result.next()) {
+          texts.add(result.getString(1));
+        }
+        assertEquals(3, texts.size());
+        assertTrue(texts.stream().allMatch(text -> text != null && three.matcher(text).matches()),
+            sql + " => " + texts);
       }
     }
   }

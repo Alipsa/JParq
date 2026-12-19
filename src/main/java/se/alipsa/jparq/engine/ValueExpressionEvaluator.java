@@ -732,7 +732,7 @@ public final class ValueExpressionEvaluator {
       return null;
     }
     Schema source = valueSchema(cast.getLeftExpression());
-    if (source == null || "true".equals(source.getProp("jparq.temporal.nativePrecision"))) {
+    if (source == null || IntervalExpressionTypes.isNativePrecision(source)) {
       return null;
     }
     return JdbcTypeMapper.mapSchemaToJdbcType(source) == Types.TIME

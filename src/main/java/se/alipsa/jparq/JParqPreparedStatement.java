@@ -5386,14 +5386,16 @@ public class JParqPreparedStatement implements PreparedStatement {
       return inferred;
     }
     Schema declaration = JdbcTypeMapper.nonNullSchema(declared);
-    String offsetPrecision = declaration == null ? null : declaration.getProp("jparq.temporal.precision");
-    if (offsetPrecision != null && TemporalValueType.fromSchema(inferred) == TemporalValueType.OFFSET_TIME) {
-      // Value inference cannot recover a declared offset-time precision: window
-      // and set-operation columns carry it from the producing statement's
-      // declaration so character text and JSON print the same digits
-      // (ISO/IEC 9075-2 6.13 GR 11 d).
+    String declaredTimePrecision = declaration == null ? null : declaration.getProp("jparq.temporal.precision");
+    TemporalValueType family = TemporalValueType.fromSchema(inferred);
+    if (declaredTimePrecision != null
+        && (family == TemporalValueType.OFFSET_TIME || family == TemporalValueType.LOCAL_TIME)) {
+      // Value inference cannot recover a declared offset-time or local-time
+      // precision: window, set-operation and conditional columns carry it from
+      // the producing statement's declaration so character text and JSON print
+      // the same digits (ISO/IEC 9075-2 6.13 GR 11 d).
       Schema copy = IntervalExpressionTypes.copyWithProps(inferred);
-      copy.addProp("jparq.temporal.precision", offsetPrecision);
+      copy.addProp("jparq.temporal.precision", declaredTimePrecision);
       return copy;
     }
     if (JdbcTypeMapper.mapSchemaToJdbcType(declaration) != Types.TIMESTAMP) {

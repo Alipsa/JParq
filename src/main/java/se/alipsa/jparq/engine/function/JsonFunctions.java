@@ -879,7 +879,7 @@ public final class JsonFunctions {
     String declared = schema.getProp("jparq.temporal.precision");
     int precision = declared != null
         ? Integer.parseInt(declared)
-        : "true".equals(schema.getProp("jparq.temporal.nativePrecision"))
+        : IntervalExpressionTypes.isNativePrecision(schema)
             ? -1
             : schema.getLogicalType() instanceof LogicalTypes.TimeMillis
                 ? 3
