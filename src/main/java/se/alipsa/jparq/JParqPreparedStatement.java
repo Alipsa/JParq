@@ -6702,7 +6702,7 @@ public class JParqPreparedStatement implements PreparedStatement {
     }
     for (int i = 1; i <= parameterCount; i++) {
       if (!parameters.containsKey(i)) {
-        throw new SQLException("Parameter " + i + " is not set");
+        throw new SQLException("Parameter " + i + " is not set", "07001");
       }
     }
     for (Integer index : parameters.keySet()) {
