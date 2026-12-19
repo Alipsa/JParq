@@ -472,6 +472,87 @@ class TimeTextFormatTest {
   }
 
   /**
+   * A set operation mixing a stored millisecond TIME column with the native
+   * precision LOCALTIME keyword keeps the stored branch's declared precision: the
+   * keyword carries no fixed fractional precision of its own (LOCALTIME is TIME
+   * without time zone per ISO/IEC 9075-2 6.32 SR 2 b), so the combined
+   * declaration prints exactly three fraction digits in either branch order. The
+   * wall-clock LOCALTIME row is asserted only by its digit count because its
+   * value depends on the execution instant.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void setOperationWithLocaltimeKeepsStoredTimePrecision(boolean predicate, boolean projection) throws Exception {
+    for (String sql : List.of("SELECT CAST(x AS VARCHAR) FROM (SELECT t AS x FROM clocks UNION ALL SELECT LOCALTIME) d",
+        "SELECT CAST(x AS VARCHAR) FROM (SELECT LOCALTIME AS x UNION ALL SELECT t AS x FROM clocks) d")) {
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        List<String> texts = new ArrayList<>();
+        while (result.next()) {
+          texts.add(result.getString(1));
+        }
+        assertEquals(4, texts.size());
+        assertTrue(texts.stream().allMatch(text -> text != null && text.matches("\\d{2}:\\d{2}:\\d{2}\\.\\d{3}")),
+            texts.toString());
+        assertTrue(texts.containsAll(List.of("10:00:00.000", "10:00:00.250", "10:00:00.500")), texts.toString());
+      }
+    }
+  }
+
+  /**
+   * A set operation mixing a stored millisecond TIME column with CURRENT_TIME
+   * keeps the stored branch's logical precision in the combined offset
+   * declaration even though neither branch declares a precision explicitly
+   * (ISO/IEC 9075-2 9.5 SR 3 e), so the wall-clock rows print three fraction
+   * digits with the session offset. CURRENT_TIME is native precision and keeps
+   * the same three-digit width.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void setOperationWithCurrentTimeKeepsStoredTimePrecision(boolean predicate, boolean projection) throws Exception {
+    for (String sql : List.of(
+        "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT t AS x FROM clocks UNION ALL SELECT CURRENT_TIME) d",
+        "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT CURRENT_TIME AS x UNION ALL SELECT t AS x FROM clocks) d")) {
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        List<String> texts = new ArrayList<>();
+        while (result.next()) {
+          texts.add(result.getString(1));
+        }
+        assertEquals(4, texts.size());
+        assertTrue(
+            texts.stream()
+                .allMatch(text -> text != null && text.matches("\\d{2}:\\d{2}:\\d{2}\\.\\d{3}[+-]\\d{2}:\\d{2}")),
+            texts.toString());
+        List<String> stored = texts.stream().filter(text -> text.startsWith("10:00:00.")).sorted().toList();
+        assertEquals(3, stored.size());
+        assertTrue(stored.stream().allMatch(text -> text.matches("10:00:00\\.(?:000|250|500)[+-]\\d{2}:\\d{2}")),
+            stored.toString());
+      }
+    }
+  }
+
+  /**
    * A conditional over nullable TIME columns keeps the widest storage precision
    * and lets a NULL branch value through: the combined declaration stays nullable
    * and prints the microsecond digit count of the non-null branches.
