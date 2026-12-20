@@ -41,7 +41,9 @@ class TimeTextFormatTest {
    * Writes both TIME logical types with zero, 250 and 500 millisecond fractions;
    * the microsecond column stores the same values without sub-millisecond digits,
    * which the JDBC time value model truncates (#658). The nullable column
-   * exercises nullable TIME declarations in conditionals and set operations.
+   * exercises nullable TIME declarations in conditionals and set operations. The
+   * text table stores the same clock values as character text for comparing
+   * folded TIME-to-character predicates against row evaluation.
    *
    * @throws Exception
    *           if a fixture cannot be written
@@ -58,6 +60,10 @@ class TimeTextFormatTest {
         List.of(Arrays.asList(1, 36_000_000, 36_000_000_000L, 36_000_500),
             Arrays.asList(2, 36_000_500, 36_000_500_000L, null),
             Arrays.asList(3, 36_000_250, 36_000_250_000L, 36_000_250)));
+    Schema clockText = SchemaBuilder.record("clocktext").fields().requiredInt("id").name("s")
+        .type(Schema.create(Schema.Type.STRING)).noDefault().endRecord();
+    write(clockText, List.of(List.of(1, "10:00:00.000"), List.of(2, "10:00:00.500"), List.of(3, "10:00:00.250")),
+        "clocktext.parquet");
   }
 
   /**
@@ -479,7 +485,9 @@ class TimeTextFormatTest {
    * precision 0), so it contributes no digits and the combined declaration prints
    * exactly three fraction digits in either branch order. The wall-clock
    * LOCALTIME row is asserted only by its digit count because its value depends
-   * on the execution instant.
+   * on the execution instant; rows are separated by a tag column instead of a
+   * value prefix, so a wall-clock row reading 10:00:00 cannot collide with the
+   * stored rows.
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -493,19 +501,26 @@ class TimeTextFormatTest {
       "true,true", "true,false", "false,true", "false,false"
   })
   void setOperationWithLocaltimeKeepsStoredTimePrecision(boolean predicate, boolean projection) throws Exception {
-    for (String sql : List.of("SELECT CAST(x AS VARCHAR) FROM (SELECT t AS x FROM clocks UNION ALL SELECT LOCALTIME) d",
-        "SELECT CAST(x AS VARCHAR) FROM (SELECT LOCALTIME AS x UNION ALL SELECT t AS x FROM clocks) d")) {
+    for (String sql : List.of(
+        "SELECT CAST(x AS VARCHAR), tag FROM (SELECT t AS x, 'stored' AS tag FROM clocks"
+            + " UNION ALL SELECT LOCALTIME, 'local') d",
+        "SELECT CAST(x AS VARCHAR), tag FROM (SELECT LOCALTIME AS x, 'local' AS tag"
+            + " UNION ALL SELECT t AS x, 'stored' AS tag FROM clocks) d")) {
       try (var connection = connection(predicate, projection);
           var statement = connection.createStatement();
           var result = statement.executeQuery(sql)) {
-        List<String> texts = new ArrayList<>();
+        List<String> stored = new ArrayList<>();
+        List<String> wall = new ArrayList<>();
         while (result.next()) {
-          texts.add(result.getString(1));
+          if (Objects.equals("stored", result.getString(2))) {
+            stored.add(result.getString(1));
+          } else {
+            wall.add(result.getString(1));
+          }
         }
-        assertEquals(4, texts.size());
-        assertTrue(texts.stream().allMatch(text -> text != null && text.matches("\\d{2}:\\d{2}:\\d{2}\\.\\d{3}")),
-            texts.toString());
-        assertTrue(texts.containsAll(List.of("10:00:00.000", "10:00:00.250", "10:00:00.500")), texts.toString());
+        assertEquals(List.of("10:00:00.000", "10:00:00.250", "10:00:00.500"), stored.stream().sorted().toList(), sql);
+        assertEquals(1, wall.size(), sql);
+        assertTrue(wall.get(0) != null && wall.get(0).matches("\\d{2}:\\d{2}:\\d{2}\\.\\d{3}"), sql + " => " + wall);
       }
     }
   }
@@ -516,7 +531,9 @@ class TimeTextFormatTest {
    * declaration even though neither branch declares a precision explicitly
    * (ISO/IEC 9075-2 9.5 SR 3 e), so the wall-clock rows print three fraction
    * digits with the session offset. CURRENT_TIME is native precision and keeps
-   * the same three-digit width.
+   * the same three-digit width. Rows are separated by a tag column instead of a
+   * value prefix, so a CURRENT_TIME row reading 10:00:00 cannot collide with the
+   * stored rows.
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -531,24 +548,30 @@ class TimeTextFormatTest {
   })
   void setOperationWithCurrentTimeKeepsStoredTimePrecision(boolean predicate, boolean projection) throws Exception {
     for (String sql : List.of(
-        "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT t AS x FROM clocks UNION ALL SELECT CURRENT_TIME) d",
-        "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT CURRENT_TIME AS x UNION ALL SELECT t AS x FROM clocks) d")) {
+        "SELECT CAST(x AS VARCHAR(40)), tag FROM (SELECT t AS x, 'stored' AS tag FROM clocks"
+            + " UNION ALL SELECT CURRENT_TIME, 'current') d",
+        "SELECT CAST(x AS VARCHAR(40)), tag FROM (SELECT CURRENT_TIME AS x, 'current' AS tag"
+            + " UNION ALL SELECT t AS x, 'stored' AS tag FROM clocks) d")) {
       try (var connection = connection(predicate, projection);
           var statement = connection.createStatement();
           var result = statement.executeQuery(sql)) {
-        List<String> texts = new ArrayList<>();
+        List<String> stored = new ArrayList<>();
+        List<String> wall = new ArrayList<>();
         while (result.next()) {
-          texts.add(result.getString(1));
+          if (Objects.equals("stored", result.getString(2))) {
+            stored.add(result.getString(1));
+          } else {
+            wall.add(result.getString(1));
+          }
         }
-        assertEquals(4, texts.size());
+        assertEquals(3, stored.size(), sql);
         assertTrue(
-            texts.stream()
-                .allMatch(text -> text != null && text.matches("\\d{2}:\\d{2}:\\d{2}\\.\\d{3}[+-]\\d{2}:\\d{2}")),
-            texts.toString());
-        List<String> stored = texts.stream().filter(text -> text.startsWith("10:00:00.")).sorted().toList();
-        assertEquals(3, stored.size());
-        assertTrue(stored.stream().allMatch(text -> text.matches("10:00:00\\.(?:000|250|500)[+-]\\d{2}:\\d{2}")),
-            stored.toString());
+            stored.stream()
+                .allMatch(text -> text != null && text.matches("10:00:00\\.(?:000|250|500)[+-]\\d{2}:\\d{2}")),
+            sql + " => " + stored);
+        assertEquals(1, wall.size(), sql);
+        assertTrue(wall.get(0) != null && wall.get(0).matches("\\d{2}:\\d{2}:\\d{2}\\.\\d{3}[+-]\\d{2}:\\d{2}"),
+            sql + " => " + wall);
       }
     }
   }
@@ -778,6 +801,276 @@ class TimeTextFormatTest {
   }
 
   /**
+   * A set operation between TIME and TIME WITH TIME ZONE branches keeps the
+   * widest declared precision of the two casts (ISO/IEC 9075-2 9.5 SR 3 e): the
+   * merge reads each branch's declared schema, so a TIME(1) cast paired with a
+   * TIME(0) WITH TIME ZONE cast prints one fraction digit in either branch order
+   * and two TIME(0) casts print none.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void setOperationOffsetTimeMergeKeepsDeclaredPrecisions(boolean predicate, boolean projection) throws Exception {
+    Pattern one = Pattern.compile("\\d{2}:00:00\\.0[+-]\\d{2}:\\d{2}");
+    Pattern zero = Pattern.compile("\\d{2}:00:00[+-]\\d{2}:\\d{2}");
+    for (String sql : List.of(
+        "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT CAST(TIME '10:00:00' AS TIME(1)) AS x"
+            + " UNION ALL SELECT CAST(TIME '11:00:00' AS TIME(0) WITH TIME ZONE)) d",
+        "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT CAST(TIME '11:00:00' AS TIME(0) WITH TIME ZONE) AS x"
+            + " UNION ALL SELECT CAST(TIME '10:00:00' AS TIME(1))) d",
+        "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT CAST(TIME '10:00:00' AS TIME(0)) AS x"
+            + " UNION ALL SELECT CAST(TIME '11:00:00' AS TIME(0) WITH TIME ZONE)) d",
+        "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT CAST(TIME '11:00:00' AS TIME(0) WITH TIME ZONE) AS x"
+            + " UNION ALL SELECT CAST(TIME '10:00:00' AS TIME(0))) d")) {
+      Pattern expected = sql.contains("TIME(1)") ? one : zero;
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        List<String> texts = new ArrayList<>();
+        while (result.next()) {
+          texts.add(result.getString(1));
+        }
+        assertEquals(2, texts.size(), sql);
+        assertTrue(texts.stream().allMatch(text -> text != null && expected.matcher(text).matches()),
+            sql + " => " + texts);
+        assertTrue(texts.stream().anyMatch(text -> text.startsWith("10:00:00")), sql + " => " + texts);
+        assertTrue(texts.stream().anyMatch(text -> text.startsWith("11:00:00")), sql + " => " + texts);
+      }
+    }
+  }
+
+  /**
+   * A time literal and CURRENT_TIME merge into the offset family without
+   * inventing digits: the literal declares its text fraction (none here) and
+   * CURRENT_TIME contributes no declaration, so both rows print whole seconds
+   * with the session offset, and JSON_ARRAY renders the same width (ISO/IEC
+   * 9075-2 9.5 SR 3 e; 6.13 GR 11 d).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void setOperationLiteralWithCurrentTimePrintsWholeSeconds(boolean predicate, boolean projection) throws Exception {
+    Pattern wholeSeconds = Pattern.compile("\\d{2}:\\d{2}:\\d{2}[+-]\\d{2}:\\d{2}");
+    for (String sql : List.of(
+        "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT TIME '10:00:00' AS x UNION ALL SELECT CURRENT_TIME) d",
+        "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT CURRENT_TIME AS x UNION ALL SELECT TIME '10:00:00') d")) {
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        List<String> texts = new ArrayList<>();
+        while (result.next()) {
+          texts.add(result.getString(1));
+        }
+        assertEquals(2, texts.size(), sql);
+        assertTrue(texts.stream().allMatch(text -> text != null && wholeSeconds.matcher(text).matches()),
+            sql + " => " + texts);
+        assertTrue(texts.stream().anyMatch(text -> text.startsWith("10:00:00")), sql + " => " + texts);
+      }
+    }
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement
+            .executeQuery("SELECT JSON_ARRAY(x) FROM (SELECT TIME '10:00:00' AS x UNION ALL SELECT CURRENT_TIME) d")) {
+      List<String> jsons = new ArrayList<>();
+      while (result.next()) {
+        jsons.add(result.getString(1));
+      }
+      assertEquals(2, jsons.size());
+      assertTrue(jsons.stream().allMatch(json -> json.matches("\\[\"\\d{2}:\\d{2}:\\d{2}(Z|[+-]\\d{2}:\\d{2})\"\\]")),
+          jsons.toString());
+      assertTrue(jsons.stream().anyMatch(json -> json.matches("\\[\"10:00:00(Z|[+-]\\d{2}:\\d{2})\"\\]")),
+          jsons.toString());
+    }
+  }
+
+  /**
+   * LOCALTIME merged with a known-precision TIME WITH TIME ZONE cast takes the
+   * cast's declared precision: the native-precision side contributes no digits
+   * (ISO/IEC 9075-2 6.32 SR 2 b; 6.1 SR 34), so a TIME(0) WITH TIME ZONE partner
+   * prints whole seconds with the session offset in either branch order. With
+   * CURRENT_TIME, which declares no precision either, both rows keep the shortest
+   * valid native form like the set operation baseline.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void setOperationWithLocaltimeFollowsKnownSidePrecision(boolean predicate, boolean projection) throws Exception {
+    Pattern wholeSeconds = Pattern.compile("\\d{2}:\\d{2}:\\d{2}[+-]\\d{2}:\\d{2}");
+    Pattern nativeForm = Pattern.compile("\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?[+-]\\d{2}:\\d{2}");
+    for (String sql : List.of(
+        "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT LOCALTIME AS x"
+            + " UNION ALL SELECT CAST(TIME '10:00:00' AS TIME(0) WITH TIME ZONE)) d",
+        "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT CAST(TIME '10:00:00' AS TIME(0) WITH TIME ZONE) AS x"
+            + " UNION ALL SELECT LOCALTIME) d")) {
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        List<String> texts = new ArrayList<>();
+        while (result.next()) {
+          texts.add(result.getString(1));
+        }
+        assertEquals(2, texts.size(), sql);
+        assertTrue(texts.stream().allMatch(text -> text != null && wholeSeconds.matcher(text).matches()),
+            sql + " => " + texts);
+        assertTrue(texts.stream().anyMatch(text -> text.startsWith("10:00:00")), sql + " => " + texts);
+      }
+    }
+    for (String sql : List.of(
+        "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT LOCALTIME AS x UNION ALL SELECT CURRENT_TIME) d",
+        "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT CURRENT_TIME AS x UNION ALL SELECT LOCALTIME) d")) {
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        List<String> texts = new ArrayList<>();
+        while (result.next()) {
+          texts.add(result.getString(1));
+        }
+        assertEquals(2, texts.size(), sql);
+        assertTrue(texts.stream().allMatch(text -> text != null && nativeForm.matcher(text).matches()),
+            sql + " => " + texts);
+      }
+    }
+  }
+
+  /**
+   * A conditional mixing LOCALTIME with a TIME WITH TIME ZONE branch follows the
+   * same known-side rule as the set operations: a cast declaring a precision wins
+   * and the native-precision LOCALTIME marker is dropped, so the character text
+   * and JSON_ARRAY print exactly the declared digits in either branch order. With
+   * CURRENT_TIME, which declares no precision, the conditional keeps the shortest
+   * valid native form like the set operation baseline.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void conditionalWithLocaltimeFollowsKnownSidePrecision(boolean predicate, boolean projection) throws Exception {
+    Pattern wholeSeconds = Pattern.compile("\\d{2}:\\d{2}:\\d{2}[+-]\\d{2}:\\d{2}");
+    Pattern three = Pattern.compile("\\d{2}:\\d{2}:\\d{2}\\.\\d{3}[+-]\\d{2}:\\d{2}");
+    Pattern nativeForm = Pattern.compile("\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?[+-]\\d{2}:\\d{2}");
+    for (String sql : List.of(
+        "SELECT CAST(CASE WHEN id = 1 THEN LOCALTIME"
+            + " ELSE CAST(TIME '10:00:00' AS TIME(0) WITH TIME ZONE) END AS VARCHAR(40)) FROM clocks",
+        "SELECT CAST(CASE WHEN id = 1 THEN CAST(TIME '10:00:00' AS TIME(0) WITH TIME ZONE)"
+            + " ELSE LOCALTIME END AS VARCHAR(40)) FROM clocks",
+        "SELECT CAST(CASE WHEN id = 1 THEN LOCALTIME"
+            + " ELSE CAST(TIME '10:00:00' AS TIME(3) WITH TIME ZONE) END AS VARCHAR(40)) FROM clocks",
+        "SELECT CAST(CASE WHEN id = 1 THEN CAST(TIME '10:00:00' AS TIME(3) WITH TIME ZONE)"
+            + " ELSE LOCALTIME END AS VARCHAR(40)) FROM clocks")) {
+      Pattern expected = sql.contains("TIME(0)") ? wholeSeconds : three;
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        List<String> texts = new ArrayList<>();
+        while (result.next()) {
+          texts.add(result.getString(1));
+        }
+        assertEquals(3, texts.size(), sql);
+        assertTrue(texts.stream().allMatch(text -> text != null && expected.matcher(text).matches()),
+            sql + " => " + texts);
+      }
+    }
+    for (String sql : List.of(
+        "SELECT CAST(CASE WHEN id = 1 THEN LOCALTIME ELSE CURRENT_TIME END AS VARCHAR(40)) FROM clocks",
+        "SELECT CAST(CASE WHEN id = 1 THEN CURRENT_TIME ELSE LOCALTIME END AS VARCHAR(40)) FROM clocks")) {
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        List<String> texts = new ArrayList<>();
+        while (result.next()) {
+          texts.add(result.getString(1));
+        }
+        assertEquals(3, texts.size(), sql);
+        assertTrue(texts.stream().allMatch(text -> text != null && nativeForm.matcher(text).matches()),
+            sql + " => " + texts);
+      }
+    }
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT JSON_ARRAY(CASE WHEN id = 1 THEN LOCALTIME"
+            + " ELSE CAST(TIME '10:00:00' AS TIME(0) WITH TIME ZONE) END) FROM clocks")) {
+      List<String> jsons = new ArrayList<>();
+      while (result.next()) {
+        jsons.add(result.getString(1));
+      }
+      assertEquals(3, jsons.size());
+      assertTrue(jsons.stream().allMatch(json -> json.matches("\\[\"\\d{2}:\\d{2}:\\d{2}(Z|[+-]\\d{2}:\\d{2})\"\\]")),
+          jsons.toString());
+    }
+  }
+
+  /**
+   * A WHERE predicate comparing a stored string with a folded TIME-to-character
+   * cast agrees with the row-evaluation route in every pushdown setting: the fold
+   * fixes the fraction digit count from the operand's declared schema (ISO/IEC
+   * 9075-2 6.13 GR 11 d), so the folded text matches the same stored rows the
+   * unfolded comparison finds.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void foldedTimeCastPredicateMatchesStoredText(boolean predicate, boolean projection) throws Exception {
+    String[] queries = {
+        "SELECT id FROM clocktext WHERE s = CAST(TIME '10:00:00.500' AS VARCHAR)",
+        "SELECT id FROM clocktext WHERE s = CAST(CAST(TIME '10:00:00' AS TIME(3)) AS VARCHAR)",
+        "SELECT id FROM clocktext WHERE s IN (CAST(TIME '10:00:00.000' AS VARCHAR),"
+            + " CAST(TIME '10:00:00.250' AS VARCHAR))"
+    };
+    List<List<Integer>> expected = List.of(List.of(2), List.of(1), List.of(1, 3));
+    for (int i = 0; i < queries.length; i++) {
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(queries[i])) {
+        List<Integer> ids = new ArrayList<>();
+        while (result.next()) {
+          ids.add(result.getInt(1));
+        }
+        ids.sort(Integer::compareTo);
+        assertEquals(expected.get(i), ids, queries[i]);
+      }
+    }
+  }
+
+  /**
    * Tests whether text is the expected TIME WITH TIME ZONE literal carrying any
    * session offset.
    *
@@ -868,7 +1161,7 @@ class TimeTextFormatTest {
   }
 
   /**
-   * Writes the fixture rows as a Parquet file.
+   * Writes the fixture rows as a Parquet file named clocks.parquet.
    *
    * @param schema
    *          table schema
@@ -878,7 +1171,23 @@ class TimeTextFormatTest {
    *           if writing fails
    */
   private void write(Schema schema, List<? extends List<?>> rows) throws Exception {
-    var path = new org.apache.hadoop.fs.Path(directory.resolve("clocks.parquet").toUri());
+    write(schema, rows, "clocks.parquet");
+  }
+
+  /**
+   * Writes the fixture rows as a Parquet file.
+   *
+   * @param schema
+   *          table schema
+   * @param rows
+   *          stored field values
+   * @param fileName
+   *          file name inside the fixture directory
+   * @throws Exception
+   *           if writing fails
+   */
+  private void write(Schema schema, List<? extends List<?>> rows, String fileName) throws Exception {
+    var path = new org.apache.hadoop.fs.Path(directory.resolve(fileName).toUri());
     try (
         var writer = AvroParquetWriter.<GenericRecord>builder(HadoopOutputFile.fromPath(path, new Configuration(false)))
             .withSchema(schema).withConf(new Configuration(false)).build()) {

@@ -87,6 +87,7 @@ public final class ValueExpressionEvaluator {
   private final Map<Expression, Optional<Schema>> valueSchemas = new IdentityHashMap<>();
   private final Map<CastExpression, Optional<DateTimeFunctions.BinaryCast>> binaryCasts = new IdentityHashMap<>();
   private final Map<CastExpression, Optional<IntervalCasts.Converter>> intervalCasts = new IdentityHashMap<>();
+  private final Map<CastExpression, Boolean> characterCastTargets = new IdentityHashMap<>();
   private final Map<TranscodingFunction, CastExpression> convertCasts = new IdentityHashMap<>();
   private final Map<String, String> caseInsensitiveIndex;
   private final Schema schema;
@@ -688,19 +689,30 @@ public final class ValueExpressionEvaluator {
       return promoted;
     }
     Object value = evalInternal(cast.getLeftExpression(), record);
-    return evaluateCast(cast, value, characterCastTarget(cast) ? characterTimePrecision(cast, value) : null);
+    // Only time values consume a source precision; gating on the value shape
+    // keeps every other character cast free of declaration lookups, and the
+    // answer is cached per cast expression for the time values that remain.
+    boolean timeValue = value instanceof Time || value instanceof LocalTime || value instanceof OffsetTime;
+    return evaluateCast(cast, value,
+        timeValue && characterCastTarget(cast) ? characterTimePrecision(cast, value) : null);
   }
 
   /**
    * Identifies CAST targets whose converted value is character text, the only
    * targets that consume the source TIME precision fixing the fraction digit
-   * count of the text.
+   * count of the text. The answer is cached per cast expression, the same way the
+   * binary and interval casts are, so repeated rows do not re-parse the target
+   * type name.
    *
    * @param cast
    *          cast expression
    * @return whether the target is a character type
    */
-  private static boolean characterCastTarget(CastExpression cast) {
+  private boolean characterCastTarget(CastExpression cast) {
+    return characterCastTargets.computeIfAbsent(cast, ValueExpressionEvaluator::isCharacterCastTarget);
+  }
+
+  private static boolean isCharacterCastTarget(CastExpression cast) {
     ColDataType type = cast.getColDataType();
     if (type == null) {
       return false;
@@ -712,10 +724,9 @@ public final class ValueExpressionEvaluator {
 
   /**
    * Resolves the source declared precision fixing the fraction digit count of
-   * TIME character text per ISO/IEC 9075-2 6.13 GR 11 d): a storage-backed TIME
-   * declaration prints exactly its precision, while native-precision
-   * declarations, non-time sources, and unknown declarations keep the shortest
-   * valid literal form.
+   * TIME character text from the operand's declared schema. The lookup is shared
+   * with the literal folder so both routes render the same text; see
+   * {@link ScalarExpressionSchemas#characterTextPrecision(Object, Schema)}.
    *
    * @param cast
    *          character CAST whose operand produced the value
@@ -725,40 +736,7 @@ public final class ValueExpressionEvaluator {
    *         form
    */
   private Integer characterTimePrecision(CastExpression cast, Object value) {
-    if (value instanceof OffsetTime) {
-      return offsetTimeTextPrecision(cast);
-    }
-    if (!(value instanceof Time) && !(value instanceof LocalTime)) {
-      return null;
-    }
-    Schema source = valueSchema(cast.getLeftExpression());
-    if (source == null || IntervalExpressionTypes.isNativePrecision(source)) {
-      return null;
-    }
-    return JdbcTypeMapper.mapSchemaToJdbcType(source) == Types.TIME
-        ? IntervalExpressionTypes.declaredPrecision(source)
-        : null;
-  }
-
-  /**
-   * Resolves the source declared precision of TIME WITH TIME ZONE character text
-   * from the operand's declared schema, the same way the wall-clock path resolves
-   * it. Offset cast declarations record their precision, zero when the cast
-   * declares none because the evaluation path truncates the value to whole
-   * seconds; a declaration without precision, such as a stored offset column or
-   * CURRENT_TIME, keeps the shortest valid literal form.
-   *
-   * @param cast
-   *          character CAST whose operand produced the offset time value
-   * @return fractional-second digit count for time text, or null for the shortest
-   *         form
-   */
-  private Integer offsetTimeTextPrecision(CastExpression cast) {
-    Schema source = valueSchema(cast.getLeftExpression());
-    if (source == null || JdbcTypeMapper.mapSchemaToJdbcType(source) != Types.TIME_WITH_TIMEZONE) {
-      return null;
-    }
-    return IntervalExpressionTypes.declaredPrecisionOrNull(source);
+    return ScalarExpressionSchemas.characterTextPrecision(value, valueSchema(cast.getLeftExpression()));
   }
 
   /**

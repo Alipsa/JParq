@@ -59,6 +59,7 @@ import se.alipsa.jparq.engine.SqlExceptions;
 import se.alipsa.jparq.engine.SqlText;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
 import se.alipsa.jparq.helper.TemporalInterval;
+import se.alipsa.jparq.helper.TimeValues;
 
 /**
  * Utility methods for evaluating SQL date/time functions and literal casts.
@@ -818,14 +819,16 @@ public final class DateTimeFunctions {
   }
 
   /**
-   * Reads a JDBC time's local clock fields including its stored milliseconds.
+   * Reads a JDBC time's local clock fields including its stored milliseconds. The
+   * reading is shared with the character text renderer through
+   * {@link TimeValues#toLocalTime(Time)}.
    *
    * @param time
    *          the JDBC time
    * @return the local time with millisecond precision
    */
   public static LocalTime toLocalTime(Time time) {
-    return time.toLocalTime().withNano((int) Math.floorMod(time.getTime(), 1000L) * 1_000_000);
+    return TimeValues.toLocalTime(time);
   }
 
   private static LocalTime toLocalTime(Object value) {

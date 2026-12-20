@@ -541,8 +541,11 @@ public final class IntervalExpressionTypes {
    * declares one explicitly or stores a datetime logical type that implies one,
    * so a stored TIME branch contributes its storage precision even without an
    * explicit declaration; two inputs with neither keep the shortest valid text
-   * form. A null input carries the other side's declared precision, matching
-   * {@link #commonTemporal}.
+   * form. A native-precision side such as LOCALTIME contributes no digits of its
+   * own, the same known-side rule as {@link #commonTemporal}: the other side's
+   * declared precision wins when it has one, and the declaration keeps the
+   * shortest form when neither side has a known precision. A null input carries
+   * the other side's declared precision unless that side keeps native digits.
    *
    * @param first
    *          one of the two declarations, possibly null
@@ -555,7 +558,7 @@ public final class IntervalExpressionTypes {
     if (first == null || second == null) {
       Schema present = first == null ? second : first;
       Schema merged = TemporalValueType.OFFSET_TIME.schema();
-      if (present != null) {
+      if (present != null && !isNativePrecision(present)) {
         int precision = declaredPrecision(present);
         if (precision > 0) {
           merged.addProp("jparq.temporal.precision", Integer.toString(precision));
@@ -564,8 +567,18 @@ public final class IntervalExpressionTypes {
       return merged;
     }
     Schema merged = TemporalValueType.OFFSET_TIME.schema();
-    if (first.getProp("jparq.temporal.precision") != null || second.getProp("jparq.temporal.precision") != null
-        || logicalPrecision(first.getLogicalType()) > 0 || logicalPrecision(second.getLogicalType()) > 0) {
+    boolean nativeFirst = isNativePrecision(first);
+    boolean nativeSecond = isNativePrecision(second);
+    Schema candidate = nativeFirst != nativeSecond ? (nativeFirst ? second : first) : null;
+    Schema knownSide = candidate != null
+        && (candidate.getProp("jparq.temporal.precision") != null || logicalPrecision(candidate.getLogicalType()) > 0)
+            ? candidate
+            : null;
+    if (knownSide != null) {
+      merged.addProp("jparq.temporal.precision", Integer.toString(declaredPrecision(knownSide)));
+    } else if (!nativeFirst && !nativeSecond
+        && (first.getProp("jparq.temporal.precision") != null || second.getProp("jparq.temporal.precision") != null
+            || logicalPrecision(first.getLogicalType()) > 0 || logicalPrecision(second.getLogicalType()) > 0)) {
       merged.addProp("jparq.temporal.precision",
           Integer.toString(Math.max(declaredPrecision(first), declaredPrecision(second))));
     }

@@ -12,12 +12,13 @@ import java.time.OffsetTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoField;
+import java.time.temporal.TemporalAccessor;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.StringJoiner;
-import se.alipsa.jparq.engine.function.DateTimeFunctions;
 import se.alipsa.jparq.helper.TemporalInterval;
+import se.alipsa.jparq.helper.TimeValues;
 
 /**
  * Separates explicit SQL text conversion from implicit string operand coercion.
@@ -118,7 +119,7 @@ public final class SqlText {
       return OFFSET_TIME.format(time);
     }
     if (value instanceof Time time) {
-      return TIME_TEXT.format(DateTimeFunctions.toLocalTime(time));
+      return TIME_TEXT.format(TimeValues.toLocalTime(time));
     }
     if (value instanceof LocalTime local) {
       return TIME_TEXT.format(local);
@@ -145,19 +146,15 @@ public final class SqlText {
       return null;
     }
     if (value instanceof OffsetTime time) {
-      return precision != null && precision >= 0 && precision <= 9
-          ? OFFSET_TIME_FORMATTERS[precision].format(time)
-          : OFFSET_TIME.format(time);
+      return formatted(OFFSET_TIME_FORMATTERS, OFFSET_TIME, time, precision);
     }
     LocalTime local = value instanceof Time time
-        ? DateTimeFunctions.toLocalTime(time)
+        ? TimeValues.toLocalTime(time)
         : value instanceof LocalTime wall ? wall : null;
     if (local == null) {
       return cast(value);
     }
-    return precision != null && precision >= 0 && precision <= 9
-        ? TIME_FORMATTERS[precision].format(local)
-        : TIME_TEXT.format(local);
+    return formatted(TIME_FORMATTERS, TIME_TEXT, local, precision);
   }
 
   /**
@@ -176,9 +173,7 @@ public final class SqlText {
     if (value == null) {
       return null;
     }
-    return precision != null && precision >= 0 && precision <= 9
-        ? JSON_OFFSET_TIME_FORMATTERS[precision].format(value)
-        : DateTimeFormatter.ISO_OFFSET_TIME.format(value);
+    return formatted(JSON_OFFSET_TIME_FORMATTERS, DateTimeFormatter.ISO_OFFSET_TIME, value, precision);
   }
 
   /**
@@ -204,6 +199,29 @@ public final class SqlText {
       formatters[digits] = builder.toFormatter(Locale.ROOT);
     }
     return formatters;
+  }
+
+  /**
+   * Formats a temporal value with the exact-width formatter matching a declared
+   * fractional-second digit count, falling back to the shortest valid form for an
+   * unknown or unsupported digit count.
+   *
+   * @param formatters
+   *          exact-width formatters indexed by fractional-second digit count
+   * @param fallback
+   *          shortest-form formatter used for an unknown or unsupported digit
+   *          count
+   * @param value
+   *          value to format
+   * @param precision
+   *          declared fractional-second digit count, or null when unknown
+   * @return formatted text
+   */
+  private static String formatted(DateTimeFormatter[] formatters, DateTimeFormatter fallback, TemporalAccessor value,
+      Integer precision) {
+    return precision != null && precision >= 0 && precision <= 9
+        ? formatters[precision].format(value)
+        : fallback.format(value);
   }
 
   /**
