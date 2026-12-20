@@ -610,7 +610,7 @@ public final class IntervalExpressionTypes {
    *          non-null datetime declaration
    * @return fractional-second precision
    */
-  static int declaredPrecision(Schema schema) {
+  public static int declaredPrecision(Schema schema) {
     Integer declared = declaredPrecisionOrNull(schema);
     return declared != null ? declared : logicalPrecision(schema.getLogicalType());
   }

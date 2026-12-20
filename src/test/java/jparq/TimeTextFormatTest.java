@@ -1071,6 +1071,125 @@ class TimeTextFormatTest {
   }
 
   /**
+   * A set operation between a declared TIME cast and a conditional over a
+   * time-micros column keeps the widest declared precision (ISO/IEC 9075-2 9.5 SR
+   * 3 e; 6.13 GR 11 d): each branch's own statement resolves the conditional's
+   * column, so the microsecond storage precision wins over the literal fraction
+   * and every row prints six fraction digits. CURRENT_TIME keeps the same
+   * six-digit width with the session offset; rows are separated by a tag column
+   * so a wall-clock row cannot collide with the stored rows.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void setOperationConditionalOverMicrosColumnKeepsStoragePrecision(boolean predicate, boolean projection)
+      throws Exception {
+    Pattern six = Pattern.compile("\\d{2}:00:00\\.\\d{6}");
+    List<String> stored = List.of("10:00:00.000000", "10:00:00.250000", "10:00:00.500000");
+    for (String sql : List.of(
+        "SELECT CAST(x AS VARCHAR) FROM (SELECT CAST(TIME '09:00:00' AS TIME(0)) AS x FROM clocks"
+            + " UNION ALL SELECT COALESCE(u, TIME '10:00:00.1') FROM clocks) d",
+        "SELECT CAST(x AS VARCHAR) FROM (SELECT COALESCE(u, TIME '10:00:00.1') AS x FROM clocks"
+            + " UNION ALL SELECT CAST(TIME '09:00:00' AS TIME(0)) FROM clocks) d")) {
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        List<String> texts = new ArrayList<>();
+        while (result.next()) {
+          texts.add(result.getString(1));
+        }
+        assertEquals(6, texts.size(), sql);
+        assertTrue(texts.stream().allMatch(text -> text != null && six.matcher(text).matches()), sql + " => " + texts);
+        assertEquals(3, texts.stream().filter("09:00:00.000000"::equals).count(), sql);
+        assertEquals(stored, texts.stream().filter(text -> !"09:00:00.000000".equals(text)).sorted().toList(), sql);
+      }
+    }
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT CAST(x AS VARCHAR), tag FROM (SELECT CURRENT_TIME AS x,"
+            + " 'current' AS tag UNION ALL SELECT COALESCE(u, TIME '10:00:00.1'), 'stored' FROM clocks) d")) {
+      List<String> wall = new ArrayList<>();
+      List<String> storedTexts = new ArrayList<>();
+      while (result.next()) {
+        if (Objects.equals("current", result.getString(2))) {
+          wall.add(result.getString(1));
+        } else {
+          storedTexts.add(result.getString(1));
+        }
+      }
+      assertEquals(1, wall.size());
+      assertTrue(wall.get(0) != null && wall.get(0).matches("\\d{2}:\\d{2}:\\d{2}\\.\\d{6}[+-]\\d{2}:\\d{2}"),
+          wall.toString());
+      assertEquals(3, storedTexts.size());
+      assertTrue(
+          storedTexts.stream()
+              .allMatch(text -> text != null && text.matches("10:00:00\\.(?:000000|250000|500000)[+-]\\d{2}:\\d{2}")),
+          storedTexts.toString());
+    }
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement
+            .executeQuery("SELECT CAST(x AS VARCHAR) FROM (SELECT CASE WHEN id = 1 THEN u ELSE u END AS x FROM clocks"
+                + " UNION ALL SELECT TIME '10:00:00.1') d")) {
+      List<String> texts = new ArrayList<>();
+      while (result.next()) {
+        texts.add(result.getString(1));
+      }
+      assertEquals(4, texts.size());
+      assertTrue(texts.stream().allMatch(text -> text != null && six.matcher(text).matches()), texts.toString());
+      assertEquals(List.of("10:00:00.000000", "10:00:00.100000", "10:00:00.250000", "10:00:00.500000"),
+          texts.stream().sorted().toList());
+    }
+  }
+
+  /**
+   * A derived conditional over a time-micros column keeps the column's storage
+   * precision (ISO/IEC 9075-2 6.13 GR 11 d): value inference cannot recover the
+   * microseconds, so the derived column carries the declaration's storage
+   * precision and prints six fraction digits like the direct route, for COALESCE
+   * and CASE conditionals and the plain column alike.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void derivedConditionalOverMicrosColumnKeepsStoragePrecision(boolean predicate, boolean projection) throws Exception {
+    List<String> stored = List.of("10:00:00.000000", "10:00:00.250000", "10:00:00.500000");
+    for (String sql : List.of(
+        "SELECT CAST(x AS VARCHAR) FROM (SELECT COALESCE(u, TIME '10:00:00.1') AS x FROM clocks) d",
+        "SELECT CAST(x AS VARCHAR) FROM (SELECT COALESCE(u, u) AS x FROM clocks) d",
+        "SELECT CAST(x AS VARCHAR) FROM (SELECT CASE WHEN id = 1 THEN u ELSE u END AS x FROM clocks) d",
+        "SELECT CAST(x AS VARCHAR) FROM (SELECT u AS x FROM clocks) d",
+        "SELECT CAST(COALESCE(u, TIME '10:00:00.1') AS VARCHAR) FROM clocks",
+        "SELECT CAST(CASE WHEN id = 1 THEN u ELSE u END AS VARCHAR) FROM clocks")) {
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        List<String> texts = new ArrayList<>();
+        while (result.next()) {
+          texts.add(result.getString(1));
+        }
+        assertEquals(stored, texts.stream().sorted().toList(), sql);
+      }
+    }
+  }
+
+  /**
    * Tests whether text is the expected TIME WITH TIME ZONE literal carrying any
    * session offset.
    *

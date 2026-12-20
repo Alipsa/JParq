@@ -712,6 +712,14 @@ public final class ValueExpressionEvaluator {
     return characterCastTargets.computeIfAbsent(cast, ValueExpressionEvaluator::isCharacterCastTarget);
   }
 
+  /**
+   * Determines whether a CAST target declares a character type whose converted
+   * value is character text.
+   *
+   * @param cast
+   *          cast expression
+   * @return whether the target is a character type
+   */
   private static boolean isCharacterCastTarget(CastExpression cast) {
     ColDataType type = cast.getColDataType();
     if (type == null) {
