@@ -2,8 +2,10 @@ package se.alipsa.jparq.engine;
 
 import java.sql.JDBCType;
 import java.sql.Types;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -83,7 +85,45 @@ public final class IntervalExpressionTypes {
    */
   public static boolean isInterval(Expression expression, Function<Column, Schema> columns,
       Function<Select, Schema> subqueries) {
-    return resolve(expression, columns, subqueries) != null;
+    return resolve(expression, Resolution.of(columns, subqueries)) != null;
+  }
+
+  /**
+   * One top-level resolution scope: the column and scalar declaration resolvers
+   * plus the per-expression memo that keeps nested CASE/COALESCE resolution
+   * linear in nesting depth (#736). Every branch of a nested conditional
+   * re-enters {@code compositeTemporal} and {@code resolveTemporal} through
+   * {@code temporalType}, {@code combinedTemporalPrecision},
+   * {@code nativeTemporalDeclaration} and the tie check, so without the memo each
+   * nesting level re-resolves every level below it. Entries are keyed by
+   * expression identity - a parse tree gives every expression object exactly one
+   * position - and an absent key rather than a null value marks "not resolved
+   * yet", so a null result caches as a resolved null.
+   *
+   * @param columns
+   *          input column declarations
+   * @param subqueries
+   *          independently scoped scalar declarations
+   * @param composites
+   *          memoized {@code compositeTemporal} results
+   * @param resolutions
+   *          memoized {@code resolveTemporal} results
+   */
+  private record Resolution(Function<Column, Schema> columns, Function<Select, Schema> subqueries,
+      Map<Expression, Schema> composites, Map<Expression, Schema> resolutions) {
+
+    /**
+     * Opens a fresh resolution scope with empty memos.
+     *
+     * @param columns
+     *          input column declarations
+     * @param subqueries
+     *          independently scoped scalar declarations
+     * @return the new scope
+     */
+    static Resolution of(Function<Column, Schema> columns, Function<Select, Schema> subqueries) {
+      return new Resolution(columns, subqueries, new IdentityHashMap<>(), new IdentityHashMap<>());
+    }
   }
 
   /**
@@ -100,19 +140,32 @@ public final class IntervalExpressionTypes {
    */
   public static Schema resolve(Expression expression, Function<Column, Schema> columns,
       Function<Select, Schema> subqueries) {
+    return resolve(expression, Resolution.of(columns, subqueries));
+  }
+
+  /**
+   * Resolves an interval declaration within one open scope, sharing its memo.
+   *
+   * @param expression
+   *          expression to inspect
+   * @param resolution
+   *          the open resolution scope
+   * @return interval schema, or null for noninterval or unknown expressions
+   */
+  private static Schema resolve(Expression expression, Resolution resolution) {
     Expression value = ExpressionEvaluator.unwrapParenthesis(expression);
     if (value instanceof CaseExpression choice) {
-      return commonBranches(ExpressionBranches.caseResults(choice), columns, subqueries);
+      return commonBranches(ExpressionBranches.caseResults(choice), resolution);
     }
     if (value instanceof AnalyticExpression analytic && analytic.getName() != null) {
       return switch (analytic.getName().toUpperCase(Locale.ROOT)) {
         case "MIN", "MAX", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE" ->
-          resolve(analytic.getExpression(), columns, subqueries);
+          resolve(analytic.getExpression(), resolution);
         default -> null;
       };
     }
     if (value instanceof Select select) {
-      Schema declared = subqueries.apply(select);
+      Schema declared = resolution.subqueries().apply(select);
       if (declared != null) {
         return IntervalType.matches(declared) ? JdbcTypeMapper.nonNullSchema(declared) : null;
       }
@@ -123,27 +176,33 @@ public final class IntervalExpressionTypes {
       if (inner instanceof SetOperationList set) {
         Schema common = null;
         for (Select branch : set.getSelects()) {
-          common = IntervalType.common(common, resolve(branch, columns, subqueries));
+          common = IntervalType.common(common, resolve(branch, resolution));
         }
         return common;
       }
-      return inner instanceof PlainSelect plain && plain.getSelectItems().size() == 1
-          ? resolve(plain.getSelectItems().getFirst().getExpression(),
-              plain.getFromItem() == null ? columns : column -> null, subqueries)
-          : null;
+      if (inner instanceof PlainSelect plain && plain.getSelectItems().size() == 1) {
+        // A projected subselect with its own FROM resolves its items outside
+        // the outer columns, so it opens its own scope; without a FROM the
+        // scope's resolvers stay valid and its memo can be shared.
+        Resolution scoped = plain.getFromItem() == null
+            ? resolution
+            : Resolution.of(column -> null, resolution.subqueries());
+        return resolve(plain.getSelectItems().getFirst().getExpression(), scoped);
+      }
+      return null;
     }
     if (value instanceof net.sf.jsqlparser.expression.Function function && function.getName() != null
         && function.getParameters() != null && !function.getParameters().isEmpty()) {
       String name = function.getName().toUpperCase(Locale.ROOT);
       List<? extends Expression> branches = ExpressionBranches.resultBranches(function);
       if (branches != null) {
-        return commonBranches(branches, columns, subqueries);
+        return commonBranches(branches, resolution);
       }
       if (List.of("MIN", "MAX").contains(name)) {
-        return resolve(function.getParameters().getFirst(), columns, subqueries);
+        return resolve(function.getParameters().getFirst(), resolution);
       }
       if (List.of("SUM", "AVG", "AVERAGE").contains(name)) {
-        return resolve(function.getParameters().getFirst(), columns, subqueries);
+        return resolve(function.getParameters().getFirst(), resolution);
       }
     }
     if (value instanceof IntervalExpression literal) {
@@ -157,12 +216,12 @@ public final class IntervalExpressionTypes {
       return IntervalCasts.schema(cast);
     }
     if (value instanceof BinaryExpression binary && (value instanceof Multiplication || value instanceof Division)) {
-      Schema first = resolve(binary.getLeftExpression(), columns, subqueries);
-      Schema second = resolve(binary.getRightExpression(), columns, subqueries);
+      Schema first = resolve(binary.getLeftExpression(), resolution);
+      Schema second = resolve(binary.getRightExpression(), resolution);
       return first != null ? first : value instanceof Multiplication ? second : null;
     }
     if (value instanceof Column column) {
-      Schema schema = columns.apply(column);
+      Schema schema = resolution.columns().apply(column);
       return IntervalType.matches(schema) ? JdbcTypeMapper.nonNullSchema(schema) : null;
     }
     if (value instanceof net.sf.jsqlparser.expression.Function function && CorrelatedBindings.matches(function)) {
@@ -170,11 +229,11 @@ public final class IntervalExpressionTypes {
       return IntervalType.matches(schema) ? JdbcTypeMapper.nonNullSchema(schema) : null;
     }
     if (value instanceof SignedExpression signed) {
-      return resolve(signed.getExpression(), columns, subqueries);
+      return resolve(signed.getExpression(), resolution);
     }
     if (value instanceof Subtraction subtraction) {
-      int left = temporalType(subtraction.getLeftExpression(), columns, subqueries);
-      int right = temporalType(subtraction.getRightExpression(), columns, subqueries);
+      int left = temporalType(subtraction.getLeftExpression(), resolution);
+      int right = temporalType(subtraction.getRightExpression(), resolution);
       if (left != Types.OTHER && right != Types.OTHER) {
         if (left == Types.DATE && right == Types.DATE) {
           return null;
@@ -182,14 +241,13 @@ public final class IntervalExpressionTypes {
         IntervalQualifier qualifier = left == Types.TIME && right == Types.TIME
             ? IntervalQualifier.HOUR_TO_SECOND
             : IntervalQualifier.DAY_TO_SECOND;
-        return IntervalType.schema(qualifier,
-            Math.max(temporalPrecision(subtraction.getLeftExpression(), columns, subqueries),
-                temporalPrecision(subtraction.getRightExpression(), columns, subqueries)));
+        return IntervalType.schema(qualifier, Math.max(temporalPrecision(subtraction.getLeftExpression(), resolution),
+            temporalPrecision(subtraction.getRightExpression(), resolution)));
       }
-      return arithmetic(subtraction.getLeftExpression(), subtraction.getRightExpression(), columns, subqueries);
+      return arithmetic(subtraction.getLeftExpression(), subtraction.getRightExpression(), resolution);
     }
     if (value instanceof Addition addition) {
-      return arithmetic(addition.getLeftExpression(), addition.getRightExpression(), columns, subqueries);
+      return arithmetic(addition.getLeftExpression(), addition.getRightExpression(), resolution);
     }
     return null;
   }
@@ -347,20 +405,17 @@ public final class IntervalExpressionTypes {
    *
    * @param branches
    *          possible result expressions
-   * @param columns
-   *          input column resolver
-   * @param subqueries
-   *          scalar subquery schema resolver
+   * @param resolution
+   *          the open resolution scope
    * @return the common declaration, or null if a typed branch is noninterval
    */
-  private static Schema commonBranches(List<? extends Expression> branches, Function<Column, Schema> columns,
-      Function<Select, Schema> subqueries) {
+  private static Schema commonBranches(List<? extends Expression> branches, Resolution resolution) {
     Schema common = null;
     for (Expression branch : branches) {
       if (ExpressionEvaluator.unwrapParenthesis(branch) instanceof NullValue) {
         continue;
       }
-      Schema declaration = resolve(branch, columns, subqueries);
+      Schema declaration = resolve(branch, resolution);
       if (declaration == null) {
         return null;
       }
@@ -376,19 +431,16 @@ public final class IntervalExpressionTypes {
    *          first operand
    * @param right
    *          second operand
-   * @param columns
-   *          input declarations
-   * @param subqueries
-   *          scalar declarations
+   * @param resolution
+   *          the open resolution scope
    * @return common interval declaration, or null when either operand is not an
    *         interval
    * @throws IllegalArgumentException
    *           carrying SQLState 42000 for incompatible interval families
    */
-  private static Schema arithmetic(Expression left, Expression right, Function<Column, Schema> columns,
-      Function<Select, Schema> subqueries) {
-    Schema first = resolve(left, columns, subqueries);
-    Schema second = resolve(right, columns, subqueries);
+  private static Schema arithmetic(Expression left, Expression right, Resolution resolution) {
+    Schema first = resolve(left, resolution);
+    Schema second = resolve(right, resolution);
     if (first != null && second != null) {
       IntervalType.qualifier(first).requireCompatible(IntervalType.qualifier(second));
       return IntervalType.common(first, second);
@@ -409,21 +461,52 @@ public final class IntervalExpressionTypes {
    */
   public static Schema resolveTemporal(Expression expression, Function<Column, Schema> columns,
       Function<Select, Schema> subqueries) {
+    return resolveTemporal(expression, Resolution.of(columns, subqueries));
+  }
+
+  /**
+   * Resolves within one open scope, memoizing the declaration per expression so a
+   * nested conditional's branches resolve once (#736).
+   *
+   * @param expression
+   *          expression to inspect
+   * @param resolution
+   *          the open resolution scope
+   * @return datetime schema, or null for an unknown or nondatetime expression
+   */
+  private static Schema resolveTemporal(Expression expression, Resolution resolution) {
+    if (resolution.resolutions().containsKey(expression)) {
+      return resolution.resolutions().get(expression);
+    }
+    Schema schema = resolveTemporalDeclaration(expression, resolution);
+    resolution.resolutions().put(expression, schema);
+    return schema;
+  }
+
+  /**
+   * Resolves a datetime declaration, including its fractional precision.
+   *
+   * @param expression
+   *          expression to inspect
+   * @param resolution
+   *          the open resolution scope
+   * @return datetime schema, or null for an unknown or nondatetime expression
+   */
+  private static Schema resolveTemporalDeclaration(Expression expression, Resolution resolution) {
     Expression value = ExpressionEvaluator.unwrapParenthesis(expression);
     if (value instanceof net.sf.jsqlparser.expression.Function function && CorrelatedBindings.matches(function)) {
       Schema bound = JdbcTypeMapper.nonNullSchema(CorrelatedBindings.schema(function));
       return TemporalOperands.temporalElements(bound) ? bound : null;
     }
-    int type = temporalType(expression, columns, subqueries);
+    int type = temporalType(expression, resolution);
     if (type == Types.TIME && value instanceof Column column) {
-      return JdbcTypeMapper.nonNullSchema(columns.apply(column));
+      return JdbcTypeMapper.nonNullSchema(resolution.columns().apply(column));
     }
-    if ((value instanceof Addition || value instanceof Subtraction)
-        && hasUnresolvedConditional(value, columns, subqueries)) {
+    if ((value instanceof Addition || value instanceof Subtraction) && hasUnresolvedConditional(value, resolution)) {
       return null;
     }
     Schema declared = type == Types.TIMESTAMP || value instanceof Addition || value instanceof Subtraction
-        ? ArrayExpressionSchemas.resolve(value, columns, subqueries)
+        ? ArrayExpressionSchemas.resolve(value, resolution.columns(), resolution.subqueries())
         : null;
     int declaredType = declared == null ? Types.OTHER : JdbcTypeMapper.mapSchemaToJdbcType(declared);
     if (declaredType == Types.DATE || declaredType == Types.TIME || declaredType == Types.TIMESTAMP
@@ -431,15 +514,14 @@ public final class IntervalExpressionTypes {
       Schema schema = copyWithProps(declared);
       if (schema.getProp("jparq.temporal.precision") == null && !isNativePrecision(schema)
           && (declaredType == Types.TIME || declaredType == Types.TIMESTAMP)) {
-        schema.addProp("jparq.temporal.precision",
-            Integer.toString(temporalPrecision(expression, columns, subqueries)));
+        schema.addProp("jparq.temporal.precision", Integer.toString(temporalPrecision(expression, resolution)));
       }
       return schema;
     }
     if (type == Types.OTHER) {
       return null;
     }
-    int precision = combinedTemporalPrecision(expression, columns, subqueries);
+    int precision = combinedTemporalPrecision(expression, resolution);
     Schema schema = type == Types.DATE
         ? LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT))
         : type == Types.TIME
@@ -447,7 +529,7 @@ public final class IntervalExpressionTypes {
             : precision > 6
                 ? TemporalValueType.UTC_TIMESTAMP.schema()
                 : LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
-    if (nativeTemporalDeclaration(value, columns, subqueries)) {
+    if (nativeTemporalDeclaration(value, resolution)) {
       // A declaration synthesized from a native wall-clock keyword keeps the
       // native-precision marker: its digits depend on the execution instant
       // (#537), so the shortest valid form wins until then. The
@@ -467,18 +549,15 @@ public final class IntervalExpressionTypes {
    *
    * @param expression
    *          expression to inspect
-   * @param columns
-   *          input column declarations
-   * @param subqueries
-   *          independently scoped scalar declarations
+   * @param resolution
+   *          the open resolution scope
    * @return whether an unresolved conditional branch is present
    */
-  private static boolean hasUnresolvedConditional(Expression expression, Function<Column, Schema> columns,
-      Function<Select, Schema> subqueries) {
+  private static boolean hasUnresolvedConditional(Expression expression, Resolution resolution) {
     Expression value = ExpressionEvaluator.unwrapParenthesis(expression);
     if (value instanceof BinaryExpression binary && (value instanceof Addition || value instanceof Subtraction)) {
-      return hasUnresolvedConditional(binary.getLeftExpression(), columns, subqueries)
-          || hasUnresolvedConditional(binary.getRightExpression(), columns, subqueries);
+      return hasUnresolvedConditional(binary.getLeftExpression(), resolution)
+          || hasUnresolvedConditional(binary.getRightExpression(), resolution);
     }
     List<? extends Expression> branches = null;
     if (value instanceof CaseExpression choice) {
@@ -487,7 +566,7 @@ public final class IntervalExpressionTypes {
       branches = ExpressionBranches.resultBranches(function);
     }
     return branches != null && branches.stream().anyMatch(branch -> {
-      Schema branchSchema = resolveTemporal(branch, columns, subqueries);
+      Schema branchSchema = resolveTemporal(branch, resolution);
       return branchSchema == null || JdbcTypeMapper.mapSchemaToJdbcType(branchSchema) == Types.NULL;
     });
   }
@@ -678,19 +757,40 @@ public final class IntervalExpressionTypes {
    *
    * @param operand
    *          arithmetic operand
-   * @param columns
-   *          input declarations
-   * @param subqueries
-   *          independently scoped scalar declarations
+   * @param resolution
+   *          the open resolution scope
    * @return fractional-second digits
    */
-  private static int operandPrecision(Expression operand, Function<Column, Schema> columns,
-      Function<Select, Schema> subqueries) {
-    Schema interval = resolve(operand, columns, subqueries);
+  private static int operandPrecision(Expression operand, Resolution resolution) {
+    Schema interval = resolve(operand, resolution);
     if (interval != null) {
       return IntervalType.precision(JdbcTypeMapper.nonNullSchema(interval));
     }
-    return temporalPrecision(operand, columns, subqueries);
+    return temporalPrecision(operand, resolution);
+  }
+
+  /**
+   * Resolves conditional, aggregate, window, and scalar datetime operands. When
+   * two branches contribute the same digits, a branch with an explicit declared
+   * precision wins over a native-precision one, so the native-precision marker
+   * survives only when every branch is native - the same known-side rule as the
+   * set-operation merges. The result is memoized per resolution scope, so a
+   * nested conditional's branches resolve once and the resolution cost stays
+   * linear in nesting depth (#736).
+   *
+   * @param value
+   *          unwrapped expression
+   * @param resolution
+   *          the open resolution scope
+   * @return common datetime declaration, or null for other expressions
+   */
+  private static Schema compositeTemporal(Expression value, Resolution resolution) {
+    if (resolution.composites().containsKey(value)) {
+      return resolution.composites().get(value);
+    }
+    Schema schema = compositeTemporalDeclaration(value, resolution);
+    resolution.composites().put(value, schema);
+    return schema;
   }
 
   /**
@@ -702,21 +802,18 @@ public final class IntervalExpressionTypes {
    *
    * @param value
    *          unwrapped expression
-   * @param columns
-   *          input declarations
-   * @param subqueries
-   *          scalar declarations
+   * @param resolution
+   *          the open resolution scope
    * @return common datetime declaration, or null for other expressions
    */
-  private static Schema compositeTemporal(Expression value, Function<Column, Schema> columns,
-      Function<Select, Schema> subqueries) {
+  private static Schema compositeTemporalDeclaration(Expression value, Resolution resolution) {
     if (value instanceof Select select) {
-      return subqueries.apply(select);
+      return resolution.subqueries().apply(select);
     }
     if (value instanceof AnalyticExpression analytic && analytic.getName() != null
         && List.of("MIN", "MAX", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE")
             .contains(analytic.getName().toUpperCase(Locale.ROOT))) {
-      return resolveTemporal(analytic.getExpression(), columns, subqueries);
+      return resolveTemporal(analytic.getExpression(), resolution);
     }
     List<? extends Expression> branches = null;
     if (value instanceof CaseExpression choice) {
@@ -725,7 +822,7 @@ public final class IntervalExpressionTypes {
         && function.getParameters() != null && !function.getParameters().isEmpty()) {
       String name = function.getName().toUpperCase(Locale.ROOT);
       if (List.of("MIN", "MAX").contains(name)) {
-        return resolveTemporal(function.getParameters().getFirst(), columns, subqueries);
+        return resolveTemporal(function.getParameters().getFirst(), resolution);
       }
       branches = ExpressionBranches.resultBranches(function);
     }
@@ -741,12 +838,12 @@ public final class IntervalExpressionTypes {
       if (ExpressionEvaluator.unwrapParenthesis(branch) instanceof NullValue) {
         continue;
       }
-      int branchType = temporalType(branch, columns, subqueries);
+      int branchType = temporalType(branch, resolution);
       if (branchType == Types.OTHER || (type != Types.OTHER && type != branchType)) {
         return null;
       }
       type = branchType;
-      int digits = combinedTemporalPrecision(branch, columns, subqueries);
+      int digits = combinedTemporalPrecision(branch, resolution);
       if (digits > precision) {
         widest = branch;
         widestResolved = false;
@@ -755,15 +852,16 @@ public final class IntervalExpressionTypes {
         // On a tie a declared-precision branch wins over a native one: the
         // native-precision marker carries no digit count (#537), so it survives
         // only when every branch is native - the known-side rule of the
-        // set-operation merges. Declarations resolve lazily and only when the
-        // tie check needs them, so deeply nested conditionals do not multiply
-        // the resolution work with every nesting level.
+        // set-operation merges. Declarations resolve lazily, only when the tie
+        // check needs them, and the per-scope memo makes each branch resolve
+        // once, so deeply nested conditionals do not multiply the resolution
+        // work with every nesting level.
         if (!widestResolved) {
-          widestSchema = resolveTemporal(widest, columns, subqueries);
+          widestSchema = resolveTemporal(widest, resolution);
           widestResolved = true;
         }
         if (isNativePrecision(widestSchema)) {
-          Schema branchSchema = resolveTemporal(branch, columns, subqueries);
+          Schema branchSchema = resolveTemporal(branch, resolution);
           if (!isNativePrecision(branchSchema)) {
             widest = branch;
             widestSchema = branchSchema;
@@ -774,7 +872,7 @@ public final class IntervalExpressionTypes {
     if (widest == null) {
       return null;
     }
-    return widestResolved ? widestSchema : resolveTemporal(widest, columns, subqueries);
+    return widestResolved ? widestSchema : resolveTemporal(widest, resolution);
   }
 
   /**
@@ -791,23 +889,20 @@ public final class IntervalExpressionTypes {
    *
    * @param expression
    *          temporal expression
-   * @param columns
-   *          input declarations
-   * @param subqueries
-   *          scalar declarations
+   * @param resolution
+   *          the open resolution scope
    * @return digits contributed to a combined declaration
    */
-  private static int combinedTemporalPrecision(Expression expression, Function<Column, Schema> columns,
-      Function<Select, Schema> subqueries) {
+  private static int combinedTemporalPrecision(Expression expression, Resolution resolution) {
     Expression value = ExpressionEvaluator.unwrapParenthesis(expression);
     if (value instanceof TimeKeyExpression key && "LOCALTIME".equalsIgnoreCase(key.getStringValue())) {
       return 0;
     }
-    Schema composite = compositeTemporal(value, columns, subqueries);
+    Schema composite = compositeTemporal(value, resolution);
     if (composite != null && isNativePrecision(composite)) {
       return 0;
     }
-    return temporalPrecision(expression, columns, subqueries);
+    return temporalPrecision(expression, resolution);
   }
 
   /**
@@ -820,19 +915,16 @@ public final class IntervalExpressionTypes {
    *
    * @param value
    *          unwrapped expression
-   * @param columns
-   *          input declarations
-   * @param subqueries
-   *          scalar declarations
+   * @param resolution
+   *          the open resolution scope
    * @return whether the declaration keeps native precision
    */
-  private static boolean nativeTemporalDeclaration(Expression value, Function<Column, Schema> columns,
-      Function<Select, Schema> subqueries) {
+  private static boolean nativeTemporalDeclaration(Expression value, Resolution resolution) {
     if (value instanceof TimeKeyExpression key) {
       String keyword = key.getStringValue().toUpperCase(Locale.ROOT);
       return "LOCALTIME".equals(keyword) || "CURRENT_TIME".equals(keyword);
     }
-    Schema composite = compositeTemporal(value, columns, subqueries);
+    Schema composite = compositeTemporal(value, resolution);
     return composite != null && isNativePrecision(composite);
   }
 
@@ -842,29 +934,26 @@ public final class IntervalExpressionTypes {
    *
    * @param expression
    *          temporal operand
-   * @param columns
-   *          input declarations
-   * @param subqueries
-   *          scalar declarations
+   * @param resolution
+   *          the open resolution scope
    * @return fractional-second precision
    */
-  private static int temporalPrecision(Expression expression, Function<Column, Schema> columns,
-      Function<Select, Schema> subqueries) {
+  private static int temporalPrecision(Expression expression, Resolution resolution) {
     Expression value = ExpressionEvaluator.unwrapParenthesis(expression);
-    if (temporalType(value, columns, subqueries) == Types.DATE) {
+    if (temporalType(value, resolution) == Types.DATE) {
       return 0;
     }
     if (value instanceof Addition || value instanceof Subtraction) {
       // Datetime arithmetic takes the greater operand precision (ISO/IEC 9075-2
       // 6.31 SR 5b); the literal-fraction fallback below cannot see operands.
       BinaryExpression arithmetic = (BinaryExpression) value;
-      return Math.max(operandPrecision(arithmetic.getLeftExpression(), columns, subqueries),
-          operandPrecision(arithmetic.getRightExpression(), columns, subqueries));
+      return Math.max(operandPrecision(arithmetic.getLeftExpression(), resolution),
+          operandPrecision(arithmetic.getRightExpression(), resolution));
     }
-    Schema schema = compositeTemporal(value, columns, subqueries);
+    Schema schema = compositeTemporal(value, resolution);
     if (schema == null) {
       schema = value instanceof Column column
-          ? columns.apply(column)
+          ? resolution.columns().apply(column)
           : value instanceof net.sf.jsqlparser.expression.Function function && CorrelatedBindings.matches(function)
               ? CorrelatedBindings.schema(function)
               : null;
@@ -882,7 +971,7 @@ public final class IntervalExpressionTypes {
       Matcher declared = DECLARED_PRECISION.matcher(cast.getColDataType().toString());
       return declared.find()
           ? Integer.parseInt(declared.group(1))
-          : temporalType(value, columns, subqueries) == Types.TIMESTAMP ? 6 : 0;
+          : temporalType(value, resolution) == Types.TIMESTAMP ? 6 : 0;
     }
     if (value instanceof TimeKeyExpression || value instanceof net.sf.jsqlparser.expression.Function) {
       return 9;
@@ -897,21 +986,18 @@ public final class IntervalExpressionTypes {
    *
    * @param expression
    *          possible temporal operand
-   * @param columns
-   *          resolver for input column schemas
-   * @param subqueries
-   *          scalar declarations
+   * @param resolution
+   *          the open resolution scope
    * @return DATE, TIME, TIMESTAMP, or OTHER
    */
-  private static int temporalType(Expression expression, Function<Column, Schema> columns,
-      Function<Select, Schema> subqueries) {
+  private static int temporalType(Expression expression, Resolution resolution) {
     Expression value = ExpressionEvaluator.unwrapParenthesis(expression);
-    Schema composite = compositeTemporal(value, columns, subqueries);
+    Schema composite = compositeTemporal(value, resolution);
     if (composite != null) {
       return JdbcTypeMapper.mapSchemaToJdbcType(composite);
     }
     if (value instanceof Column column) {
-      int type = JdbcTypeMapper.mapSchemaToJdbcType(columns.apply(column));
+      int type = JdbcTypeMapper.mapSchemaToJdbcType(resolution.columns().apply(column));
       return type == Types.DATE || type == Types.TIME || type == Types.TIMESTAMP ? type : Types.OTHER;
     }
     if (value instanceof DateValue) {

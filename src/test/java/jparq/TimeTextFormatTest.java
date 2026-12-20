@@ -822,12 +822,11 @@ class TimeTextFormatTest {
   }
 
   /**
-   * A derived COALESCE nested ten levels deep resolves in bounded time and prints
-   * the stored three-digit precision: each nesting level contributes its
-   * branches' declaration work once, and the tie check resolves a branch
-   * declaration only when the widest branch might be native, so the resolution
-   * work does not multiply with every nesting level. The row whose nullable n is
-   * null falls through all ten levels to the innermost t.
+   * A derived COALESCE nested fourteen levels deep resolves in bounded time and
+   * prints the stored three-digit precision: the per-resolution memo makes each
+   * nesting level's branches resolve once, so the resolution work stays linear in
+   * the nesting depth instead of multiplying with every level. The row whose
+   * nullable n is null falls through all fourteen levels to the innermost t.
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -843,7 +842,7 @@ class TimeTextFormatTest {
   @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
   void deeplyNestedDerivedCoalesceResolvesInBoundedTime(boolean predicate, boolean projection) throws Exception {
     String nested = "t";
-    for (int level = 0; level < 10; level++) {
+    for (int level = 0; level < 14; level++) {
       nested = "COALESCE(n, " + nested + ")";
     }
     try (var connection = connection(predicate, projection);
@@ -856,6 +855,47 @@ class TimeTextFormatTest {
       assertEquals("10:00:00.500", result.getString(1));
       assertTrue(result.next());
       assertEquals("10:00:00.250", result.getString(1));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * A derived COALESCE chain whose every level ties a native-precision LOCALTIME
+   * branch against a declared zero-digit branch resolves in bounded time and
+   * prints no fraction: the tie check resolves the tied branch's declaration, and
+   * the per-resolution memo keeps that nested re-entry from multiplying with
+   * every level, so the declared TIME(0) width survives like the direct cast. The
+   * value is the LOCALTIME instant, so the test pins the digit shape rather than
+   * the clock text.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+  void deeplyNestedLocalTimeTieChainResolvesInBoundedTime(boolean predicate, boolean projection) throws Exception {
+    String nested = "CAST(t AS TIME(0))";
+    for (int level = 0; level < 10; level++) {
+      nested = "COALESCE(LOCALTIME, " + nested + ")";
+    }
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(
+            "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT id, " + nested + " AS x FROM clocks) d ORDER BY id")) {
+      Pattern zeroDigits = Pattern.compile("\\d{2}:\\d{2}:\\d{2}");
+      assertTrue(result.next());
+      assertTrue(zeroDigits.matcher(result.getString(1)).matches());
+      assertTrue(result.next());
+      assertTrue(zeroDigits.matcher(result.getString(1)).matches());
+      assertTrue(result.next());
+      assertTrue(zeroDigits.matcher(result.getString(1)).matches());
       assertFalse(result.next());
     }
   }
