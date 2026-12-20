@@ -753,6 +753,74 @@ class TimeTextFormatTest {
   }
 
   /**
+   * A zero-digit tie between LOCALTIME and a declared TIME(0) branch resolves to
+   * the declared branch: the combined result type takes the widest branch
+   * precision (ISO/IEC 9075-2 9.5 SR 3 e), and LOCALTIME counts as TIME(0) (6.32
+   * SR 2 b, 6.1 SR 34), so the text prints no fraction like the direct cast (6.13
+   * GR 11 d). The native-precision marker survives only when every branch is
+   * native, so both branch orders agree. The wall-clock value is
+   * statement-stable, so the two columns of one query are compared exactly; the
+   * LAG form's first row is SQL NULL.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void derivedConditionalZeroDigitTiesMatchTheirDirectCasts(boolean predicate, boolean projection) throws Exception {
+    for (String sql : List.of(
+        "SELECT CAST(CASE WHEN id = 1 THEN LOCALTIME ELSE TIME '10:00:00' END AS VARCHAR(40)),"
+            + " CAST(x AS VARCHAR(40)) FROM (SELECT id, CASE WHEN id = 1 THEN LOCALTIME ELSE TIME '10:00:00'"
+            + " END AS x FROM clocks) d ORDER BY id",
+        "SELECT CAST(CASE WHEN id = 1 THEN TIME '10:00:00' ELSE LOCALTIME END AS VARCHAR(40)),"
+            + " CAST(x AS VARCHAR(40)) FROM (SELECT id, CASE WHEN id = 1 THEN TIME '10:00:00' ELSE LOCALTIME"
+            + " END AS x FROM clocks) d ORDER BY id",
+        "SELECT CAST(COALESCE(LOCALTIME, CAST(t AS TIME(0))) AS VARCHAR(40)), CAST(x AS VARCHAR(40))"
+            + " FROM (SELECT id, t, COALESCE(LOCALTIME, CAST(t AS TIME(0))) AS x FROM clocks) d ORDER BY id",
+        "SELECT CAST(COALESCE(CAST(t AS TIME(0)), LOCALTIME) AS VARCHAR(40)), CAST(x AS VARCHAR(40))"
+            + " FROM (SELECT id, t, COALESCE(CAST(t AS TIME(0)), LOCALTIME) AS x FROM clocks) d ORDER BY id",
+        "SELECT CAST(LAG(CASE WHEN id = 1 THEN LOCALTIME ELSE TIME '10:00:00' END) OVER (ORDER BY id)"
+            + " AS VARCHAR(40)), CAST(x AS VARCHAR(40)) FROM (SELECT id,"
+            + " LAG(CASE WHEN id = 1 THEN LOCALTIME ELSE TIME '10:00:00' END) OVER (ORDER BY id) AS x"
+            + " FROM clocks) d ORDER BY id")) {
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        int compared = 0;
+        while (result.next()) {
+          String direct = result.getString(1);
+          String derived = result.getString(2);
+          if (derived != null) {
+            assertEquals(direct, derived, sql);
+            compared++;
+          }
+        }
+        assertTrue(compared > 0, sql);
+      }
+    }
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT JSON_OBJECT('a' VALUE CASE WHEN id = 1 THEN LOCALTIME"
+            + " ELSE TIME '10:00:00' END), JSON_OBJECT('a' VALUE x)"
+            + " FROM (SELECT id, CASE WHEN id = 1 THEN LOCALTIME ELSE TIME '10:00:00' END AS x FROM clocks) d"
+            + " ORDER BY id")) {
+      int compared = 0;
+      while (result.next()) {
+        assertEquals(result.getString(1), result.getString(2), "JSON tie");
+        compared++;
+      }
+      assertTrue(compared > 0);
+      assertFalse(result.next());
+    }
+  }
+
+  /**
    * A conditional over nullable TIME columns keeps the widest storage precision
    * and lets a NULL branch value through: the combined declaration stays nullable
    * and prints the microsecond digit count of the non-null branches.

@@ -694,7 +694,11 @@ public final class IntervalExpressionTypes {
   }
 
   /**
-   * Resolves conditional, aggregate, window, and scalar datetime operands.
+   * Resolves conditional, aggregate, window, and scalar datetime operands. When
+   * two branches contribute the same digits, a branch with an explicit declared
+   * precision wins over a native-precision one, so the native-precision marker
+   * survives only when every branch is native - the same known-side rule as the
+   * set-operation merges.
    *
    * @param value
    *          unwrapped expression
@@ -728,7 +732,7 @@ public final class IntervalExpressionTypes {
     if (branches == null) {
       return null;
     }
-    Expression widest = null;
+    Schema widestSchema = null;
     int type = Types.OTHER;
     int precision = -1;
     for (Expression branch : branches) {
@@ -740,13 +744,19 @@ public final class IntervalExpressionTypes {
         return null;
       }
       type = branchType;
+      Schema branchSchema = resolveTemporal(branch, columns, subqueries);
       int digits = combinedTemporalPrecision(branch, columns, subqueries);
-      if (digits > precision) {
-        widest = branch;
+      // On a tie a declared-precision branch wins over a native one: the
+      // native-precision marker carries no digit count (#537), so it survives
+      // only when every branch is native - the known-side rule of the
+      // set-operation merges.
+      boolean nativeTie = digits == precision && isNativePrecision(widestSchema) && !isNativePrecision(branchSchema);
+      if (digits > precision || nativeTie) {
+        widestSchema = branchSchema;
         precision = digits;
       }
     }
-    return widest == null ? null : resolveTemporal(widest, columns, subqueries);
+    return widestSchema;
   }
 
   /**
