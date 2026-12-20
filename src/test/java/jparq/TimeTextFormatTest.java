@@ -822,6 +822,119 @@ class TimeTextFormatTest {
   }
 
   /**
+   * A conditional branch carrying datetime arithmetic keeps the storage precision
+   * in the derived form exactly like the direct cast: a branch such as t +
+   * INTERVAL '0' SECOND is a datetime value expression with the same primary
+   * datetime fields as its datetime operand (ISO/IEC 9075-2 6.31 SR 5a-b), so the
+   * conditional's branches combine and the result keeps the greater operand
+   * precision (6.31 SR 5b) instead of a guessed digit count. The derived text
+   * prints the stored three fraction digits like the direct cast (6.13 GR 11 d);
+   * the nested CASE exercises an arithmetic branch inside a conditional branch.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void conditionalArithmeticBranchesMatchTheirDirectCasts(boolean predicate, boolean projection) throws Exception {
+    String[][] shapes = {
+        {
+            "(CASE WHEN id = 2 THEN t ELSE t + INTERVAL '0' SECOND END) + INTERVAL '0' SECOND", "10:00:00.000",
+            "10:00:00.500", "10:00:00.250"
+        }, {
+            "COALESCE(n, t + INTERVAL '0' SECOND) + INTERVAL '0' SECOND", "10:00:00.500", "10:00:00.500", "10:00:00.250"
+        }, {
+            "(CASE WHEN id = 2 THEN n ELSE (CASE WHEN id = 1 THEN n ELSE t END) + INTERVAL '0' SECOND END)"
+                + " + INTERVAL '0' SECOND",
+            "10:00:00.500", null, "10:00:00.250"
+        },
+    };
+    for (String[] shape : shapes) {
+      String sql = "SELECT CAST(" + shape[0] + " AS VARCHAR(40)), CAST(x AS VARCHAR(40))" + " FROM (SELECT id, t, n, "
+          + shape[0] + " AS x FROM clocks) d ORDER BY id";
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        int row = 0;
+        while (result.next()) {
+          String direct = result.getString(1);
+          String derived = result.getString(2);
+          assertEquals(direct, derived, sql);
+          assertEquals(shape[row + 1], direct, sql);
+          row++;
+        }
+        assertEquals(3, row, sql);
+      }
+    }
+  }
+
+  /**
+   * The arithmetic-branch rule holds for the time-micros storage column and for
+   * JSON text rendered from the derived declaration: the combined conditional
+   * keeps the six stored fraction digits of the wider branch (ISO/IEC 9075-2 6.31
+   * SR 5b) instead of a guessed digit count, and JSON_OBJECT over the derived
+   * column prints the same text as its direct cast.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void conditionalArithmeticMicrosAndJsonKeepStoragePrecision(boolean predicate, boolean projection) throws Exception {
+    String[][] shapes = {
+        {
+            "(CASE WHEN id = 2 THEN u ELSE u + INTERVAL '0' SECOND END) + INTERVAL '0' SECOND", "10:00:00.000000",
+            "10:00:00.500000", "10:00:00.250000"
+        }, {
+            "COALESCE(n, u + INTERVAL '0' SECOND) + INTERVAL '0' SECOND", "10:00:00.500000", "10:00:00.500000",
+            "10:00:00.250000"
+        },
+    };
+    for (String[] shape : shapes) {
+      String sql = "SELECT CAST(" + shape[0] + " AS VARCHAR(40)), CAST(x AS VARCHAR(40))" + " FROM (SELECT id, u, n, "
+          + shape[0] + " AS x FROM clocks) d ORDER BY id";
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        int row = 0;
+        while (result.next()) {
+          String direct = result.getString(1);
+          String derived = result.getString(2);
+          assertEquals(direct, derived, sql);
+          assertEquals(shape[row + 1], direct, sql);
+          row++;
+        }
+        assertEquals(3, row, sql);
+      }
+    }
+    String coalesce = "COALESCE(n, t + INTERVAL '0' SECOND) + INTERVAL '0' SECOND";
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT JSON_OBJECT('v' VALUE " + coalesce
+            + "), JSON_OBJECT('v' VALUE x) FROM (SELECT id, t, n, " + coalesce + " AS x FROM clocks) d ORDER BY id")) {
+      assertTrue(result.next());
+      assertEquals("{\"v\":\"10:00:00.500\"}", result.getString(1));
+      assertEquals(result.getString(1), result.getString(2));
+      while (result.next()) {
+        assertEquals(result.getString(1), result.getString(2));
+      }
+      assertFalse(result.next());
+    }
+  }
+
+  /**
    * A derived COALESCE nested fourteen levels deep resolves in bounded time and
    * prints the stored three-digit precision: the per-resolution memo makes each
    * nesting level's branches resolve once, so the resolution work stays linear in

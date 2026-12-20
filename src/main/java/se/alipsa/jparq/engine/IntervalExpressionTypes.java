@@ -59,6 +59,14 @@ public final class IntervalExpressionTypes {
   private static final Pattern LITERAL_FRACTION = Pattern.compile("\\.(\\d+)");
 
   /**
+   * Fractional-second precision marker for a conditional declaration whose digit
+   * count stays unknown because its branches failed to combine into a datetime
+   * type. Callers keep their own storage or shortest form instead of grafting a
+   * guessed digit count.
+   */
+  private static final int UNKNOWN_PRECISION = -1;
+
+  /**
    * Recognizes interval literals, arithmetic, and typed input columns.
    *
    * @param expression
@@ -514,7 +522,12 @@ public final class IntervalExpressionTypes {
       Schema schema = copyWithProps(declared);
       if (schema.getProp("jparq.temporal.precision") == null && !isNativePrecision(schema)
           && (declaredType == Types.TIME || declaredType == Types.TIMESTAMP)) {
-        schema.addProp("jparq.temporal.precision", Integer.toString(temporalPrecision(expression, resolution)));
+        int precision = temporalPrecision(expression, resolution);
+        if (precision != UNKNOWN_PRECISION) {
+          // An unknown digit count leaves the declaration's own storage or
+          // shortest form in place instead of a guessed width.
+          schema.addProp("jparq.temporal.precision", Integer.toString(precision));
+        }
       }
       return schema;
     }
@@ -936,7 +949,8 @@ public final class IntervalExpressionTypes {
    *          temporal operand
    * @param resolution
    *          the open resolution scope
-   * @return fractional-second precision
+   * @return fractional-second precision, or {@code UNKNOWN_PRECISION} when a
+   *         conditional declaration's digit count stays unknown
    */
   private static int temporalPrecision(Expression expression, Resolution resolution) {
     Expression value = ExpressionEvaluator.unwrapParenthesis(expression);
@@ -946,9 +960,12 @@ public final class IntervalExpressionTypes {
     if (value instanceof Addition || value instanceof Subtraction) {
       // Datetime arithmetic takes the greater operand precision (ISO/IEC 9075-2
       // 6.31 SR 5b); the literal-fraction fallback below cannot see operands.
+      // An operand whose digit count stays unknown makes the whole sum unknown
+      // instead of a guessed maximum.
       BinaryExpression arithmetic = (BinaryExpression) value;
-      return Math.max(operandPrecision(arithmetic.getLeftExpression(), resolution),
-          operandPrecision(arithmetic.getRightExpression(), resolution));
+      int left = operandPrecision(arithmetic.getLeftExpression(), resolution);
+      int right = operandPrecision(arithmetic.getRightExpression(), resolution);
+      return left == UNKNOWN_PRECISION || right == UNKNOWN_PRECISION ? UNKNOWN_PRECISION : Math.max(left, right);
     }
     Schema schema = compositeTemporal(value, resolution);
     if (schema == null) {
@@ -973,8 +990,16 @@ public final class IntervalExpressionTypes {
           ? Integer.parseInt(declared.group(1))
           : temporalType(value, resolution) == Types.TIMESTAMP ? 6 : 0;
     }
-    if (value instanceof TimeKeyExpression || value instanceof net.sf.jsqlparser.expression.Function) {
+    if (value instanceof TimeKeyExpression) {
       return 9;
+    }
+    if (value instanceof CaseExpression || value instanceof net.sf.jsqlparser.expression.Function) {
+      // A conditional whose branches failed to combine has no resolvable
+      // declaration: guessing digits here stamped a wrong width onto the
+      // derived column - 9 for a COALESCE/NULLIF, 0 for a CASE - instead of
+      // the storage precision. Unknown precision keeps the declaration's own
+      // storage or shortest form.
+      return UNKNOWN_PRECISION;
     }
     String text = value == null ? "" : value.toString();
     Matcher fraction = LITERAL_FRACTION.matcher(text);
@@ -995,6 +1020,28 @@ public final class IntervalExpressionTypes {
     Schema composite = compositeTemporal(value, resolution);
     if (composite != null) {
       return JdbcTypeMapper.mapSchemaToJdbcType(composite);
+    }
+    if (value instanceof Addition || value instanceof Subtraction) {
+      // Datetime ± interval is a datetime value expression keeping the
+      // datetime operand's fields (ISO/IEC 9075-2 6.31 grammar, SR 5a-b), so
+      // resolve identifies the interval side and the other side contributes
+      // its datetime type; a conditional branch such as
+      // t + INTERVAL '0' SECOND then combines like a plain column.
+      // Subtraction accepts datetime minus interval only, matching the
+      // grammar's single minus-sign production; an interval-minus-datetime
+      // form and interval-interval stay unknown here - resolve handles the
+      // latter as an interval declaration.
+      BinaryExpression arithmetic = (BinaryExpression) value;
+      boolean leftInterval = resolve(arithmetic.getLeftExpression(), resolution) != null;
+      boolean rightInterval = resolve(arithmetic.getRightExpression(), resolution) != null;
+      boolean datetimeWithInterval = value instanceof Addition
+          ? leftInterval != rightInterval
+          : rightInterval && !leftInterval;
+      if (datetimeWithInterval) {
+        Expression datetime = leftInterval ? arithmetic.getRightExpression() : arithmetic.getLeftExpression();
+        return temporalType(datetime, resolution);
+      }
+      return Types.OTHER;
     }
     if (value instanceof Column column) {
       int type = JdbcTypeMapper.mapSchemaToJdbcType(resolution.columns().apply(column));
