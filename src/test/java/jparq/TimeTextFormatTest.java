@@ -23,6 +23,7 @@ import org.apache.parquet.hadoop.util.HadoopOutputFile;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -816,6 +817,45 @@ class TimeTextFormatTest {
         compared++;
       }
       assertTrue(compared > 0);
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * A derived COALESCE nested ten levels deep resolves in bounded time and prints
+   * the stored three-digit precision: each nesting level contributes its
+   * branches' declaration work once, and the tie check resolves a branch
+   * declaration only when the widest branch might be native, so the resolution
+   * work does not multiply with every nesting level. The row whose nullable n is
+   * null falls through all ten levels to the innermost t.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+  void deeplyNestedDerivedCoalesceResolvesInBoundedTime(boolean predicate, boolean projection) throws Exception {
+    String nested = "t";
+    for (int level = 0; level < 10; level++) {
+      nested = "COALESCE(n, " + nested + ")";
+    }
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(
+            "SELECT CAST(x AS VARCHAR(40)) FROM (SELECT id, " + nested + " AS x FROM clocks) d ORDER BY id")) {
+      assertTrue(result.next());
+      assertEquals("10:00:00.500", result.getString(1));
+      assertTrue(result.next());
+      assertEquals("10:00:00.500", result.getString(1));
+      assertTrue(result.next());
+      assertEquals("10:00:00.250", result.getString(1));
       assertFalse(result.next());
     }
   }

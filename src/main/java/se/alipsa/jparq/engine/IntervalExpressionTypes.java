@@ -732,7 +732,9 @@ public final class IntervalExpressionTypes {
     if (branches == null) {
       return null;
     }
+    Expression widest = null;
     Schema widestSchema = null;
+    boolean widestResolved = false;
     int type = Types.OTHER;
     int precision = -1;
     for (Expression branch : branches) {
@@ -744,19 +746,35 @@ public final class IntervalExpressionTypes {
         return null;
       }
       type = branchType;
-      Schema branchSchema = resolveTemporal(branch, columns, subqueries);
       int digits = combinedTemporalPrecision(branch, columns, subqueries);
-      // On a tie a declared-precision branch wins over a native one: the
-      // native-precision marker carries no digit count (#537), so it survives
-      // only when every branch is native - the known-side rule of the
-      // set-operation merges.
-      boolean nativeTie = digits == precision && isNativePrecision(widestSchema) && !isNativePrecision(branchSchema);
-      if (digits > precision || nativeTie) {
-        widestSchema = branchSchema;
+      if (digits > precision) {
+        widest = branch;
+        widestResolved = false;
         precision = digits;
+      } else if (digits == precision) {
+        // On a tie a declared-precision branch wins over a native one: the
+        // native-precision marker carries no digit count (#537), so it survives
+        // only when every branch is native - the known-side rule of the
+        // set-operation merges. Declarations resolve lazily and only when the
+        // tie check needs them, so deeply nested conditionals do not multiply
+        // the resolution work with every nesting level.
+        if (!widestResolved) {
+          widestSchema = resolveTemporal(widest, columns, subqueries);
+          widestResolved = true;
+        }
+        if (isNativePrecision(widestSchema)) {
+          Schema branchSchema = resolveTemporal(branch, columns, subqueries);
+          if (!isNativePrecision(branchSchema)) {
+            widest = branch;
+            widestSchema = branchSchema;
+          }
+        }
       }
     }
-    return widestSchema;
+    if (widest == null) {
+      return null;
+    }
+    return widestResolved ? widestSchema : resolveTemporal(widest, columns, subqueries);
   }
 
   /**
