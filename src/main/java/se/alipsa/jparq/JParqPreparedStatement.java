@@ -4905,7 +4905,10 @@ public class JParqPreparedStatement implements PreparedStatement {
    * column whose JDBC metadata drops it. The metadata-derived physical type is
    * kept unless a coarser timestamp logical type would truncate the declared
    * precision, and precision already implied by the source storage is not
-   * re-declared.
+   * re-declared. A native-precision declaration keeps the shortest valid text
+   * form: the marker is carried when the families match, and lossy TIME storage
+   * is replaced by the lossless local-time descriptor so the value-driven digits
+   * are never truncated before they are printed (#537).
    *
    * @param valueSchema
    *          metadata-derived column schema
@@ -4922,8 +4925,13 @@ public class JParqPreparedStatement implements PreparedStatement {
     }
     Schema declaration = JdbcTypeMapper.nonNullSchema(declared);
     String precision = declaration == null ? null : declaration.getProp("jparq.temporal.precision");
-    if (precision == null
-        || JdbcTypeMapper.mapSchemaToJdbcType(base) != JdbcTypeMapper.mapSchemaToJdbcType(declaration)) {
+    if (precision == null) {
+      return declaration != null && IntervalExpressionTypes.isNativePrecision(declaration)
+          && JdbcTypeMapper.mapSchemaToJdbcType(base) == JdbcTypeMapper.mapSchemaToJdbcType(declaration)
+              ? nativeTimeStorage(base)
+              : valueSchema;
+    }
+    if (JdbcTypeMapper.mapSchemaToJdbcType(base) != JdbcTypeMapper.mapSchemaToJdbcType(declaration)) {
       return valueSchema;
     }
     int digits = Integer.parseInt(precision);
@@ -4943,6 +4951,27 @@ public class JParqPreparedStatement implements PreparedStatement {
       return copy;
     }
     return valueSchema;
+  }
+
+  /**
+   * Carries the native-precision marker onto a materialization schema. Lossy TIME
+   * storage is replaced by the lossless local-time descriptor, because a
+   * native-precision value's digits depend on the execution instant and a millis-
+   * or micros-backed column would truncate them before the shortest valid text
+   * form is printed (#537).
+   *
+   * @param base
+   *          metadata-derived column schema, not null
+   * @return schema carrying the native-precision marker
+   */
+  private static Schema nativeTimeStorage(Schema base) {
+    Schema result = JdbcTypeMapper.mapSchemaToJdbcType(base) == Types.TIME
+        && (base.getLogicalType() instanceof LogicalTypes.TimeMillis
+            || base.getLogicalType() instanceof LogicalTypes.TimeMicros)
+                ? TemporalValueType.LOCAL_TIME.schema()
+                : IntervalExpressionTypes.copyWithProps(base);
+    result.addProp("jparq.temporal.nativePrecision", "true");
+    return result;
   }
 
   /**
@@ -5099,7 +5128,8 @@ public class JParqPreparedStatement implements PreparedStatement {
         }
       }
       if (declaredSource != null && (columnType == Types.TIME || columnType == Types.TIMESTAMP)) {
-        valueSchema = withDeclaredPrecision(valueSchema, sourceColumnSchema(meta, i), declared);
+        Schema source = sourceColumnSchema(meta, i);
+        valueSchema = withDeclaredPrecision(valueSchema, source, declared);
       }
       String alias = ref == null || ref.columnAliases().isEmpty() ? null : ref.columnAliases().get(i - 1);
       String sqlLabel = alias == null ? columnLabel(meta, i) : alias;
@@ -5443,7 +5473,7 @@ public class JParqPreparedStatement implements PreparedStatement {
     String declaredTimePrecision = declaredTextPrecision(declaration);
     TemporalValueType family = TemporalValueType.fromSchema(inferred);
     int inferredTimeType = JdbcTypeMapper.mapSchemaToJdbcType(inferred);
-    if (declaredTimePrecision != null
+    if ((declaredTimePrecision != null || IntervalExpressionTypes.isNativePrecision(declaration))
         && (family == TemporalValueType.OFFSET_TIME || family == TemporalValueType.LOCAL_TIME
             || inferredTimeType == Types.TIME || inferredTimeType == Types.TIME_WITH_TIMEZONE)) {
       // Value inference cannot recover a declared offset-time or local-time
@@ -5452,9 +5482,17 @@ public class JParqPreparedStatement implements PreparedStatement {
       // the same digits (ISO/IEC 9075-2 6.13 GR 11 d). A declaration without
       // an explicit digit count still declares its storage precision, so a
       // time-micros column feeding a conditional keeps six digits instead of
-      // the generic value-inference type.
+      // the generic value-inference type. A native-precision declaration -
+      // LOCALTIME or CURRENT_TIME, whose digits depend on the execution
+      // instant - carries its marker instead of a digit count, so the
+      // value-driven shortest form wins and the nine-digit keyword default
+      // never reaches the column (#537).
       Schema copy = IntervalExpressionTypes.copyWithProps(inferred);
-      copy.addProp("jparq.temporal.precision", declaredTimePrecision);
+      if (declaredTimePrecision != null) {
+        copy.addProp("jparq.temporal.precision", declaredTimePrecision);
+      } else {
+        copy.addProp("jparq.temporal.nativePrecision", "true");
+      }
       return copy;
     }
     if (JdbcTypeMapper.mapSchemaToJdbcType(declaration) != Types.TIMESTAMP) {

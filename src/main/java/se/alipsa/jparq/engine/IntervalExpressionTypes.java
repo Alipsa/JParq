@@ -429,7 +429,7 @@ public final class IntervalExpressionTypes {
     if (declaredType == Types.DATE || declaredType == Types.TIME || declaredType == Types.TIMESTAMP
         || declaredType == Types.TIME_WITH_TIMEZONE || declaredType == Types.TIMESTAMP_WITH_TIMEZONE) {
       Schema schema = copyWithProps(declared);
-      if (schema.getProp("jparq.temporal.precision") == null
+      if (schema.getProp("jparq.temporal.precision") == null && !isNativePrecision(schema)
           && (declaredType == Types.TIME || declaredType == Types.TIMESTAMP)) {
         schema.addProp("jparq.temporal.precision",
             Integer.toString(temporalPrecision(expression, columns, subqueries)));
@@ -447,7 +447,16 @@ public final class IntervalExpressionTypes {
             : precision > 6
                 ? TemporalValueType.UTC_TIMESTAMP.schema()
                 : LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
-    schema.addProp("jparq.temporal.precision", Integer.toString(precision));
+    if (nativeTemporalDeclaration(value, columns, subqueries)) {
+      // A declaration synthesized from a native wall-clock keyword keeps the
+      // native-precision marker: its digits depend on the execution instant
+      // (#537), so the shortest valid form wins until then. The
+      // LOCALTIME-as-TIME(0) rule applies only where branches combine
+      // (combinedTemporalPrecision).
+      schema.addProp("jparq.temporal.nativePrecision", "true");
+    } else {
+      schema.addProp("jparq.temporal.precision", Integer.toString(precision));
+    }
     return schema;
   }
 
@@ -746,8 +755,11 @@ public final class IntervalExpressionTypes {
    * value: ISO/IEC 9075-2 6.32 SR 2 b defines it as a CAST of CURRENT_TIME to
    * TIME without time zone, and 6.1 SR 34 gives an unstated time precision the
    * implicit 0, so it is TIME(0) and contributes no digits of its own even though
-   * JParq's wall-clock value keeps microseconds (#537). Arithmetic results keep
-   * the value's own precision through {@link #temporalPrecision}.
+   * JParq's wall-clock value keeps microseconds (#537). The same known-side rule
+   * as the set-operation merges applies: a branch whose declaration is
+   * native-precision, such as LAG(LOCALTIME), contributes no digits either.
+   * Arithmetic results keep the value's own precision through
+   * {@link #temporalPrecision}.
    *
    * @param expression
    *          temporal expression
@@ -760,9 +772,40 @@ public final class IntervalExpressionTypes {
   private static int combinedTemporalPrecision(Expression expression, Function<Column, Schema> columns,
       Function<Select, Schema> subqueries) {
     Expression value = ExpressionEvaluator.unwrapParenthesis(expression);
-    return value instanceof TimeKeyExpression key && "LOCALTIME".equalsIgnoreCase(key.getStringValue())
-        ? 0
-        : temporalPrecision(expression, columns, subqueries);
+    if (value instanceof TimeKeyExpression key && "LOCALTIME".equalsIgnoreCase(key.getStringValue())) {
+      return 0;
+    }
+    Schema composite = compositeTemporal(value, columns, subqueries);
+    if (composite != null && isNativePrecision(composite)) {
+      return 0;
+    }
+    return temporalPrecision(expression, columns, subqueries);
+  }
+
+  /**
+   * Tests whether a synthesized datetime declaration comes from a native
+   * wall-clock value: the LOCALTIME or CURRENT_TIME keyword itself, or a
+   * single-expression window or aggregate wrapper whose resolved declaration is
+   * native-precision. Such a declaration keeps the native-precision marker
+   * instead of an explicit digit count, so derived columns print the value-driven
+   * shortest form like the direct cast (#537).
+   *
+   * @param value
+   *          unwrapped expression
+   * @param columns
+   *          input declarations
+   * @param subqueries
+   *          scalar declarations
+   * @return whether the declaration keeps native precision
+   */
+  private static boolean nativeTemporalDeclaration(Expression value, Function<Column, Schema> columns,
+      Function<Select, Schema> subqueries) {
+    if (value instanceof TimeKeyExpression key) {
+      String keyword = key.getStringValue().toUpperCase(Locale.ROOT);
+      return "LOCALTIME".equals(keyword) || "CURRENT_TIME".equals(keyword);
+    }
+    Schema composite = compositeTemporal(value, columns, subqueries);
+    return composite != null && isNativePrecision(composite);
   }
 
   /**

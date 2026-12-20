@@ -693,6 +693,66 @@ class TimeTextFormatTest {
   }
 
   /**
+   * Derived LOCALTIME forms keep the value-driven native shortest form: the
+   * wall-clock keyword declaration carries the native-precision marker instead of
+   * an explicit digit count (#537), so a derived column prints the same text as
+   * its direct cast in every shape - plain LOCALTIME, LAG(LOCALTIME),
+   * MAX(LOCALTIME) and LOCALTIME + INTERVAL. The wall-clock value is
+   * statement-stable, so the two columns of one query are compared exactly; the
+   * first LAG row is SQL NULL, the MAX comparison groups by the derived column so
+   * the direct aggregate stays valid SQL next to it, and JSON_OBJECT over a
+   * derived LAG(LOCALTIME) keeps the same width as the direct form.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void derivedLocaltimeFormsMatchTheirDirectCasts(boolean predicate, boolean projection) throws Exception {
+    for (String sql : List.of(
+        "SELECT CAST(LOCALTIME AS VARCHAR), CAST(x AS VARCHAR) FROM (SELECT LOCALTIME AS x FROM clocks) d",
+        "SELECT CAST(LOCALTIME AS VARCHAR), CAST(x AS VARCHAR)"
+            + " FROM (SELECT id, LAG(LOCALTIME) OVER (ORDER BY id) AS x FROM clocks) d ORDER BY id",
+        "SELECT CAST(MAX(LOCALTIME) AS VARCHAR), CAST(x AS VARCHAR)"
+            + " FROM (SELECT MAX(LOCALTIME) AS x FROM clocks) d GROUP BY x",
+        "SELECT CAST(LOCALTIME + INTERVAL '1' SECOND AS VARCHAR(40)),"
+            + " CAST(x AS VARCHAR(40)) FROM (SELECT LOCALTIME + INTERVAL '1' SECOND AS x FROM clocks) d")) {
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        int compared = 0;
+        while (result.next()) {
+          String direct = result.getString(1);
+          String derived = result.getString(2);
+          if (derived != null) {
+            assertEquals(direct, derived, sql);
+            compared++;
+          }
+        }
+        assertTrue(compared > 0, sql);
+      }
+    }
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT JSON_OBJECT('a' VALUE LOCALTIME),"
+            + " JSON_OBJECT('a' VALUE x) FROM (SELECT id, LAG(LOCALTIME) OVER (ORDER BY id) AS x FROM clocks) d"
+            + " ORDER BY id")) {
+      assertTrue(result.next());
+      assertEquals("{\"a\":null}", result.getString(2));
+      while (result.next()) {
+        assertEquals(result.getString(1), result.getString(2));
+      }
+      assertFalse(result.next());
+    }
+  }
+
+  /**
    * A conditional over nullable TIME columns keeps the widest storage precision
    * and lets a NULL branch value through: the combined declaration stays nullable
    * and prints the microsecond digit count of the non-null branches.
@@ -768,6 +828,61 @@ class TimeTextFormatTest {
       assertTrue(jsonOffsetText(result.getString(1), "10:00:00.000"), result.getString(1));
       assertTrue(result.next());
       assertTrue(jsonOffsetText(result.getString(1), "10:00:00.500"), result.getString(1));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Derived window columns over CURRENT_TIME keep the native shortest form like
+   * the direct cast: the keyword declaration carries the native-precision marker
+   * instead of the nine-digit default, so LAG and FIRST_VALUE over CURRENT_TIME
+   * print the value-driven digits with the session offset in one statement, and
+   * JSON_OBJECT renders the same width as the character text (ISO/IEC 9075-2 6.13
+   * GR 11 d). The first LAG row is SQL NULL in character text and a JSON null
+   * value.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void derivedWindowOverCurrentTimeMatchesDirectCast(boolean predicate, boolean projection) throws Exception {
+    for (String sql : List.of(
+        "SELECT CAST(CURRENT_TIME AS VARCHAR(40)), CAST(x AS VARCHAR(40))"
+            + " FROM (SELECT id, LAG(CURRENT_TIME) OVER (ORDER BY id) AS x FROM clocks) d ORDER BY id",
+        "SELECT CAST(CURRENT_TIME AS VARCHAR(40)), CAST(x AS VARCHAR(40))"
+            + " FROM (SELECT id, FIRST_VALUE(CURRENT_TIME) OVER (ORDER BY id) AS x FROM clocks) d ORDER BY id")) {
+      try (var connection = connection(predicate, projection);
+          var statement = connection.createStatement();
+          var result = statement.executeQuery(sql)) {
+        int compared = 0;
+        while (result.next()) {
+          String direct = result.getString(1);
+          String derived = result.getString(2);
+          if (derived != null) {
+            assertEquals(direct, derived, sql);
+            compared++;
+          }
+        }
+        assertTrue(compared > 0, sql);
+      }
+    }
+    try (var connection = connection(predicate, projection);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT JSON_OBJECT('a' VALUE CURRENT_TIME),"
+            + " JSON_OBJECT('a' VALUE x) FROM (SELECT id, LAG(CURRENT_TIME) OVER (ORDER BY id) AS x FROM clocks) d"
+            + " ORDER BY id")) {
+      assertTrue(result.next());
+      assertEquals("{\"a\":null}", result.getString(2));
+      while (result.next()) {
+        assertEquals(result.getString(1), result.getString(2));
+      }
       assertFalse(result.next());
     }
   }
