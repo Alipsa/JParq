@@ -13,6 +13,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.Random;
+import jparq.support.SqlFailureAssertions;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
@@ -34,12 +35,14 @@ public class NumericFunctionsTest {
 
   static JParqSql jparqSql;
   private static String databaseName;
+  private static String jdbcUrl;
 
   @BeforeAll
   static void setup() throws IOException {
     Path numbers = createNumbersParquet();
     databaseName = numbers.getParent().getFileName().toString();
-    jparqSql = new JParqSql("jdbc:jparq:" + numbers.getParent().toAbsolutePath());
+    jdbcUrl = "jdbc:jparq:" + numbers.getParent().toAbsolutePath();
+    jparqSql = new JParqSql(jdbcUrl);
   }
 
   @Test
@@ -295,5 +298,21 @@ public class NumericFunctionsTest {
     assertEquals(BigDecimal.valueOf(1.33), NumericFunctions.toBigDecimal(1.33));
     assertEquals(BigDecimal.valueOf(9999), NumericFunctions.toBigDecimal(BigInteger.valueOf(9999)));
     assertNull(NumericFunctions.toBigDecimal(null));
+  }
+
+  /**
+   * Classifies operands of the #663 family 2 functions through the shared
+   * converters: POWER with a BOOLEAN operand is rejected as a syntax error
+   * (42000), because BOOLEAN is not a numeric operand, and POWER with text that
+   * does not parse is classified as a cast failure (22018) (#491, #663).
+   *
+   * @throws SQLException
+   *           if connecting fails
+   */
+  @Test
+  void powerOperandClassification() throws SQLException {
+    SqlFailureAssertions.assertQueryFailsWith(jdbcUrl, "SELECT POWER(TRUE, 2)", "42000",
+        "BOOLEAN is not a numeric operand");
+    SqlFailureAssertions.assertQueryFailsWith(jdbcUrl, "SELECT POWER('a', 2)", "22018", "Cannot cast value 'a'");
   }
 }

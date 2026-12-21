@@ -303,6 +303,17 @@ public class NumericFunctions {
     return Math.atan2(y, x);
   }
 
+  /**
+   * Converts a value to a long for functions with a whole-number operand. Numbers
+   * keep their direct conversion; every other value goes through
+   * {@link NumericCasts#toNumericOperand}, which classifies a value that is not a
+   * numeric operand as SQLState 42000 and numeric text that fails to parse as
+   * SQLState 22018 (#491, #663).
+   *
+   * @param value
+   *          the value to convert, or null
+   * @return the converted value, or null when the value is null
+   */
   private static Long toLong(Object value) {
     if (value == null) {
       return null;
@@ -310,13 +321,20 @@ public class NumericFunctions {
     if (value instanceof Number num) {
       return num.longValue();
     }
-    try {
-      return new BigDecimal(value.toString()).longValue();
-    } catch (NumberFormatException e) {
-      throw new IllegalArgumentException("Expected numeric value but got " + value, e);
-    }
+    return NumericCasts.toNumericOperand(value).longValue();
   }
 
+  /**
+   * Converts a value to a double for numeric functions. Numbers keep their direct
+   * conversion; every other value goes through
+   * {@link NumericCasts#toNumericOperand}, which classifies a value that is not a
+   * numeric operand as SQLState 42000 and numeric text that fails to parse as
+   * SQLState 22018 (#491, #663).
+   *
+   * @param value
+   *          the value to convert, or null
+   * @return the converted value, or null when the value is null
+   */
   private static Double toDouble(Object value) {
     if (value == null) {
       return null;
@@ -324,15 +342,14 @@ public class NumericFunctions {
     if (value instanceof Number num) {
       return num.doubleValue();
     }
-    try {
-      return new BigDecimal(value.toString()).doubleValue();
-    } catch (NumberFormatException e) {
-      throw new IllegalArgumentException("Expected numeric value but got " + value, e);
-    }
+    return NumericCasts.toNumericOperand(value).doubleValue();
   }
 
   /**
-   * Convert an Object to an Integer.
+   * Convert an Object to an Integer. Numbers keep their direct conversion; every
+   * other value goes through {@link NumericCasts#toNumericOperand}, which
+   * classifies a value that is not a numeric operand as SQLState 42000 and
+   * numeric text that fails to parse as SQLState 22018 (#491, #663).
    *
    * @param value
    *          the object to convert
@@ -345,10 +362,6 @@ public class NumericFunctions {
     if (value instanceof Number num) {
       return num.intValue();
     }
-    try {
-      return new BigDecimal(value.toString()).intValue();
-    } catch (NumberFormatException e) {
-      throw new IllegalArgumentException("Expected numeric value but got " + value, e);
-    }
+    return NumericCasts.toNumericOperand(value).intValue();
   }
 }
