@@ -47,20 +47,23 @@ import se.alipsa.jparq.engine.PadSpaceCollation;
  * <ol>
  * <li>the JDBC type is the operand's declared type and, for exact numeric
  * operands, the scale is the operand's scale. Where the operand declares a
- * precision (DECIMAL(5,2), VARCHAR(10), TIMESTAMP(6)), the reported precision
- * is the declared one, and a TIMESTAMP reports its fractional-second scale;
- * where the type comes from §9.5 (CASE, COALESCE and UNION ALL), §9.5 SR 3c and
- * 3d leave the precision implementation-defined, so for an exact numeric
- * operand any exact numeric type with the same scale conforms, and for an
- * approximate numeric operand any approximate numeric type conforms, and the
- * declared precision is not checked;</li>
+ * precision, the reported precision is the declared one: DECIMAL(5,2) reports
+ * 5, VARCHAR(10) reports 10, and TIMESTAMP(6) reports 26, the JDBC length in
+ * characters of the string representation {@code yyyy-mm-dd hh:mm:ss.ffffff},
+ * with fractional-second scale 6. Where the type comes from §9.5 (CASE,
+ * COALESCE and UNION ALL), only §9.5 SR 3c and 3d leave the precision
+ * implementation-defined, so a numeric operand conforms to any exact numeric
+ * type with the same scale or to any approximate numeric type and its declared
+ * precision is not checked; §9.5 SR 3a iii 2 defines the length of a character
+ * combination and SR 3e the fractional seconds precision of a datetime
+ * combination, so VARCHAR(10) and TIMESTAMP(6) are checked there too;</li>
  * <li>derived tables, CTEs, LATERAL, DISTINCT and grouping keep the type the
  * expression has at top level (§7.6 SR 14 and SR 16);</li>
  * <li>{@code getColumnClassName} matches the class of every non-null
  * value;</li>
  * <li>the multiset of values equals that of the same expression at top level;
- * the DISTINCT context compares distinct values and the grouped context skips
- * this check.</li>
+ * the DISTINCT context compares distinct values under the engine's PAD SPACE
+ * equality (8.2 general rule 3d) and the grouped context skips this check.</li>
  * </ol>
  *
  * <p>
@@ -98,7 +101,7 @@ class TypeConformanceMatrixTest {
       new Operand("BOOLEAN", "(cyl > 4)", Types.BOOLEAN, -1, -1, false),
       new Operand("DATE", "CAST('2020-01-02' AS DATE)", Types.DATE, -1, -1, false),
       new Operand("TIME", "CAST('03:04:05' AS TIME)", Types.TIME, -1, -1, false),
-      new Operand("TIMESTAMP", "CAST('2020-01-02 03:04:05.123456' AS TIMESTAMP(6))", Types.TIMESTAMP, 6, 6, false));
+      new Operand("TIMESTAMP", "CAST('2020-01-02 03:04:05.123456' AS TIMESTAMP(6))", Types.TIMESTAMP, 6, 26, false));
 
   private static final List<Shape> SHAPES = List.of(new Shape("IDENTITY", "{x}", false, false, false),
       new Shape("MAX", "MAX({x})", true, false, false), new Shape("MIN", "MIN({x})", true, false, false),
@@ -280,10 +283,10 @@ class TypeConformanceMatrixTest {
       if (!typeConforms(operand, result.jdbcType(), combined)) {
         problems.add("type " + typeName(result.jdbcType()) + ", expected " + expectedType(operand, combined));
       }
-      if (!combined && operand.precision() >= 0 && result.precision() != operand.precision()) {
+      if (precisionIsChecked(operand, combined) && result.precision() != operand.precision()) {
         problems.add("precision " + result.precision() + ", expected " + operand.precision());
       }
-      if (operand.scale() >= 0 && scaleIsChecked(result, combined) && result.scale() != operand.scale()) {
+      if (operand.scale() >= 0 && scaleIsChecked(result) && result.scale() != operand.scale()) {
         problems.add("scale " + result.scale() + ", expected " + operand.scale());
       }
       if (result.valueClassMismatch() != null) {
@@ -308,24 +311,43 @@ class TypeConformanceMatrixTest {
   }
 
   /**
-   * Checks whether the reported scale is compared with the operand's scale:
-   * always for exact numeric results, and for TIMESTAMP results only where §9.5
-   * data type combination does not apply.
+   * Checks whether the reported precision is compared with the operand's declared
+   * precision. §9.5 SR 3c and 3d leave the precision of a numeric combination
+   * implementation-defined, so a numeric operand is only checked where no
+   * combination applies; §9.5 SR 3a iii 2 defines the length of a character
+   * combination and SR 3e the fractional seconds precision of a datetime
+   * combination, so those operands are checked everywhere.
+   *
+   * @param operand
+   *          the operand
+   * @param combined
+   *          whether §9.5 data type combination determines the type
+   * @return true if the precision is checked
+   */
+  private static boolean precisionIsChecked(Operand operand, boolean combined) {
+    return operand.precision() >= 0 && (!combined
+        || !(EXACT_NUMERIC.contains(operand.jdbcType()) || APPROXIMATE_NUMERIC.contains(operand.jdbcType())));
+  }
+
+  /**
+   * Checks whether the reported scale is compared with the operand's scale: for
+   * exact numeric results §9.5 SR 3c defines the scale of the combination and for
+   * datetime results SR 3e the fractional seconds precision, so both are checked
+   * wherever the combination applies.
    *
    * @param result
    *          the case result
-   * @param combined
-   *          whether §9.5 data type combination determines the type
    * @return true if the scale is checked
    */
-  private static boolean scaleIsChecked(QueryResult result, boolean combined) {
-    return EXACT_NUMERIC.contains(result.jdbcType()) || (result.jdbcType() == Types.TIMESTAMP && !combined);
+  private static boolean scaleIsChecked(QueryResult result) {
+    return EXACT_NUMERIC.contains(result.jdbcType()) || result.jdbcType() == Types.TIMESTAMP;
   }
 
   /**
    * Compares the values of a case with the top-level values. Every context but
    * DISTINCT compares the full multiset, so a context that duplicates or drops
-   * rows is caught; DISTINCT legitimately reduces duplicates.
+   * rows is caught; DISTINCT legitimately reduces duplicates and may keep either
+   * of two PAD SPACE-equal values.
    *
    * @param context
    *          the query context
@@ -337,9 +359,26 @@ class TypeConformanceMatrixTest {
    */
   private static boolean valuesEqual(Context context, List<Object> top, List<Object> values) {
     if (context == Context.DISTINCT) {
-      return new HashSet<>(top).equals(new HashSet<>(values));
+      return distinctValues(top).equals(distinctValues(values));
     }
     return valueCounts(top).equals(valueCounts(values));
+  }
+
+  /**
+   * The distinct values under the engine's PAD SPACE equality: 8.2 general rule
+   * 3b makes strings that differ only in trailing spaces equal and 3d lets
+   * DISTINCT keep either of them, so the DISTINCT context must not tell them
+   * apart. Only DISTINCT normalizes; other contexts must not hide trailing spaces
+   * added or removed by the context.
+   *
+   * @param values
+   *          the normalized values
+   * @return the distinct values, without the trailing spaces of strings
+   */
+  private static Set<Object> distinctValues(List<Object> values) {
+    Set<Object> distinct = new HashSet<>();
+    values.forEach(value -> distinct.add(value instanceof String string ? PadSpaceCollation.key(string) : value));
+    return distinct;
   }
 
   /**
@@ -457,10 +496,7 @@ class TypeConformanceMatrixTest {
 
   /**
    * Normalizes a value so equal SQL values compare equal regardless of their Java
-   * class; type and class are checked separately. Character strings use the
-   * engine's PAD SPACE equality (8.2 general rule 3b), so trailing spaces are not
-   * significant and DISTINCT may keep either of two trailing-space-equal values
-   * (8.2 general rule 3d).
+   * class; type and class are checked separately.
    *
    * @param value
    *          the JDBC value
@@ -469,9 +505,6 @@ class TypeConformanceMatrixTest {
   private static Object normalize(Object value) {
     if (value instanceof Number number) {
       return new BigDecimal(number.toString()).stripTrailingZeros();
-    }
-    if (value instanceof String string) {
-      return PadSpaceCollation.key(string);
     }
     return value;
   }
