@@ -19,7 +19,10 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Time;
 import java.sql.Types;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -406,8 +409,27 @@ class TypeConformanceMatrixTest {
    * @return the formatted values, sorted
    */
   private static List<String> display(List<Object> values) {
-    return values.stream().map(value -> value == null ? "null" : value.getClass().getName() + ":" + value).sorted()
-        .toList();
+    return values.stream().map(value -> value == null ? "null" : displayValue(value)).sorted().toList();
+  }
+
+  /**
+   * Formats one value for a failure message: its class name and the value.
+   * java.sql.Time's toString() and toLocalTime() both drop the fractional
+   * seconds, so a Time that lost its fraction would look identical to one that
+   * kept it; Time values are therefore formatted from their instant in the system
+   * default zone, the same zone Time's own formatting uses, which keeps the
+   * fraction visible.
+   *
+   * @param value
+   *          the value, not null
+   * @return the formatted value
+   */
+  private static String displayValue(Object value) {
+    String prefix = value.getClass().getName() + ":";
+    if (value instanceof Time time) {
+      return prefix + Instant.ofEpochMilli(time.getTime()).atZone(ZoneId.systemDefault()).toLocalTime();
+    }
+    return prefix + value;
   }
 
   /**
