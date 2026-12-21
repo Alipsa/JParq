@@ -7,6 +7,9 @@ import static se.alipsa.jparq.engine.function.NumericFunctions.toBigDecimal;
 import java.math.BigDecimal;
 import java.sql.SQLDataException;
 import java.sql.SQLException;
+import java.sql.Time;
+import java.time.LocalTime;
+import java.time.OffsetTime;
 import java.util.HexFormat;
 import net.sf.jsqlparser.expression.BooleanValue;
 import net.sf.jsqlparser.expression.CastExpression;
@@ -24,8 +27,11 @@ import net.sf.jsqlparser.expression.StringValue;
 import net.sf.jsqlparser.expression.TimeKeyExpression;
 import net.sf.jsqlparser.expression.TimeValue;
 import net.sf.jsqlparser.expression.TimestampValue;
+import org.apache.avro.Schema;
+import se.alipsa.jparq.engine.ArrayExpressionSchemas;
 import se.alipsa.jparq.engine.CorrelatedBindings;
 import se.alipsa.jparq.engine.NumericCasts;
+import se.alipsa.jparq.engine.ScalarExpressionSchemas;
 import se.alipsa.jparq.engine.SqlExceptions;
 import se.alipsa.jparq.engine.function.DateTimeFunctions;
 
@@ -164,7 +170,7 @@ public class LiteralConverter {
     }
     if (e instanceof CastExpression cast) {
       Object value = toLiteral(cast.getLeftExpression());
-      return DateTimeFunctions.castLiteral(cast, value);
+      return DateTimeFunctions.castLiteral(cast, value, foldedTimeTextPrecision(cast, value));
     }
     if (e instanceof BooleanValue bv) {
       return bv.getValue();
@@ -198,6 +204,35 @@ public class LiteralConverter {
     } catch (Exception ignore) {
     }
     return e.toString();
+  }
+
+  /**
+   * Resolves the fractional-second digit count fixing the character text of a
+   * folded TIME-to-character cast from the operand's declared schema, the same
+   * source the row-evaluation path reads, so both routes render the same text
+   * (ISO/IEC 9075-2 6.13 GR 11 d). Only time values consume the digit count, so
+   * casts of other value shapes skip the lookup. Folded operands are
+   * literal-only, so the column and subquery resolvers stay empty.
+   *
+   * @param cast
+   *          character CAST being folded
+   * @param value
+   *          the folded operand value
+   * @return fractional-second digit count for time text, or null for the shortest
+   *         valid form
+   */
+  private static Integer foldedTimeTextPrecision(CastExpression cast, Object value) {
+    if (!(value instanceof Time) && !(value instanceof LocalTime) && !(value instanceof OffsetTime)) {
+      return null;
+    }
+    try {
+      Schema source = ArrayExpressionSchemas.resolve(cast.getLeftExpression(), column -> null, select -> null);
+      return ScalarExpressionSchemas.characterTextPrecision(value, source);
+    } catch (IllegalArgumentException incompatible) {
+      // An operand whose declaration cannot be resolved keeps the shortest
+      // valid text form, matching the row-evaluation fallback.
+      return null;
+    }
   }
 
   /**

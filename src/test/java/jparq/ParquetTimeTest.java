@@ -41,6 +41,9 @@ class ParquetTimeTest {
   void decodesTimeColumns(boolean predicate, boolean projection) throws Exception {
     try (var connection = connection(predicate, projection)) {
       for (String column : List.of("t", "u")) {
+        // Cast text carries the stored precision: time-millis pads the zero
+        // fraction to three digits, time-micros to six (issue 374).
+        String castFraction = "t".equals(column) ? ".000" : ".000000";
         try (var statement = connection.createStatement();
             var result = statement.executeQuery(
                 "SELECT " + column + ", CAST(" + column + " AS VARCHAR) AS text FROM typed ORDER BY id")) {
@@ -53,7 +56,7 @@ class ParquetTimeTest {
             assertEquals(expected, result.getTime(1));
             assertEquals(expected, result.getTime(column));
             assertEquals(clock, result.getString(1));
-            assertEquals(clock, result.getString("text"));
+            assertEquals(clock + castFraction, result.getString("text"));
             assertFalse(result.wasNull());
           }
           assertTrue(result.next());

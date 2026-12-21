@@ -1898,7 +1898,8 @@ public class JParqPreparedStatement implements PreparedStatement {
           normalizedTypes.add(projection instanceof Column && numeric != null
               && numeric.jdbcType() == meta.getColumnType(col) && numeric.equals(declared) ? numeric : null);
           branchSchemas.add(schema);
-          mergeSetColumn(sqlTypes, sourceSchemas, index, type, schema, numeric);
+          Schema declaredTemporal = declaredTemporalSchema(prepared, projection, type, schema);
+          mergeSetColumn(sqlTypes, sourceSchemas, index, type, schema, numeric, declaredTemporal);
         }
       }
       componentRows.add(componentData);
@@ -2044,7 +2045,7 @@ public class JParqPreparedStatement implements PreparedStatement {
    * @return temporal family, or null for other declarations
    */
   private ValueColumnType temporalCastType(String typeName) {
-    String normalized = DateTimeFunctions.normalizeTypeName(typeName.replaceAll("\\([^)]*\\)", ""));
+    String normalized = ScalarExpressionSchemas.normalizeTypeName(typeName);
     return switch (normalized) {
       case "date" -> ValueColumnType.DATE;
       case "time", "timewithouttimezone" -> ValueColumnType.TIME;
@@ -2056,9 +2057,63 @@ public class JParqPreparedStatement implements PreparedStatement {
   }
 
   /**
+   * Resolves a set-operation branch projection's declared temporal schema so the
+   * merge keeps each branch's declared fractional-second precision instead of
+   * reading it from the branch's storage type: a TIME or TIME WITH TIME ZONE cast
+   * declares its precision argument and a time literal declares its text fraction
+   * (ISO/IEC 9075-2 6.13 GR 11 d). The projection resolves through the branch's
+   * own statement and columns because the outer statement's FROM is the combined
+   * derived table and cannot see the branch's inputs. Stored columns already
+   * declare their storage type, and a branch whose source schema carries a
+   * lossless temporal descriptor, such as LOCALTIME's LOCAL_TIME representation,
+   * keeps that descriptor because it fixes the value representation and its own
+   * digits.
+   *
+   * @param branch
+   *          the branch's prepared statement, whose inputs resolve its columns
+   * @param projection
+   *          branch projection expression
+   * @param type
+   *          branch JDBC type
+   * @param schema
+   *          branch source schema
+   * @return declared temporal schema, or null when the branch declares none
+   */
+  private Schema declaredTemporalSchema(JParqPreparedStatement branch, Expression projection, int type, Schema schema) {
+    if (projection == null || (type != Types.TIME && type != Types.TIME_WITH_TIMEZONE)) {
+      return null;
+    }
+    if (projection instanceof Column || TemporalValueType.fromSchema(JdbcTypeMapper.nonNullSchema(schema)) != null) {
+      // A stored column declares its storage type already, and a lossless
+      // temporal descriptor such as LOCALTIME's LOCAL_TIME representation
+      // fixes the value representation and its own digits.
+      return null;
+    }
+    try {
+      Schema declared = ArrayExpressionSchemas.resolve(projection, branch.freshColumnSchemas(),
+          branch.projectionScalarSchemas());
+      if (declared == null) {
+        return null;
+      }
+      int declaredType = JdbcTypeMapper.mapSchemaToJdbcType(declared);
+      return declaredType == Types.TIME || declaredType == Types.TIME_WITH_TIMEZONE ? declared : null;
+    } catch (IllegalArgumentException incompatible) {
+      // An incompatible declaration leaves the merge to the branch's source
+      // schema, which runtime datetime validation reports.
+      return null;
+    }
+  }
+
+  /**
    * Merges a branch column into the common set-operation declaration. Local
    * timestamp representations take precedence over UTC timestamp encodings,
-   * independently of branch order.
+   * independently of branch order. Two declarations of the same temporal family
+   * keep the widest declared fractional-second precision, wall-clock TIME
+   * declarations without a temporal descriptor combine through the shared
+   * datetime rule, and mixing TIME with TIME WITH TIME ZONE keeps the widest
+   * precision in the offset family (ISO/IEC 9075-2 9.5 SR 3 e). Temporal branches
+   * merge through their declared schema when the branch declares one, so a cast
+   * or literal keeps its declared precision instead of the storage type's.
    *
    * @param types
    *          common JDBC types
@@ -2072,24 +2127,27 @@ public class JParqPreparedStatement implements PreparedStatement {
    *          branch schema, or null
    * @param numeric
    *          branch numeric descriptor, or null
+   * @param declared
+   *          branch declared temporal schema, or null
    * @throws SQLException
    *           if branch types are incompatible
    */
   private void mergeSetColumn(List<Integer> types, List<Schema> schemas, int index, int type, Schema schema,
-      NumericType numeric) throws SQLException {
+      NumericType numeric, Schema declared) throws SQLException {
     int previous = types.get(index);
     if (type == Types.NULL) {
       return;
     }
+    Schema branch = declared != null ? declared : schema;
     if (previous == Types.NULL) {
       types.set(index, numeric == null ? type : numeric.jdbcType());
-      schemas.set(index, schema);
+      schemas.set(index, branch);
       return;
     }
     Schema prior = schemas.get(index);
     NumericType previousNumeric = NumericType.of(previous, prior);
-    if (IntervalType.matches(prior) && IntervalType.matches(schema)) {
-      schemas.set(index, IntervalType.common(prior, schema));
+    if (IntervalType.matches(prior) && IntervalType.matches(branch)) {
+      schemas.set(index, IntervalType.common(prior, branch));
     } else if (previousNumeric != null && numeric != null) {
       NumericType common = previousNumeric.common(numeric);
       types.set(index, common.jdbcType());
@@ -2097,7 +2155,9 @@ public class JParqPreparedStatement implements PreparedStatement {
     } else if ((previous == Types.TIME && type == Types.TIME_WITH_TIMEZONE)
         || (type == Types.TIME && previous == Types.TIME_WITH_TIMEZONE)) {
       types.set(index, Types.TIME_WITH_TIMEZONE);
-      schemas.set(index, TemporalValueType.OFFSET_TIME.schema());
+      // The combined declaration has a time zone because one branch does and
+      // keeps the widest declared precision (ISO/IEC 9075-2 9.5 SR 3 e).
+      schemas.set(index, IntervalExpressionTypes.commonOffsetTime(prior, branch));
     } else if ((previous == Types.TIMESTAMP && type == Types.TIMESTAMP_WITH_TIMEZONE)
         || (type == Types.TIMESTAMP && previous == Types.TIMESTAMP_WITH_TIMEZONE)) {
       types.set(index, Types.TIMESTAMP_WITH_TIMEZONE);
@@ -2112,12 +2172,29 @@ public class JParqPreparedStatement implements PreparedStatement {
       schemas.set(index, JdbcTypeMapper.declaredSchema(common));
     } else if (previous != type) {
       throw new SQLException("Set operation components must use compatible column types", "42000");
-    } else if (prior != null && schema != null
-        && (previous == Types.TIMESTAMP || isTemporalArray(prior) && isTemporalArray(schema))) {
-      schemas.set(index, StructArrayTypes.common(prior, schema));
-    } else if (!Objects.equals(prior, schema)) {
+    } else if (prior != null && branch != null
+        && (previous == Types.TIMESTAMP || isTemporalArray(prior) && isTemporalArray(branch))) {
+      schemas.set(index, StructArrayTypes.common(prior, branch));
+    } else if (!Objects.equals(prior, branch)) {
       TemporalValueType temporal = TemporalValueType.fromSchema(prior);
-      TemporalValueType branchTemporal = TemporalValueType.fromSchema(schema);
+      TemporalValueType branchTemporal = TemporalValueType.fromSchema(branch);
+      if (temporal != null && temporal == branchTemporal && temporal.jdbcType() == type) {
+        // Same-family temporal declarations combine through the shared
+        // datetime rule so the widest declared fractional-second precision
+        // survives and every branch's character text and JSON render the
+        // same digit count.
+        schemas.set(index, IntervalExpressionTypes.commonTemporal(prior, branch));
+        return;
+      }
+      if (temporal == null && branchTemporal == null && prior != null && branch != null && type == Types.TIME) {
+        // Wall-clock TIME declarations without a temporal descriptor combine
+        // through the shared datetime rule like the TIMESTAMP branch above,
+        // so stored logical types and declared precisions alike keep the
+        // widest digits and every branch renders the same width. Declarations
+        // that carry a descriptor keep their lossless representation below.
+        schemas.set(index, IntervalExpressionTypes.commonTemporal(prior, branch));
+        return;
+      }
       if (temporal == null) {
         temporal = branchTemporal;
       } else if (temporal == TemporalValueType.UTC_TIMESTAMP && branchTemporal == TemporalValueType.LOCAL_TIMESTAMP) {
@@ -4828,7 +4905,10 @@ public class JParqPreparedStatement implements PreparedStatement {
    * column whose JDBC metadata drops it. The metadata-derived physical type is
    * kept unless a coarser timestamp logical type would truncate the declared
    * precision, and precision already implied by the source storage is not
-   * re-declared.
+   * re-declared. A native-precision declaration keeps the shortest valid text
+   * form: the marker is carried when the families match, and lossy TIME storage
+   * is replaced by the lossless local-time descriptor so the value-driven digits
+   * are never truncated before they are printed (#537).
    *
    * @param valueSchema
    *          metadata-derived column schema
@@ -4845,8 +4925,13 @@ public class JParqPreparedStatement implements PreparedStatement {
     }
     Schema declaration = JdbcTypeMapper.nonNullSchema(declared);
     String precision = declaration == null ? null : declaration.getProp("jparq.temporal.precision");
-    if (precision == null
-        || JdbcTypeMapper.mapSchemaToJdbcType(base) != JdbcTypeMapper.mapSchemaToJdbcType(declaration)) {
+    if (precision == null) {
+      return declaration != null && IntervalExpressionTypes.isNativePrecision(declaration)
+          && JdbcTypeMapper.mapSchemaToJdbcType(base) == JdbcTypeMapper.mapSchemaToJdbcType(declaration)
+              ? nativeTimeStorage(base)
+              : valueSchema;
+    }
+    if (JdbcTypeMapper.mapSchemaToJdbcType(base) != JdbcTypeMapper.mapSchemaToJdbcType(declaration)) {
       return valueSchema;
     }
     int digits = Integer.parseInt(precision);
@@ -4866,6 +4951,27 @@ public class JParqPreparedStatement implements PreparedStatement {
       return copy;
     }
     return valueSchema;
+  }
+
+  /**
+   * Carries the native-precision marker onto a materialization schema. Lossy TIME
+   * storage is replaced by the lossless local-time descriptor, because a
+   * native-precision value's digits depend on the execution instant and a millis-
+   * or micros-backed column would truncate them before the shortest valid text
+   * form is printed (#537).
+   *
+   * @param base
+   *          metadata-derived column schema, not null
+   * @return schema carrying the native-precision marker
+   */
+  private static Schema nativeTimeStorage(Schema base) {
+    Schema result = JdbcTypeMapper.mapSchemaToJdbcType(base) == Types.TIME
+        && (base.getLogicalType() instanceof LogicalTypes.TimeMillis
+            || base.getLogicalType() instanceof LogicalTypes.TimeMicros)
+                ? TemporalValueType.LOCAL_TIME.schema()
+                : IntervalExpressionTypes.copyWithProps(base);
+    result.addProp("jparq.temporal.nativePrecision", "true");
+    return result;
   }
 
   /**
@@ -5022,7 +5128,8 @@ public class JParqPreparedStatement implements PreparedStatement {
         }
       }
       if (declaredSource != null && (columnType == Types.TIME || columnType == Types.TIMESTAMP)) {
-        valueSchema = withDeclaredPrecision(valueSchema, sourceColumnSchema(meta, i), declared);
+        Schema source = sourceColumnSchema(meta, i);
+        valueSchema = withDeclaredPrecision(valueSchema, source, declared);
       }
       String alias = ref == null || ref.columnAliases().isEmpty() ? null : ref.columnAliases().get(i - 1);
       String sqlLabel = alias == null ? columnLabel(meta, i) : alias;
@@ -5363,6 +5470,31 @@ public class JParqPreparedStatement implements PreparedStatement {
       return inferred;
     }
     Schema declaration = JdbcTypeMapper.nonNullSchema(declared);
+    String declaredTimePrecision = declaredTextPrecision(declaration);
+    TemporalValueType family = TemporalValueType.fromSchema(inferred);
+    int inferredTimeType = JdbcTypeMapper.mapSchemaToJdbcType(inferred);
+    if ((declaredTimePrecision != null || IntervalExpressionTypes.isNativePrecision(declaration))
+        && (family == TemporalValueType.OFFSET_TIME || family == TemporalValueType.LOCAL_TIME
+            || inferredTimeType == Types.TIME || inferredTimeType == Types.TIME_WITH_TIMEZONE)) {
+      // Value inference cannot recover a declared offset-time or local-time
+      // precision: window, set-operation and conditional columns carry it from
+      // the producing statement's declaration so character text and JSON print
+      // the same digits (ISO/IEC 9075-2 6.13 GR 11 d). A declaration without
+      // an explicit digit count still declares its storage precision, so a
+      // time-micros column feeding a conditional keeps six digits instead of
+      // the generic value-inference type. A native-precision declaration -
+      // LOCALTIME or CURRENT_TIME, whose digits depend on the execution
+      // instant - carries its marker instead of a digit count, so the
+      // value-driven shortest form wins and the nine-digit keyword default
+      // never reaches the column (#537).
+      Schema copy = IntervalExpressionTypes.copyWithProps(inferred);
+      if (declaredTimePrecision != null) {
+        copy.addProp("jparq.temporal.precision", declaredTimePrecision);
+      } else {
+        copy.addProp("jparq.temporal.nativePrecision", "true");
+      }
+      return copy;
+    }
     if (JdbcTypeMapper.mapSchemaToJdbcType(declaration) != Types.TIMESTAMP) {
       return inferred;
     }
@@ -5392,6 +5524,30 @@ public class JParqPreparedStatement implements PreparedStatement {
       return copy;
     }
     return inferred;
+  }
+
+  /**
+   * Resolves the fractional-second digit count a declared temporal schema gives
+   * the character text of a derived column: an explicit declaration wins, and
+   * otherwise the declaration's storage precision is carried, while a
+   * native-precision declaration keeps the shortest valid form and a declaration
+   * without precision information contributes none.
+   *
+   * @param declaration
+   *          declared schema, possibly null
+   * @return declared digit count as text, or null when the declaration gives no
+   *         digit count
+   */
+  private static String declaredTextPrecision(Schema declaration) {
+    if (declaration == null) {
+      return null;
+    }
+    String precision = declaration.getProp("jparq.temporal.precision");
+    if (precision != null || IntervalExpressionTypes.isNativePrecision(declaration)) {
+      return precision;
+    }
+    int storagePrecision = IntervalExpressionTypes.declaredPrecision(declaration);
+    return storagePrecision > 0 ? Integer.toString(storagePrecision) : null;
   }
 
   /**

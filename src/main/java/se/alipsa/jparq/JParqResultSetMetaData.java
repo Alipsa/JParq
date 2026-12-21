@@ -481,6 +481,26 @@ public class JParqResultSetMetaData extends ResultSetMetaDataAdapter implements 
   }
 
   /**
+   * Tests whether an unwrapped column expression is a native-precision time
+   * keyword - LOCALTIME or CURRENT_TIME - whose digits depend on the execution
+   * instant (#537).
+   *
+   * @param expression
+   *          unwrapped column expression
+   * @return whether the expression is LOCALTIME or CURRENT_TIME
+   */
+  private static boolean isNativeTimeKeyword(Expression expression) {
+    TimeKeyExpression keyword = expression instanceof Column reference
+        ? SqlExpressionNormalizer.timeKeyword(reference)
+        : expression instanceof TimeKeyExpression time ? time : null;
+    if (keyword == null) {
+      return false;
+    }
+    String name = keyword.getStringValue().toUpperCase(Locale.ROOT);
+    return "LOCALTIME".equals(name) || "CURRENT_TIME".equals(name);
+  }
+
+  /**
    * Resolves interval expressions against input declarations.
    *
    * @param column
@@ -533,6 +553,10 @@ public class JParqResultSetMetaData extends ResultSetMetaDataAdapter implements 
 
   /**
    * Retains physical and declared computed value schemas during materialization.
+   * The LOCALTIME and CURRENT_TIME keyword descriptors carry the native-precision
+   * marker, because their digits depend on the execution instant (#537): a
+   * combined set-operation declaration then takes its digit count from the other
+   * side instead of counting this one as zero (#732 review).
    *
    * @param column
    *          one-based output column index
@@ -542,7 +566,11 @@ public class JParqResultSetMetaData extends ResultSetMetaDataAdapter implements 
   public Schema columnValueSchema(int column) {
     TemporalValueType temporal = temporalType(column);
     if (temporal != null) {
-      return temporal.schema();
+      Schema schema = temporal.schema();
+      if (isNativeTimeKeyword(unwrap(expressionAtColumn(column)))) {
+        schema.addProp("jparq.temporal.nativePrecision", "true");
+      }
+      return schema;
     }
     Schema interval = intervalColumnSchema(column);
     if (interval != null) {

@@ -1,12 +1,16 @@
 package se.alipsa.jparq.engine;
 
 import java.sql.JDBCType;
+import java.sql.Time;
 import java.sql.Types;
+import java.time.LocalTime;
+import java.time.OffsetTime;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.regex.Pattern;
 import net.sf.jsqlparser.expression.CaseExpression;
 import net.sf.jsqlparser.expression.CastExpression;
 import net.sf.jsqlparser.expression.DateTimeLiteralExpression;
@@ -34,6 +38,9 @@ public final class ScalarExpressionSchemas {
 
   private static final Set<String> CHARACTER_ONLY_FUNCTIONS = Set.of("LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH",
       "UPPER", "UCASE", "LOWER", "LCASE", "CONCAT");
+
+  /** Matches a type-name precision argument list such as the (3) of TIME(3). */
+  private static final Pattern TYPE_ARGUMENTS = Pattern.compile("\\([^)]*\\)");
 
   /** Prevents utility class construction. */
   private ScalarExpressionSchemas() {
@@ -66,7 +73,11 @@ public final class ScalarExpressionSchemas {
     CastExpression cast = CastExpressions.asCast(expression, columns);
     if (cast != null && cast.getColDataType() != null) {
       Schema interval = IntervalCasts.schema(cast);
-      return interval == null ? declaredSchema(cast.getColDataType().getDataType()) : interval;
+      if (interval != null) {
+        return interval;
+      }
+      Schema declared = declaredSchema(cast.getColDataType().getDataType());
+      return declared == null ? null : offsetCastPrecision(cast, declared);
     }
     Schema nativeTimestamp = nativeTimestampConditional(expression);
     if (nativeTimestamp != null) {
@@ -343,6 +354,79 @@ public final class ScalarExpressionSchemas {
   }
 
   /**
+   * Records the declared fractional-second precision on TIME WITH TIME ZONE cast
+   * declarations so character text and JSON render the source precision per
+   * ISO/IEC 9075-2 6.13 GR 11 d, whatever route delivers the value. Wall-clock
+   * TIME casts resolve their precision through
+   * {@link IntervalExpressionTypes#resolveTemporal}; offset casts keep their
+   * string storage schema and only gain the precision declaration, zero when the
+   * cast declares none because the offset evaluation path truncates the value to
+   * whole seconds.
+   *
+   * @param cast
+   *          cast expression whose target may declare a precision
+   * @param declared
+   *          resolved target schema, not null
+   * @return the declaration, carrying a precision property for TIME WITH TIME
+   *         ZONE targets
+   */
+  static Schema offsetCastPrecision(CastExpression cast, Schema declared) {
+    if (JdbcTypeMapper.mapSchemaToJdbcType(declared) != Types.TIME_WITH_TIMEZONE) {
+      return declared;
+    }
+    Integer precision = DateTimeFunctions.castDeclaredPrecision(cast);
+    Schema copy = IntervalExpressionTypes.copyWithProps(declared);
+    copy.addProp("jparq.temporal.precision", Integer.toString(precision == null ? 0 : precision));
+    return copy;
+  }
+
+  /**
+   * Resolves the fractional-second digit count fixing the character text of a
+   * TIME value cast to a character target, from the operand's declared schema per
+   * ISO/IEC 9075-2 6.13 GR 11 d): a storage-backed declaration prints exactly its
+   * precision, while native-precision declarations, non-time sources, and
+   * declarations fixing no digit count keep the shortest valid literal form. A
+   * lossless temporal descriptor without a digit declaration, such as a stored
+   * LOCAL_TIME column, fixes the value representation rather than the text width,
+   * so its CAST text keeps the value's own digits (#732 review). Shared by the
+   * row evaluator and the literal folder so both routes render the same text.
+   *
+   * @param value
+   *          evaluated time value
+   * @param source
+   *          cast operand declared schema, or null
+   * @return fractional-second digit count for time text, or null for the shortest
+   *         form
+   */
+  public static Integer characterTextPrecision(Object value, Schema source) {
+    if (value instanceof OffsetTime) {
+      return source != null && JdbcTypeMapper.mapSchemaToJdbcType(source) == Types.TIME_WITH_TIMEZONE
+          ? IntervalExpressionTypes.declaredPrecisionOrNull(source)
+          : null;
+    }
+    if (!(value instanceof Time) && !(value instanceof LocalTime)) {
+      return null;
+    }
+    if (source == null || IntervalExpressionTypes.isNativePrecision(source)) {
+      return null;
+    }
+    if (JdbcTypeMapper.mapSchemaToJdbcType(source) != Types.TIME) {
+      return null;
+    }
+    Integer declared = IntervalExpressionTypes.declaredPrecisionOrNull(source);
+    if (declared != null) {
+      return declared;
+    }
+    if (TemporalValueType.fromSchema(source) != null) {
+      // A lossless descriptor keeps the value's stored digits instead of a
+      // zero-width guess drawn from its missing digit declaration.
+      return null;
+    }
+    int storage = IntervalExpressionTypes.logicalPrecision(source.getLogicalType());
+    return storage > 0 ? storage : null;
+  }
+
+  /**
    * Normalizes SQL type names while retaining clauses following precision.
    *
    * @param typeName
@@ -350,7 +434,7 @@ public final class ScalarExpressionSchemas {
    * @return normalized name, or an empty string for null
    */
   public static String normalizeTypeName(String typeName) {
-    return typeName == null ? "" : DateTimeFunctions.normalizeTypeName(typeName.replaceAll("\\([^)]*\\)", ""));
+    return typeName == null ? "" : DateTimeFunctions.normalizeTypeName(TYPE_ARGUMENTS.matcher(typeName).replaceAll(""));
   }
 
   /**

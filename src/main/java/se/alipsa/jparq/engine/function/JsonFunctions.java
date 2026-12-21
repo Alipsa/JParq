@@ -16,8 +16,6 @@ import java.time.OffsetDateTime;
 import java.time.OffsetTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
-import java.time.format.DateTimeFormatterBuilder;
-import java.time.temporal.ChronoField;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
@@ -29,6 +27,7 @@ import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericArray;
 import org.apache.avro.generic.GenericRecord;
 import se.alipsa.jparq.engine.AvroCoercions;
+import se.alipsa.jparq.engine.IntervalExpressionTypes;
 import se.alipsa.jparq.engine.SqlExceptions;
 import se.alipsa.jparq.engine.SqlText;
 import se.alipsa.jparq.helper.IntervalType;
@@ -49,7 +48,6 @@ import se.alipsa.jparq.helper.TemporalValueType;
 public final class JsonFunctions {
 
   private static final ObjectMapper MAPPER = new ObjectMapper();
-  private static final DateTimeFormatter[] TIME_FORMATTERS = timeFormatters();
 
   private static final long MAX_ARRAY_LITERAL = Integer.MAX_VALUE + 1L;
   private static final String LAST_INDEX = "last";
@@ -825,7 +823,10 @@ public final class JsonFunctions {
     if (value instanceof Number number && effective.getLogicalType() instanceof LogicalTypes.TimeMicros) {
       return timeNode(LocalTime.ofNanoOfDay(number.longValue() * 1_000L), effective);
     }
-    if (value instanceof LocalDateTime || value instanceof OffsetDateTime || value instanceof OffsetTime) {
+    if (value instanceof OffsetTime time) {
+      return offsetTimeNode(time, effective);
+    }
+    if (value instanceof LocalDateTime || value instanceof OffsetDateTime) {
       return toNode(value);
     }
     TemporalValueType temporal = TemporalValueType.fromSchema(effective);
@@ -878,30 +879,32 @@ public final class JsonFunctions {
     String declared = schema.getProp("jparq.temporal.precision");
     int precision = declared != null
         ? Integer.parseInt(declared)
-        : "true".equals(schema.getProp("jparq.temporal.nativePrecision"))
+        : IntervalExpressionTypes.isNativePrecision(schema)
             ? -1
             : schema.getLogicalType() instanceof LogicalTypes.TimeMillis
                 ? 3
                 : schema.getLogicalType() instanceof LogicalTypes.TimeMicros ? 6 : -1;
-    DateTimeFormatter formatter = precision < 0 ? DateTimeFormatter.ISO_LOCAL_TIME : TIME_FORMATTERS[precision];
-    return MAPPER.getNodeFactory().textNode(formatter.format(time));
+    return MAPPER.getNodeFactory()
+        .textNode(precision < 0 ? DateTimeFormatter.ISO_LOCAL_TIME.format(time) : SqlText.timeText(time, precision));
   }
 
   /**
-   * Builds immutable TIME formatters once for supported SQL precisions.
+   * Formats TIME WITH TIME ZONE as JSON text through the JSON offset-time
+   * formatters: a declared precision gives the same SQL fractional width as the
+   * character cast, while an unknown precision keeps the ISO form. JSON uses one
+   * offset style throughout: ISO-8601 {@code Z} for a zero offset and
+   * {@code ±HH:MM} otherwise, so a declared and an undeclared offset time never
+   * mix styles in one document.
    *
-   * @return formatters indexed by fractional-second precision
+   * @param time
+   *          offset time value
+   * @param schema
+   *          value declaration
+   * @return JSON text node
    */
-  private static DateTimeFormatter[] timeFormatters() {
-    DateTimeFormatter[] formatters = new DateTimeFormatter[10];
-    for (int digits = 0; digits < formatters.length; digits++) {
-      var builder = new DateTimeFormatterBuilder().appendPattern("HH:mm:ss");
-      if (digits > 0) {
-        builder.appendFraction(ChronoField.NANO_OF_SECOND, digits, digits, true);
-      }
-      formatters[digits] = builder.toFormatter();
-    }
-    return formatters;
+  private static JsonNode offsetTimeNode(OffsetTime time, Schema schema) {
+    Integer declared = IntervalExpressionTypes.declaredPrecisionOrNull(schema);
+    return MAPPER.getNodeFactory().textNode(SqlText.jsonOffsetTimeText(time, declared));
   }
 
   /**
