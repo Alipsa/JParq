@@ -6852,18 +6852,39 @@ public class JParqPreparedStatement implements PreparedStatement {
     return new LinkedHashMap<>(parameterValues);
   }
 
+  /**
+   * Validates that the bound parameters cover every marker of the statement and
+   * that no bound index falls outside the markers.
+   *
+   * <p>
+   * The SQL states map the embedded-SQL dynamic-parameter rules to JDBC, which
+   * has no USING clause: a statement with markers and no bound value at all
+   * behaves like an execute statement without a parameter using clause and raises
+   * 07004, using clause required for dynamic parameters (ISO/IEC 9075-2 20.12 GR
+   * 5); bound values that do not cover every marker behave like a using clause
+   * whose count does not match and raise 07001, using clause does not match
+   * dynamic parameter specifications (20.10 GR 4); an index outside the markers
+   * plays the role of an invalid descriptor item number and raises 07009, invalid
+   * descriptor index (20.4 GR 2, 20.5 GR 2).
+   *
+   * @param parameters
+   *          the bound parameter values, keyed by marker position
+   * @throws SQLException
+   *           if a marker has no bound value or a bound index is out of range
+   */
   private void validateParameterBindings(Map<Integer, Object> parameters) throws SQLException {
     if (!hasParameters) {
       return;
     }
+    String missingSqlState = parameters.isEmpty() ? "07004" : "07001";
     for (int i = 1; i <= parameterCount; i++) {
       if (!parameters.containsKey(i)) {
-        throw new SQLException("Parameter " + i + " is not set");
+        throw new SQLException("Parameter " + i + " is not set", missingSqlState);
       }
     }
     for (Integer index : parameters.keySet()) {
       if (index < 1 || index > parameterCount) {
-        throw new SQLException("Parameter index " + index + " is out of range");
+        throw new SQLException("Parameter index " + index + " is out of range", "07009");
       }
     }
   }
