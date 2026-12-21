@@ -1665,6 +1665,49 @@ class TimeTextFormatTest {
   }
 
   /**
+   * A set operation between two native-precision LOCALTIME branches keeps one
+   * text width: the merged declaration fixes no digits, so the raw column text,
+   * the character cast and the JSON array all print the value's own digits
+   * instead of padding to the merged physical unit's width (ISO/IEC 9075-2 6.13
+   * GR 11 d), restoring the behavior a round-14 merge regression broke (#537,
+   * #732 review). Window, aggregate and bare keyword branches are covered.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void nativeTimeUnionBranchesKeepOneTextWidth(boolean predicate, boolean projection) throws Exception {
+    List<String> queries = List.of(
+        "SELECT x, CAST(x AS VARCHAR(40)), JSON_ARRAY(x) FROM (SELECT LAG(LOCALTIME) OVER (ORDER BY id) AS x"
+            + " FROM clocks UNION ALL SELECT LAG(LOCALTIME) OVER (ORDER BY id) FROM clocks) d WHERE x IS NOT NULL",
+        "SELECT x, CAST(x AS VARCHAR(40)), JSON_ARRAY(x) FROM (SELECT MAX(LOCALTIME) AS x FROM clocks"
+            + " UNION ALL SELECT MIN(LOCALTIME) FROM clocks) d",
+        "SELECT x, CAST(x AS VARCHAR(40)), JSON_ARRAY(x) FROM (SELECT LOCALTIME AS x FROM clocks"
+            + " UNION ALL SELECT LOCALTIME FROM clocks) d");
+    try (var connection = connection(predicate, projection)) {
+      for (String sql : queries) {
+        try (var statement = connection.createStatement(); var result = statement.executeQuery(sql)) {
+          int rows = 0;
+          while (result.next()) {
+            rows++;
+            String raw = result.getString(1);
+            assertEquals(raw, result.getString(2), sql);
+            assertEquals("[\"" + raw + "\"]", result.getString(3), sql);
+          }
+          assertTrue(rows >= 2, sql + " => " + rows);
+        }
+      }
+    }
+  }
+
+  /**
    * Runs one query and compares its first column with the expected text rows in
    * result order.
    *

@@ -99,17 +99,20 @@ public final class IntervalExpressionTypes {
   /**
    * One top-level resolution scope: the column and scalar declaration resolvers
    * plus the per-expression memos that keep nested CASE/COALESCE resolution
-   * linear in nesting depth (#736) and nested datetime-interval chains linear in
-   * chain depth (#738). Every branch of a nested conditional re-enters
-   * {@code compositeTemporal} and {@code resolveTemporal} through
-   * {@code temporalType}, {@code combinedTemporalPrecision},
-   * {@code nativeTemporalDeclaration} and the tie check, and every level of an
-   * arithmetic chain re-enters {@code resolve}, {@code temporalType} and
-   * {@code temporalPrecision} through the datetime typing and precision paths, so
-   * without the memos each level re-resolves every level below it. Entries are
-   * keyed by expression identity - a parse tree gives every expression object
-   * exactly one position - and an absent key rather than a null value marks "not
-   * resolved yet", so a null result caches as a resolved null.
+   * linear in nesting depth (#736) and cut the repeated re-resolution that made
+   * nested datetime-interval chains grow super-linearly (#738). Every branch of a
+   * nested conditional re-enters {@code compositeTemporal} and
+   * {@code resolveTemporal} through {@code temporalType},
+   * {@code combinedTemporalPrecision}, {@code nativeTemporalDeclaration} and the
+   * tie check, and every level of an arithmetic chain re-enters {@code resolve},
+   * {@code temporalType} and {@code temporalPrecision} through the datetime
+   * typing and precision paths, so without the memos each level re-resolves every
+   * level below it. A memo covers one scope: an arithmetic chain still re-enters
+   * resolution through public entries that open fresh scopes, so its total cost
+   * stays super-linear until #738 threads one scope through those entries.
+   * Entries are keyed by expression identity - a parse tree gives every
+   * expression object exactly one position - and an absent key rather than a null
+   * value marks "not resolved yet", so a null result caches as a resolved null.
    *
    * @param columns
    *          input column declarations
@@ -164,8 +167,9 @@ public final class IntervalExpressionTypes {
 
   /**
    * Resolves an interval declaration within one open scope, memoizing per
-   * expression so a nested datetime-interval chain resolves each level once and
-   * the resolution cost stays linear in chain depth (#738).
+   * expression so the scope resolves each level of a nested datetime-interval
+   * chain once; the memo cuts the repeated re-resolution, but the chain total
+   * stays super-linear because public entries open fresh scopes (#738).
    *
    * @param expression
    *          expression to inspect
@@ -622,13 +626,18 @@ public final class IntervalExpressionTypes {
    * is TIME(0) per ISO/IEC 9075-2 6.32 SR 2 b and 6.1 SR 34, while JParq's
    * wall-clock value keeps microseconds (#537). When the other side declares a
    * precision, that precision wins and the shortest-form marker is dropped from
-   * the combined declaration; when neither side declares one, the marker keeps
-   * the shortest valid text form. A side fixing no digit count - a lossless
-   * temporal descriptor with neither an explicit declaration nor a datetime
-   * logical type - makes the combined digit count unknown: the descriptor side
-   * becomes the combined declaration so each value prints its own digits instead
-   * of the merged physical unit cutting them to zero or padding them (#732
-   * review), the same lossless-declaration rule as {@link #commonOffsetTime}.
+   * the combined declaration; when neither side declares one - two native
+   * branches included, whose merged physical digits must not become a padded
+   * declaration (#732 review) - the marker keeps the shortest valid text form. A
+   * side fixing no digit count - a lossless temporal descriptor with neither an
+   * explicit declaration nor a datetime logical type - makes the combined digit
+   * count unknown: the descriptor side becomes the combined declaration so each
+   * value prints its own digits instead of the merged physical unit cutting them
+   * to zero or padding them (#732 review), the same lossless-declaration rule as
+   * {@link #commonOffsetTime}. That digit-count-unknown rule is scoped to the
+   * TIME family; other families such as TIMESTAMP keep the declared-property
+   * maximum only, so a merge of undeclared stored timestamp columns gains no
+   * precision property (#732 review).
    *
    * @param first
    *          first declaration, possibly null
@@ -640,7 +649,8 @@ public final class IntervalExpressionTypes {
     if (first == null || second == null) {
       return first == null ? second : first;
     }
-    if (JdbcTypeMapper.mapSchemaToJdbcType(first) != JdbcTypeMapper.mapSchemaToJdbcType(second)) {
+    int firstType = JdbcTypeMapper.mapSchemaToJdbcType(first);
+    if (firstType != JdbcTypeMapper.mapSchemaToJdbcType(second)) {
       return null;
     }
     Schema combined = StructArrayTypes.common(first, second);
@@ -663,8 +673,9 @@ public final class IntervalExpressionTypes {
     }
     if (knownSide != null) {
       common.addProp("jparq.temporal.precision", Integer.toString(declaredPrecision(knownSide)));
-    } else if (first.getProp("jparq.temporal.precision") != null || second.getProp("jparq.temporal.precision") != null
-        || logicalPrecision(first.getLogicalType()) > 0 || logicalPrecision(second.getLogicalType()) > 0) {
+    } else if ((firstType == Types.TIME || firstType == Types.TIME_WITH_TIMEZONE)
+        && (first.getProp("jparq.temporal.precision") != null || second.getProp("jparq.temporal.precision") != null
+            || logicalPrecision(first.getLogicalType()) > 0 || logicalPrecision(second.getLogicalType()) > 0)) {
       Integer firstDigits = knownPrecision(first);
       Integer secondDigits = knownPrecision(second);
       if (firstDigits != null && secondDigits != null) {
@@ -677,6 +688,10 @@ public final class IntervalExpressionTypes {
       } else if (secondDigits == null && TemporalValueType.fromSchema(second) != null) {
         return copyWithProps(second);
       }
+    } else if (first.getProp("jparq.temporal.precision") != null
+        || second.getProp("jparq.temporal.precision") != null) {
+      common.addProp("jparq.temporal.precision",
+          Integer.toString(Math.max(declaredPrecision(first), declaredPrecision(second))));
     }
     return common;
   }
@@ -786,10 +801,12 @@ public final class IntervalExpressionTypes {
   /**
    * Resolves the digit count a declaration fixes for combined character text: the
    * explicit precision declaration when present, else the storage precision of a
-   * datetime logical type. A declaration with neither - a lossless temporal
-   * descriptor such as a stored LOCAL_TIME or OFFSET_TIME column - fixes no digit
-   * count, so combining it must not count zero digits and cut the stored value's
-   * own digits (#732 review).
+   * datetime logical type. A declaration fixing no digit count keeps the value's
+   * own digits when combined: a native-precision declaration such as LOCALTIME,
+   * whose digits depend on the execution instant (#537), and a lossless temporal
+   * descriptor such as a stored LOCAL_TIME or OFFSET_TIME column (#732 review).
+   * Reading a native declaration's physical unit as fixed digits would pad the
+   * combined text of two native branches to the unit's width (#732 review).
    *
    * @param schema
    *          declaration to inspect, not null
@@ -797,6 +814,9 @@ public final class IntervalExpressionTypes {
    *         fixes none
    */
   private static Integer knownPrecision(Schema schema) {
+    if (isNativePrecision(schema)) {
+      return null;
+    }
     Integer declared = declaredPrecisionOrNull(schema);
     if (declared != null) {
       return declared;
@@ -1018,8 +1038,10 @@ public final class IntervalExpressionTypes {
 
   /**
    * Resolves fractional-second digits from literal text or declared logical
-   * types, memoizing per expression so a nested datetime-interval chain resolves
-   * each level once and the resolution cost stays linear in chain depth (#738).
+   * types, memoizing per expression so the scope resolves each level of a nested
+   * datetime-interval chain once; the memo cuts the repeated re-resolution, but
+   * the chain total stays super-linear because public entries open fresh scopes
+   * (#738).
    *
    * @param expression
    *          temporal operand
@@ -1105,8 +1127,9 @@ public final class IntervalExpressionTypes {
 
   /**
    * Resolves supported temporal operands by declaration, memoizing per expression
-   * so a nested datetime-interval chain resolves each level once and the
-   * resolution cost stays linear in chain depth (#738).
+   * so the scope resolves each level of a nested datetime-interval chain once;
+   * the memo cuts the repeated re-resolution, but the chain total stays
+   * super-linear because public entries open fresh scopes (#738).
    *
    * @param expression
    *          possible temporal operand
