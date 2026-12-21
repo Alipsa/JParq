@@ -313,6 +313,9 @@ public class NumericFunctions {
    * @param value
    *          the value to convert, or null
    * @return the converted value, or null when the value is null
+   * @throws IllegalArgumentException
+   *           when a non-Number value is not a numeric operand (SQLState 42000)
+   *           or is numeric text that fails to parse (SQLState 22018)
    */
   private static Long toLong(Object value) {
     if (value == null) {
@@ -334,6 +337,9 @@ public class NumericFunctions {
    * @param value
    *          the value to convert, or null
    * @return the converted value, or null when the value is null
+   * @throws IllegalArgumentException
+   *           when a non-Number value is not a numeric operand (SQLState 42000)
+   *           or is numeric text that fails to parse (SQLState 22018)
    */
   private static Double toDouble(Object value) {
     if (value == null) {
@@ -353,7 +359,10 @@ public class NumericFunctions {
    *
    * @param value
    *          the object to convert
-   * @return the Integer equivalent.
+   * @return the Integer equivalent, or null when the value is null.
+   * @throws IllegalArgumentException
+   *           when a non-Number value is not a numeric operand (SQLState 42000)
+   *           or is numeric text that fails to parse (SQLState 22018)
    */
   public static Integer toInteger(Object value) {
     if (value == null) {

@@ -302,17 +302,27 @@ public class NumericFunctionsTest {
 
   /**
    * Classifies operands of the #663 family 2 functions through the shared
-   * converters: POWER with a BOOLEAN operand is rejected as a syntax error
-   * (42000), because BOOLEAN is not a numeric operand, and POWER with text that
-   * does not parse is classified as a cast failure (22018) (#491, #663).
-   *
-   * @throws SQLException
-   *           if connecting fails
+   * converters: POWER, SQRT and RAND with a BOOLEAN operand are rejected as
+   * syntax errors (42000), because BOOLEAN is not a numeric operand, POWER with
+   * text that does not parse is classified as a cast failure (22018), and a
+   * single-field INTERVAL, whose toString() form made it work as a number on
+   * main, is now 42000 as well (#491, #663). The ROUND scale argument goes
+   * through NumericCasts.toBoundedScale, already classified on main by #664; #663
+   * calls it out explicitly, so these cases pin it too.
    */
   @Test
-  void powerOperandClassification() throws SQLException {
+  void family2OperandClassification() {
     SqlFailureAssertions.assertQueryFailsWith(jdbcUrl, "SELECT POWER(TRUE, 2)", "42000",
         "BOOLEAN is not a numeric operand");
     SqlFailureAssertions.assertQueryFailsWith(jdbcUrl, "SELECT POWER('a', 2)", "22018", "Cannot cast value 'a'");
+    SqlFailureAssertions.assertQueryFailsWith(jdbcUrl, "SELECT POWER(INTERVAL '2' DAY, 3)", "42000",
+        "INTERVAL is not a numeric operand");
+    SqlFailureAssertions.assertQueryFailsWith(jdbcUrl, "SELECT SQRT(TRUE)", "42000",
+        "BOOLEAN is not a numeric operand");
+    SqlFailureAssertions.assertQueryFailsWith(jdbcUrl, "SELECT RAND(TRUE)", "42000",
+        "BOOLEAN is not a numeric operand");
+    SqlFailureAssertions.assertQueryFailsWith(jdbcUrl, "SELECT ROUND(1.5, 'abc')", "22018", "Cannot cast value 'abc'");
+    SqlFailureAssertions.assertQueryFailsWith(jdbcUrl, "SELECT ROUND(1.5, TRUE)", "42000",
+        "BOOLEAN is not a numeric operand");
   }
 }

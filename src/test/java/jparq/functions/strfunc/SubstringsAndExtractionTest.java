@@ -56,14 +56,15 @@ class SubstringsAndExtractionTest {
    * Classifies a position or length operand that is neither a number nor text as
    * SQLState 42000: ISO/IEC 9075-2 6.30 SR 3 requires the declared type of the
    * SUBSTRING and OVERLAY position and length operands to be exact numeric with
-   * scale 0, so a TIME, DATE or BOOLEAN operand violates that syntax rule (#491).
-   * SUBSTRING and OVERLAY share the conversion path.
-   *
-   * @throws SQLException
-   *           if connecting fails
+   * scale 0, and 6.27 SR 4 requires the declared type of a numeric primary to be
+   * numeric, so a TIME, DATE or BOOLEAN operand violates those syntax rules
+   * (#491). A single-field INTERVAL violates them too, although on main its
+   * toString() form made it work as a number; that silent behavior now fails with
+   * 42000 and these tests pin it. SUBSTRING and OVERLAY share the conversion
+   * path, and both the FROM position and the FOR length operand are covered.
    */
   @Test
-  void nonNumericPositionOperandIsSyntaxError() throws SQLException {
+  void nonNumericPositionOperandIsSyntaxError() {
     String url = StringFunctionTestSupport.jdbcUrl();
     SqlFailureAssertions.assertQueryFailsWith(url, "SELECT SUBSTRING('abc' FROM LOCALTIME)", "42000",
         "TIME is not a numeric operand");
@@ -73,17 +74,21 @@ class SubstringsAndExtractionTest {
         "DATE is not a numeric operand");
     SqlFailureAssertions.assertQueryFailsWith(url, "SELECT OVERLAY('abcdef' PLACING 'X' FROM TRUE)", "42000",
         "BOOLEAN is not a numeric operand");
+    SqlFailureAssertions.assertQueryFailsWith(url, "SELECT SUBSTRING('abc' FROM 1 FOR TRUE)", "42000",
+        "BOOLEAN is not a numeric operand");
+    SqlFailureAssertions.assertQueryFailsWith(url, "SELECT SUBSTRING('abcdef' FROM INTERVAL '3' DAY)", "42000",
+        "INTERVAL is not a numeric operand");
   }
 
   /**
    * Classifies numeric text that fails to parse as SQLState 22018, matching the
-   * CAST rules for both SUBSTRING and OVERLAY (#491).
-   *
-   * @throws SQLException
-   *           if connecting fails
+   * CAST rules for both SUBSTRING and OVERLAY (#491). This pins the behavior #663
+   * asks for: under 6.30 SR 3 and 6.27 SR 4 a character-string operand is itself
+   * a syntax-rule violation, so the expected state flips to 42000 when #667
+   * rejects text operands.
    */
   @Test
-  void unparsableTextPositionOperandIsCastError() throws SQLException {
+  void unparsableTextPositionOperandIsCastError() {
     String url = StringFunctionTestSupport.jdbcUrl();
     SqlFailureAssertions.assertQueryFailsWith(url, "SELECT SUBSTRING('abc' FROM 'x')", "22018",
         "Cannot cast value 'x'");
@@ -93,7 +98,10 @@ class SubstringsAndExtractionTest {
 
   /**
    * Trims numeric text in a position operand like CAST does, so a padded literal
-   * converts instead of failing with an unclassified error (#491).
+   * converts instead of failing with an unclassified error (#491). This pins the
+   * behavior #663 asks for; under 6.30 SR 3 and 6.27 SR 4 any character-string
+   * operand is a syntax-rule violation, so the expectation flips to 42000 when
+   * #667 rejects text operands.
    *
    * @throws SQLException
    *           if connecting or closing fails
@@ -112,7 +120,10 @@ class SubstringsAndExtractionTest {
    * Guards the Number fast path of the position and length converters: a large
    * DOUBLE length keeps Java's saturating conversion and returns the whole
    * string, instead of routing through BigDecimal, where the low 32 bits of 3e9
-   * would wrap to a negative length (#744 tracks the narrowing itself).
+   * would wrap to a negative length. Integer and text operands of the same
+   * magnitude wrap on main and on this branch; the #744 fix will probably change
+   * the expected value here, through exact arithmetic or a 42000 for approximate
+   * operands replacing the saturating result.
    *
    * @throws SQLException
    *           if connecting or closing fails
@@ -134,12 +145,9 @@ class SubstringsAndExtractionTest {
    * SqlExceptions.syntaxFailure, a different factory than the 22018 cast failure,
    * so projection, WHERE, scalar subquery, derived table, CTE, aggregate, window
    * ordering, UNION and VALUES each have to keep the state on their own (#491).
-   *
-   * @throws SQLException
-   *           if connecting fails
    */
   @Test
-  void syntaxErrorPropagatesThroughQueryContexts() throws SQLException {
+  void syntaxErrorPropagatesThroughQueryContexts() {
     String url = StringFunctionTestSupport.jdbcUrl();
     String[] queries = {
         "SELECT SUBSTRING('abc' FROM TRUE)", "SELECT model FROM mtcars WHERE SUBSTRING('abc' FROM TRUE) = 'x'",

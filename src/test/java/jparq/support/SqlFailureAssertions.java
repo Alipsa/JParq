@@ -21,7 +21,12 @@ public final class SqlFailureAssertions {
    * Runs a query against the database at the given URL and asserts that it fails
    * with the expected SQLState and a message containing the expected fragment,
    * wherever the failure surfaces between connect, prepare, execute and row
-   * fetch; derived tables, for example, fail during prepare.
+   * fetch; derived tables, for example, fail during prepare because they are
+   * materialized at prepare time (#407). Connect and prepare run inside the
+   * guarded block, so a connection failure surfaces as a SQLState mismatch rather
+   * than as an error of its own, and only the PreparedStatement path is covered,
+   * not Statement.executeQuery. A query that does not fail fails the assertion
+   * with an AssertionFailedError.
    *
    * @param url
    *          the JDBC URL of the database to query
@@ -31,11 +36,8 @@ public final class SqlFailureAssertions {
    *          the expected SQLState
    * @param expectedMessagePart
    *          a fragment the failure message must contain
-   * @throws SQLException
-   *           if connecting fails, or the query does not fail as expected
    */
-  public static void assertQueryFailsWith(String url, String query, String expectedState, String expectedMessagePart)
-      throws SQLException {
+  public static void assertQueryFailsWith(String url, String query, String expectedState, String expectedMessagePart) {
     SQLException failure = assertThrows(SQLException.class, () -> {
       try (Connection connection = DriverManager.getConnection(url);
           PreparedStatement statement = connection.prepareStatement(query);
