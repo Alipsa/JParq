@@ -47,16 +47,18 @@ import se.alipsa.jparq.engine.PadSpaceCollation;
  * <ol>
  * <li>the JDBC type is the operand's declared type and, for exact numeric
  * operands, the scale is the operand's scale. Where the operand declares a
- * precision, the reported precision is the declared one: DECIMAL(5,2) reports
- * 5, VARCHAR(10) reports 10, and TIMESTAMP(6) reports 26, the JDBC length in
- * characters of the string representation {@code yyyy-mm-dd hh:mm:ss.ffffff},
- * with fractional-second scale 6. Where the type comes from §9.5 (CASE,
- * COALESCE and UNION ALL), only §9.5 SR 3c and 3d leave the precision
- * implementation-defined, so a numeric operand conforms to any exact numeric
- * type with the same scale or to any approximate numeric type and its declared
- * precision is not checked; §9.5 SR 3a iii 2 defines the length of a character
- * combination and SR 3e the fractional seconds precision of a datetime
- * combination, so VARCHAR(10) and TIMESTAMP(6) are checked there too;</li>
+ * precision, the reported precision is the declared one, the JDBC length in
+ * characters of the string representation: DECIMAL(5,2) reports 5, VARCHAR(10)
+ * reports 10, DATE reports 10 ({@code yyyy-mm-dd}), TIME(3) reports 12
+ * ({@code hh:mm:ss.fff}) with scale 3, and TIMESTAMP(6) reports 26
+ * ({@code yyyy-mm-dd hh:mm:ss.ffffff}) with scale 6, matching the lengths of
+ * §6.1 SR 37. Where the type comes from §9.5 (CASE, COALESCE and UNION ALL),
+ * only §9.5 SR 3c and 3d leave the precision implementation-defined, so a
+ * numeric operand conforms to any exact numeric type with the same scale or to
+ * any approximate numeric type and its declared precision is not checked; §9.5
+ * SR 3a iii 2 defines the length of a character combination and SR 3e the
+ * fractional seconds precision of a datetime combination, so VARCHAR(10), DATE,
+ * TIME(3) and TIMESTAMP(6) are checked there too;</li>
  * <li>derived tables, CTEs, LATERAL, DISTINCT and grouping keep the type the
  * expression has at top level (§7.6 SR 14 and SR 16);</li>
  * <li>{@code getColumnClassName} matches the class of every non-null
@@ -71,7 +73,7 @@ import se.alipsa.jparq.engine.PadSpaceCollation;
  * CASE and COALESCE §6.12 SR 1 and SR 5 with §9.5; ABS §6.28 SR 11; window
  * aggregates §6.10 SR 12; LAG §6.10 SR 7j v; FIRST_VALUE §6.10 SR 8c; scalar
  * subqueries §7.15 SR 5; derived tables, CTEs and LATERAL §7.6 SR 14 and SR 16;
- * UNION ALL §7.13 SR 21b with §9.5.
+ * UNION ALL §7.13 SR 21b with §9.5; datetime type lengths §6.1 SR 37.
  *
  * <p>
  * Known deviations are listed with their issue numbers in
@@ -99,8 +101,8 @@ class TypeConformanceMatrixTest {
       new Operand("DOUBLE", "mpg", Types.DOUBLE, -1, -1, true),
       new Operand("VARCHAR", "CAST(model AS VARCHAR(10))", Types.VARCHAR, -1, 10, false),
       new Operand("BOOLEAN", "(cyl > 4)", Types.BOOLEAN, -1, -1, false),
-      new Operand("DATE", "CAST('2020-01-02' AS DATE)", Types.DATE, -1, -1, false),
-      new Operand("TIME", "CAST('03:04:05' AS TIME)", Types.TIME, -1, -1, false),
+      new Operand("DATE", "CAST('2020-01-02' AS DATE)", Types.DATE, -1, 10, false),
+      new Operand("TIME", "CAST('03:04:05.123' AS TIME(3))", Types.TIME, 3, 12, false),
       new Operand("TIMESTAMP", "CAST('2020-01-02 03:04:05.123456' AS TIMESTAMP(6))", Types.TIMESTAMP, 6, 26, false));
 
   private static final List<Shape> SHAPES = List.of(new Shape("IDENTITY", "{x}", false, false, false),
@@ -129,7 +131,7 @@ class TypeConformanceMatrixTest {
    *          expected JDBC type
    * @param scale
    *          expected scale for exact numeric operands and for the fractional
-   *          seconds of TIMESTAMP operands, or -1 when not checked
+   *          seconds of TIME and TIMESTAMP operands, or -1 when not checked
    * @param precision
    *          expected precision for operands that declare one, or -1 when not
    *          checked
@@ -332,15 +334,16 @@ class TypeConformanceMatrixTest {
   /**
    * Checks whether the reported scale is compared with the operand's scale: for
    * exact numeric results §9.5 SR 3c defines the scale of the combination and for
-   * datetime results SR 3e the fractional seconds precision, so both are checked
-   * wherever the combination applies.
+   * TIME and TIMESTAMP results SR 3e the fractional seconds precision, so both
+   * are checked wherever the combination applies.
    *
    * @param result
    *          the case result
    * @return true if the scale is checked
    */
   private static boolean scaleIsChecked(QueryResult result) {
-    return EXACT_NUMERIC.contains(result.jdbcType()) || result.jdbcType() == Types.TIMESTAMP;
+    return EXACT_NUMERIC.contains(result.jdbcType()) || result.jdbcType() == Types.TIMESTAMP
+        || result.jdbcType() == Types.TIME;
   }
 
   /**

@@ -21,18 +21,62 @@ BOOLEAN/LAG/DISTINCT                #539
 BOOLEAN/LAG/LATERAL                 #539 #475
 BOOLEAN/LAG/TOP                     #539
 BOOLEAN/LAG/UNION_ALL               #539
-DATE/CASE/DISTINCT                  #528
-DATE/CASE/LATERAL                   #528 #475
-DATE/CASE/TOP                       #528
-DATE/COALESCE/DISTINCT              #528
-DATE/COALESCE/LATERAL               #528 #475
-DATE/COALESCE/TOP                   #528
-DATE/FIRST_VALUE/DISTINCT           #703
-DATE/FIRST_VALUE/LATERAL            #703 #475
-DATE/FIRST_VALUE/TOP                #703
-DATE/LAG/DISTINCT                   #539
-DATE/LAG/LATERAL                    #539 #475
-DATE/LAG/TOP                        #539
+DATE/CASE/CTE                       #707
+DATE/CASE/DERIVED                   #707
+DATE/CASE/DISTINCT                  #528 #707
+DATE/CASE/LATERAL                   #528 #475 #707
+DATE/CASE/TOP                       #528 #707
+DATE/CASE/UNION_ALL                 #707
+DATE/COALESCE/CTE                   #707
+DATE/COALESCE/DERIVED               #707
+DATE/COALESCE/DISTINCT              #528 #707
+DATE/COALESCE/LATERAL               #528 #475 #707
+DATE/COALESCE/TOP                   #528 #707
+DATE/COALESCE/UNION_ALL             #707
+DATE/FIRST_VALUE/CTE                #707
+DATE/FIRST_VALUE/DERIVED            #707
+DATE/FIRST_VALUE/DISTINCT           #703 #707
+DATE/FIRST_VALUE/LATERAL            #703 #475 #707
+DATE/FIRST_VALUE/TOP                #703 #707
+DATE/FIRST_VALUE/UNION_ALL          #707
+DATE/IDENTITY/CTE                   #707
+DATE/IDENTITY/DERIVED               #707
+DATE/IDENTITY/DISTINCT              #707
+DATE/IDENTITY/LATERAL               #707
+DATE/IDENTITY/TOP                   #707
+DATE/IDENTITY/UNION_ALL             #707
+DATE/LAG/CTE                        #707
+DATE/LAG/DERIVED                    #707
+DATE/LAG/DISTINCT                   #539 #707
+DATE/LAG/LATERAL                    #539 #475 #707
+DATE/LAG/TOP                        #539 #707
+DATE/LAG/UNION_ALL                  #707
+DATE/MAX/CTE                        #707
+DATE/MAX/DERIVED                    #707
+DATE/MAX/DISTINCT                   #707
+DATE/MAX/GROUPED                    #707
+DATE/MAX/LATERAL                    #707
+DATE/MAX/TOP                        #707
+DATE/MAX/UNION_ALL                  #707
+DATE/MIN/CTE                        #707
+DATE/MIN/DERIVED                    #707
+DATE/MIN/DISTINCT                   #707
+DATE/MIN/GROUPED                    #707
+DATE/MIN/LATERAL                    #707
+DATE/MIN/TOP                        #707
+DATE/MIN/UNION_ALL                  #707
+DATE/SCALAR_SUBQUERY/CTE            #707
+DATE/SCALAR_SUBQUERY/DERIVED        #707
+DATE/SCALAR_SUBQUERY/DISTINCT       #707
+DATE/SCALAR_SUBQUERY/LATERAL        #707
+DATE/SCALAR_SUBQUERY/TOP            #707
+DATE/SCALAR_SUBQUERY/UNION_ALL      #707
+DATE/WINDOW_MAX/CTE                 #707
+DATE/WINDOW_MAX/DERIVED             #707
+DATE/WINDOW_MAX/DISTINCT            #707
+DATE/WINDOW_MAX/LATERAL             #707
+DATE/WINDOW_MAX/TOP                 #707
+DATE/WINDOW_MAX/UNION_ALL           #707
 DECIMAL/ABS/CTE                     #424
 DECIMAL/ABS/DERIVED                 #424
 DECIMAL/ABS/DISTINCT                #424
@@ -60,18 +104,62 @@ SMALLINT/ABS/DERIVED                #424
 SMALLINT/ABS/DISTINCT               #424
 SMALLINT/ABS/LATERAL                #424 #475
 SMALLINT/ABS/TOP                    #424
-TIME/CASE/DISTINCT                  #528
-TIME/CASE/LATERAL                   #528 #475
-TIME/CASE/TOP                       #528
-TIME/COALESCE/DISTINCT              #528
-TIME/COALESCE/LATERAL               #528 #475
-TIME/COALESCE/TOP                   #528
-TIME/FIRST_VALUE/DISTINCT           #703
-TIME/FIRST_VALUE/LATERAL            #703 #475
-TIME/FIRST_VALUE/TOP                #703
-TIME/LAG/DISTINCT                   #539
-TIME/LAG/LATERAL                    #539 #475
-TIME/LAG/TOP                        #539
+TIME/CASE/CTE                       #707
+TIME/CASE/DERIVED                   #707
+TIME/CASE/DISTINCT                  #528 #707
+TIME/CASE/LATERAL                   #528 #475 #707
+TIME/CASE/TOP                       #528 #707
+TIME/CASE/UNION_ALL                 #707
+TIME/COALESCE/CTE                   #707
+TIME/COALESCE/DERIVED               #707
+TIME/COALESCE/DISTINCT              #528 #707
+TIME/COALESCE/LATERAL               #528 #475 #707
+TIME/COALESCE/TOP                   #528 #707
+TIME/COALESCE/UNION_ALL             #707
+TIME/FIRST_VALUE/CTE                #707
+TIME/FIRST_VALUE/DERIVED            #707
+TIME/FIRST_VALUE/DISTINCT           #703 #707
+TIME/FIRST_VALUE/LATERAL            #703 #475 #707
+TIME/FIRST_VALUE/TOP                #703 #707
+TIME/FIRST_VALUE/UNION_ALL          #707
+TIME/IDENTITY/CTE                   #707
+TIME/IDENTITY/DERIVED               #707
+TIME/IDENTITY/DISTINCT              #707
+TIME/IDENTITY/LATERAL               #707
+TIME/IDENTITY/TOP                   #707
+TIME/IDENTITY/UNION_ALL             #707
+TIME/LAG/CTE                        #707
+TIME/LAG/DERIVED                    #707
+TIME/LAG/DISTINCT                   #539 #707
+TIME/LAG/LATERAL                    #539 #475 #707
+TIME/LAG/TOP                        #539 #707
+TIME/LAG/UNION_ALL                  #707
+TIME/MAX/CTE                        #707
+TIME/MAX/DERIVED                    #707
+TIME/MAX/DISTINCT                   #707
+TIME/MAX/GROUPED                    #707
+TIME/MAX/LATERAL                    #707
+TIME/MAX/TOP                        #707
+TIME/MAX/UNION_ALL                  #707
+TIME/MIN/CTE                        #707
+TIME/MIN/DERIVED                    #707
+TIME/MIN/DISTINCT                   #707
+TIME/MIN/GROUPED                    #707
+TIME/MIN/LATERAL                    #707
+TIME/MIN/TOP                        #707
+TIME/MIN/UNION_ALL                  #707
+TIME/SCALAR_SUBQUERY/CTE            #707
+TIME/SCALAR_SUBQUERY/DERIVED        #707
+TIME/SCALAR_SUBQUERY/DISTINCT       #707
+TIME/SCALAR_SUBQUERY/LATERAL        #707
+TIME/SCALAR_SUBQUERY/TOP            #707
+TIME/SCALAR_SUBQUERY/UNION_ALL      #707
+TIME/WINDOW_MAX/CTE                 #707
+TIME/WINDOW_MAX/DERIVED             #707
+TIME/WINDOW_MAX/DISTINCT            #707
+TIME/WINDOW_MAX/LATERAL             #707
+TIME/WINDOW_MAX/TOP                 #707
+TIME/WINDOW_MAX/UNION_ALL           #707
 TIMESTAMP/CASE/CTE                  #707
 TIMESTAMP/CASE/DERIVED              #707
 TIMESTAMP/CASE/DISTINCT             #707
@@ -128,18 +216,18 @@ TIMESTAMP/WINDOW_MAX/DISTINCT       #707
 TIMESTAMP/WINDOW_MAX/LATERAL        #707
 TIMESTAMP/WINDOW_MAX/TOP            #707
 TIMESTAMP/WINDOW_MAX/UNION_ALL      #707
-VARCHAR/CASE/CTE                    #460
-VARCHAR/CASE/DERIVED                #460
-VARCHAR/CASE/DISTINCT               #460
-VARCHAR/CASE/LATERAL                #460
-VARCHAR/CASE/TOP                    #460
-VARCHAR/CASE/UNION_ALL              #460
-VARCHAR/COALESCE/CTE                #460
-VARCHAR/COALESCE/DERIVED            #460
-VARCHAR/COALESCE/DISTINCT           #460
-VARCHAR/COALESCE/LATERAL            #460
-VARCHAR/COALESCE/TOP                #460
-VARCHAR/COALESCE/UNION_ALL          #460
+VARCHAR/CASE/CTE                    #460 #695
+VARCHAR/CASE/DERIVED                #460 #695
+VARCHAR/CASE/DISTINCT               #460 #695
+VARCHAR/CASE/LATERAL                #460 #695
+VARCHAR/CASE/TOP                    #460 #695
+VARCHAR/CASE/UNION_ALL              #460 #695
+VARCHAR/COALESCE/CTE                #460 #695
+VARCHAR/COALESCE/DERIVED            #460 #695
+VARCHAR/COALESCE/DISTINCT           #460 #695
+VARCHAR/COALESCE/LATERAL            #460 #695
+VARCHAR/COALESCE/TOP                #460 #695
+VARCHAR/COALESCE/UNION_ALL          #460 #695
 VARCHAR/FIRST_VALUE/CTE             #695
 VARCHAR/FIRST_VALUE/DERIVED         #695
 VARCHAR/FIRST_VALUE/DISTINCT        #703 #695
