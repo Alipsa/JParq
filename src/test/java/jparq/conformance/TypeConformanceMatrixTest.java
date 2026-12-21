@@ -23,6 +23,7 @@ import java.sql.Types;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -34,6 +35,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
+import se.alipsa.jparq.engine.PadSpaceCollation;
 
 /**
  * Conformance matrix for declared result types.
@@ -44,16 +46,21 @@ import org.junit.jupiter.api.TestFactory;
  * case checks that:
  * <ol>
  * <li>the JDBC type is the operand's declared type and, for exact numeric
- * operands, the scale is the operand's scale. Where the type comes from §9.5
- * (CASE, COALESCE and UNION ALL), §9.5 SR 3c and 3d leave the precision
- * implementation-defined, so any exact numeric type with the same scale, or any
- * approximate numeric type, conforms;</li>
+ * operands, the scale is the operand's scale. Where the operand declares a
+ * precision (DECIMAL(5,2), VARCHAR(10), TIMESTAMP(6)), the reported precision
+ * is the declared one, and a TIMESTAMP reports its fractional-second scale;
+ * where the type comes from §9.5 (CASE, COALESCE and UNION ALL), §9.5 SR 3c and
+ * 3d leave the precision implementation-defined, so for an exact numeric
+ * operand any exact numeric type with the same scale conforms, and for an
+ * approximate numeric operand any approximate numeric type conforms, and the
+ * declared precision is not checked;</li>
  * <li>derived tables, CTEs, LATERAL, DISTINCT and grouping keep the type the
  * expression has at top level (§7.6 SR 14 and SR 16);</li>
  * <li>{@code getColumnClassName} matches the class of every non-null
  * value;</li>
- * <li>the distinct values equal those of the same expression at top level
- * (except in the grouped context).</li>
+ * <li>the multiset of values equals that of the same expression at top level;
+ * the DISTINCT context compares distinct values and the grouped context skips
+ * this check.</li>
  * </ol>
  *
  * <p>
@@ -81,16 +88,17 @@ class TypeConformanceMatrixTest {
   private static final Set<Integer> APPROXIMATE_NUMERIC = Set.of(Types.REAL, Types.FLOAT, Types.DOUBLE);
 
   private static final List<Operand> OPERANDS = List.of(
-      new Operand("SMALLINT", "CAST(cyl AS SMALLINT)", Types.SMALLINT, 0, true),
-      new Operand("INTEGER", "cyl", Types.INTEGER, 0, true),
-      new Operand("BIGINT", "CAST(cyl AS BIGINT)", Types.BIGINT, 0, true),
-      new Operand("DECIMAL", "CAST(mpg AS DECIMAL(5,2))", Types.DECIMAL, 2, true),
-      new Operand("REAL", "CAST(mpg AS REAL)", Types.REAL, -1, true),
-      new Operand("DOUBLE", "mpg", Types.DOUBLE, -1, true), new Operand("VARCHAR", "model", Types.VARCHAR, -1, false),
-      new Operand("BOOLEAN", "(cyl > 4)", Types.BOOLEAN, -1, false),
-      new Operand("DATE", "CAST('2020-01-02' AS DATE)", Types.DATE, -1, false),
-      new Operand("TIME", "CAST('03:04:05' AS TIME)", Types.TIME, -1, false),
-      new Operand("TIMESTAMP", "CAST('2020-01-02 03:04:05.123456' AS TIMESTAMP(6))", Types.TIMESTAMP, -1, false));
+      new Operand("SMALLINT", "CAST(cyl AS SMALLINT)", Types.SMALLINT, 0, -1, true),
+      new Operand("INTEGER", "cyl", Types.INTEGER, 0, -1, true),
+      new Operand("BIGINT", "CAST(cyl AS BIGINT)", Types.BIGINT, 0, -1, true),
+      new Operand("DECIMAL", "CAST(mpg AS DECIMAL(5,2))", Types.DECIMAL, 2, 5, true),
+      new Operand("REAL", "CAST(mpg AS REAL)", Types.REAL, -1, -1, true),
+      new Operand("DOUBLE", "mpg", Types.DOUBLE, -1, -1, true),
+      new Operand("VARCHAR", "CAST(model AS VARCHAR(10))", Types.VARCHAR, -1, 10, false),
+      new Operand("BOOLEAN", "(cyl > 4)", Types.BOOLEAN, -1, -1, false),
+      new Operand("DATE", "CAST('2020-01-02' AS DATE)", Types.DATE, -1, -1, false),
+      new Operand("TIME", "CAST('03:04:05' AS TIME)", Types.TIME, -1, -1, false),
+      new Operand("TIMESTAMP", "CAST('2020-01-02 03:04:05.123456' AS TIMESTAMP(6))", Types.TIMESTAMP, 6, 6, false));
 
   private static final List<Shape> SHAPES = List.of(new Shape("IDENTITY", "{x}", false, false, false),
       new Shape("MAX", "MAX({x})", true, false, false), new Shape("MIN", "MIN({x})", true, false, false),
@@ -103,6 +111,7 @@ class TypeConformanceMatrixTest {
 
   private static Connection connection;
   private static Map<String, String> expectedFailures;
+  private static Set<String> duplicateExpectedFailures = Set.of();
   private static final Map<String, QueryResult> BASELINES = new HashMap<>();
   private static final Map<String, String> RECORDED = new TreeMap<>();
 
@@ -116,11 +125,15 @@ class TypeConformanceMatrixTest {
    * @param jdbcType
    *          expected JDBC type
    * @param scale
-   *          expected scale for exact numeric operands, or -1 when not checked
+   *          expected scale for exact numeric operands and for the fractional
+   *          seconds of TIMESTAMP operands, or -1 when not checked
+   * @param precision
+   *          expected precision for operands that declare one, or -1 when not
+   *          checked
    * @param numeric
    *          whether numeric-only shapes apply
    */
-  private record Operand(String name, String sql, int jdbcType, int scale, boolean numeric) {
+  private record Operand(String name, String sql, int jdbcType, int scale, int precision, boolean numeric) {
   }
 
   /**
@@ -188,10 +201,13 @@ class TypeConformanceMatrixTest {
   }
 
   /**
-   * Verifies that every expected failure names a generated case and an issue.
+   * Verifies that every expected failure names a generated case and an issue, and
+   * that no case is listed twice.
    */
   @Test
   void expectedFailuresAreCurrent() {
+    assertTrue(duplicateExpectedFailures.isEmpty(),
+        "Duplicate case in " + EXPECTED_FAILURES + ": " + duplicateExpectedFailures);
     Set<String> ids = new HashSet<>();
     cases().forEach(c -> ids.add(c.id()));
     for (Map.Entry<String, String> entry : expectedFailures.entrySet()) {
@@ -264,7 +280,10 @@ class TypeConformanceMatrixTest {
       if (!typeConforms(operand, result.jdbcType(), combined)) {
         problems.add("type " + typeName(result.jdbcType()) + ", expected " + expectedType(operand, combined));
       }
-      if (operand.scale() >= 0 && EXACT_NUMERIC.contains(result.jdbcType()) && result.scale() != operand.scale()) {
+      if (!combined && operand.precision() >= 0 && result.precision() != operand.precision()) {
+        problems.add("precision " + result.precision() + ", expected " + operand.precision());
+      }
+      if (operand.scale() >= 0 && scaleIsChecked(result, combined) && result.scale() != operand.scale()) {
         problems.add("scale " + result.scale() + ", expected " + operand.scale());
       }
       if (result.valueClassMismatch() != null) {
@@ -276,14 +295,77 @@ class TypeConformanceMatrixTest {
         if (topConforms && top.jdbcType() != result.jdbcType()) {
           problems.add("type " + typeName(result.jdbcType()) + " differs from top level " + typeName(top.jdbcType()));
         }
-        if (top != null && c.context() != Context.GROUPED && !top.values().equals(result.values())) {
-          problems.add("values " + result.values() + ", top level " + top.values());
+        if (top != null && c.context() != Context.GROUPED && !valuesEqual(c.context(), top.values(), result.values())) {
+          problems.add("values " + display(result.values()) + ", top level " + display(top.values()));
         }
       }
     } catch (SQLException e) {
       problems.add("error " + e.getSQLState() + ": " + firstLine(e.getMessage()));
+    } catch (RuntimeException | AssertionError e) {
+      problems.add("exception " + e.getClass().getName() + ": " + firstLine(e.getMessage()));
     }
     return problems;
+  }
+
+  /**
+   * Checks whether the reported scale is compared with the operand's scale:
+   * always for exact numeric results, and for TIMESTAMP results only where §9.5
+   * data type combination does not apply.
+   *
+   * @param result
+   *          the case result
+   * @param combined
+   *          whether §9.5 data type combination determines the type
+   * @return true if the scale is checked
+   */
+  private static boolean scaleIsChecked(QueryResult result, boolean combined) {
+    return EXACT_NUMERIC.contains(result.jdbcType()) || (result.jdbcType() == Types.TIMESTAMP && !combined);
+  }
+
+  /**
+   * Compares the values of a case with the top-level values. Every context but
+   * DISTINCT compares the full multiset, so a context that duplicates or drops
+   * rows is caught; DISTINCT legitimately reduces duplicates.
+   *
+   * @param context
+   *          the query context
+   * @param top
+   *          the top-level values
+   * @param values
+   *          the case's values
+   * @return true if the values correspond
+   */
+  private static boolean valuesEqual(Context context, List<Object> top, List<Object> values) {
+    if (context == Context.DISTINCT) {
+      return new HashSet<>(top).equals(new HashSet<>(values));
+    }
+    return valueCounts(top).equals(valueCounts(values));
+  }
+
+  /**
+   * Counts the occurrences of each value.
+   *
+   * @param values
+   *          the normalized values
+   * @return value to occurrence count
+   */
+  private static Map<Object, Long> valueCounts(List<Object> values) {
+    Map<Object, Long> counts = new HashMap<>();
+    values.forEach(value -> counts.merge(value, 1L, Long::sum));
+    return counts;
+  }
+
+  /**
+   * Formats values for a failure message: each value as its class name and the
+   * value, sorted so the message is deterministic.
+   *
+   * @param values
+   *          the normalized values
+   * @return the formatted values, sorted
+   */
+  private static List<String> display(List<Object> values) {
+    return values.stream().map(value -> value == null ? "null" : value.getClass().getName() + ":" + value).sorted()
+        .toList();
   }
 
   /**
@@ -350,7 +432,7 @@ class TypeConformanceMatrixTest {
    *
    * @param sql
    *          the query
-   * @return metadata and normalized distinct values
+   * @return metadata and normalized values
    * @throws SQLException
    *           if the query fails
    */
@@ -359,7 +441,7 @@ class TypeConformanceMatrixTest {
       ResultSetMetaData metaData = rs.getMetaData();
       assertEquals(1, metaData.getColumnCount(), sql);
       String className = metaData.getColumnClassName(1);
-      Set<Object> values = new HashSet<>();
+      List<Object> values = new ArrayList<>();
       String mismatch = null;
       while (rs.next()) {
         Object value = rs.getObject(1);
@@ -368,13 +450,17 @@ class TypeConformanceMatrixTest {
         }
         values.add(normalize(value));
       }
-      return new QueryResult(metaData.getColumnType(1), metaData.getScale(1), mismatch, values);
+      return new QueryResult(metaData.getColumnType(1), metaData.getPrecision(1), metaData.getScale(1), mismatch,
+          values);
     }
   }
 
   /**
    * Normalizes a value so equal SQL values compare equal regardless of their Java
-   * class; type and class are checked separately.
+   * class; type and class are checked separately. Character strings use the
+   * engine's PAD SPACE equality (8.2 general rule 3b), so trailing spaces are not
+   * significant and DISTINCT may keep either of two trailing-space-equal values
+   * (8.2 general rule 3d).
    *
    * @param value
    *          the JDBC value
@@ -383,6 +469,9 @@ class TypeConformanceMatrixTest {
   private static Object normalize(Object value) {
     if (value instanceof Number number) {
       return new BigDecimal(number.toString()).stripTrailingZeros();
+    }
+    if (value instanceof String string) {
+      return PadSpaceCollation.key(string);
     }
     return value;
   }
@@ -419,7 +508,9 @@ class TypeConformanceMatrixTest {
 
   /**
    * Reads the expected-failures list: one case id per line followed by the issue
-   * references; {@code #} starts a comment line.
+   * references; {@code #} starts a comment line. Case ids that appear more than
+   * once are collected in {@code duplicateExpectedFailures} for
+   * {@link #expectedFailuresAreCurrent()} to reject.
    *
    * @return case id to issue references
    * @throws IOException
@@ -427,6 +518,7 @@ class TypeConformanceMatrixTest {
    */
   private static Map<String, String> readExpectedFailures() throws IOException {
     Map<String, String> failures = new HashMap<>();
+    Set<String> duplicates = new LinkedHashSet<>();
     try (InputStream in = TypeConformanceMatrixTest.class.getResourceAsStream(EXPECTED_FAILURES)) {
       if (in == null) {
         return failures;
@@ -439,9 +531,12 @@ class TypeConformanceMatrixTest {
           continue;
         }
         String[] parts = trimmed.split("\\s+", 2);
-        failures.put(parts[0], parts.length > 1 ? parts[1] : "");
+        if (failures.put(parts[0], parts.length > 1 ? parts[1] : "") != null) {
+          duplicates.add(parts[0]);
+        }
       }
     }
+    duplicateExpectedFailures = duplicates;
     return failures;
   }
 
@@ -491,13 +586,15 @@ class TypeConformanceMatrixTest {
    *
    * @param jdbcType
    *          reported JDBC type
+   * @param precision
+   *          reported precision
    * @param scale
    *          reported scale
    * @param valueClassMismatch
    *          description of the first class mismatch, or null
    * @param values
-   *          normalized distinct values
+   *          normalized values in reading order
    */
-  private record QueryResult(int jdbcType, int scale, String valueClassMismatch, Set<Object> values) {
+  private record QueryResult(int jdbcType, int precision, int scale, String valueClassMismatch, List<Object> values) {
   }
 }
