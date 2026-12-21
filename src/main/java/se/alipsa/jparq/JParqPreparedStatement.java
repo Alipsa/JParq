@@ -1898,7 +1898,8 @@ public class JParqPreparedStatement implements PreparedStatement {
           normalizedTypes.add(projection instanceof Column && numeric != null
               && numeric.jdbcType() == meta.getColumnType(col) && numeric.equals(declared) ? numeric : null);
           branchSchemas.add(schema);
-          mergeSetColumn(sqlTypes, sourceSchemas, index, type, schema, numeric);
+          Schema declaredTemporal = declaredTemporalSchema(prepared, projection, type, schema);
+          mergeSetColumn(sqlTypes, sourceSchemas, index, type, schema, numeric, declaredTemporal);
         }
       }
       componentRows.add(componentData);
@@ -2044,7 +2045,7 @@ public class JParqPreparedStatement implements PreparedStatement {
    * @return temporal family, or null for other declarations
    */
   private ValueColumnType temporalCastType(String typeName) {
-    String normalized = DateTimeFunctions.normalizeTypeName(typeName.replaceAll("\\([^)]*\\)", ""));
+    String normalized = ScalarExpressionSchemas.normalizeTypeName(typeName);
     return switch (normalized) {
       case "date" -> ValueColumnType.DATE;
       case "time", "timewithouttimezone" -> ValueColumnType.TIME;
@@ -2056,9 +2057,63 @@ public class JParqPreparedStatement implements PreparedStatement {
   }
 
   /**
+   * Resolves a set-operation branch projection's declared temporal schema so the
+   * merge keeps each branch's declared fractional-second precision instead of
+   * reading it from the branch's storage type: a TIME or TIME WITH TIME ZONE cast
+   * declares its precision argument and a time literal declares its text fraction
+   * (ISO/IEC 9075-2 6.13 GR 11 d). The projection resolves through the branch's
+   * own statement and columns because the outer statement's FROM is the combined
+   * derived table and cannot see the branch's inputs. Stored columns already
+   * declare their storage type, and a branch whose source schema carries a
+   * lossless temporal descriptor, such as LOCALTIME's LOCAL_TIME representation,
+   * keeps that descriptor because it fixes the value representation and its own
+   * digits.
+   *
+   * @param branch
+   *          the branch's prepared statement, whose inputs resolve its columns
+   * @param projection
+   *          branch projection expression
+   * @param type
+   *          branch JDBC type
+   * @param schema
+   *          branch source schema
+   * @return declared temporal schema, or null when the branch declares none
+   */
+  private Schema declaredTemporalSchema(JParqPreparedStatement branch, Expression projection, int type, Schema schema) {
+    if (projection == null || (type != Types.TIME && type != Types.TIME_WITH_TIMEZONE)) {
+      return null;
+    }
+    if (projection instanceof Column || TemporalValueType.fromSchema(JdbcTypeMapper.nonNullSchema(schema)) != null) {
+      // A stored column declares its storage type already, and a lossless
+      // temporal descriptor such as LOCALTIME's LOCAL_TIME representation
+      // fixes the value representation and its own digits.
+      return null;
+    }
+    try {
+      Schema declared = ArrayExpressionSchemas.resolve(projection, branch.freshColumnSchemas(),
+          branch.projectionScalarSchemas());
+      if (declared == null) {
+        return null;
+      }
+      int declaredType = JdbcTypeMapper.mapSchemaToJdbcType(declared);
+      return declaredType == Types.TIME || declaredType == Types.TIME_WITH_TIMEZONE ? declared : null;
+    } catch (IllegalArgumentException incompatible) {
+      // An incompatible declaration leaves the merge to the branch's source
+      // schema, which runtime datetime validation reports.
+      return null;
+    }
+  }
+
+  /**
    * Merges a branch column into the common set-operation declaration. Local
    * timestamp representations take precedence over UTC timestamp encodings,
-   * independently of branch order.
+   * independently of branch order. Two declarations of the same temporal family
+   * keep the widest declared fractional-second precision, wall-clock TIME
+   * declarations without a temporal descriptor combine through the shared
+   * datetime rule, and mixing TIME with TIME WITH TIME ZONE keeps the widest
+   * precision in the offset family (ISO/IEC 9075-2 9.5 SR 3 e). Temporal branches
+   * merge through their declared schema when the branch declares one, so a cast
+   * or literal keeps its declared precision instead of the storage type's.
    *
    * @param types
    *          common JDBC types
@@ -2072,24 +2127,27 @@ public class JParqPreparedStatement implements PreparedStatement {
    *          branch schema, or null
    * @param numeric
    *          branch numeric descriptor, or null
+   * @param declared
+   *          branch declared temporal schema, or null
    * @throws SQLException
    *           if branch types are incompatible
    */
   private void mergeSetColumn(List<Integer> types, List<Schema> schemas, int index, int type, Schema schema,
-      NumericType numeric) throws SQLException {
+      NumericType numeric, Schema declared) throws SQLException {
     int previous = types.get(index);
     if (type == Types.NULL) {
       return;
     }
+    Schema branch = declared != null ? declared : schema;
     if (previous == Types.NULL) {
       types.set(index, numeric == null ? type : numeric.jdbcType());
-      schemas.set(index, schema);
+      schemas.set(index, branch);
       return;
     }
     Schema prior = schemas.get(index);
     NumericType previousNumeric = NumericType.of(previous, prior);
-    if (IntervalType.matches(prior) && IntervalType.matches(schema)) {
-      schemas.set(index, IntervalType.common(prior, schema));
+    if (IntervalType.matches(prior) && IntervalType.matches(branch)) {
+      schemas.set(index, IntervalType.common(prior, branch));
     } else if (previousNumeric != null && numeric != null) {
       NumericType common = previousNumeric.common(numeric);
       types.set(index, common.jdbcType());
@@ -2097,7 +2155,9 @@ public class JParqPreparedStatement implements PreparedStatement {
     } else if ((previous == Types.TIME && type == Types.TIME_WITH_TIMEZONE)
         || (type == Types.TIME && previous == Types.TIME_WITH_TIMEZONE)) {
       types.set(index, Types.TIME_WITH_TIMEZONE);
-      schemas.set(index, TemporalValueType.OFFSET_TIME.schema());
+      // The combined declaration has a time zone because one branch does and
+      // keeps the widest declared precision (ISO/IEC 9075-2 9.5 SR 3 e).
+      schemas.set(index, IntervalExpressionTypes.commonOffsetTime(prior, branch));
     } else if ((previous == Types.TIMESTAMP && type == Types.TIMESTAMP_WITH_TIMEZONE)
         || (type == Types.TIMESTAMP && previous == Types.TIMESTAMP_WITH_TIMEZONE)) {
       types.set(index, Types.TIMESTAMP_WITH_TIMEZONE);
@@ -2112,12 +2172,29 @@ public class JParqPreparedStatement implements PreparedStatement {
       schemas.set(index, JdbcTypeMapper.declaredSchema(common));
     } else if (previous != type) {
       throw new SQLException("Set operation components must use compatible column types", "42000");
-    } else if (prior != null && schema != null
-        && (previous == Types.TIMESTAMP || isTemporalArray(prior) && isTemporalArray(schema))) {
-      schemas.set(index, StructArrayTypes.common(prior, schema));
-    } else if (!Objects.equals(prior, schema)) {
+    } else if (prior != null && branch != null
+        && (previous == Types.TIMESTAMP || isTemporalArray(prior) && isTemporalArray(branch))) {
+      schemas.set(index, StructArrayTypes.common(prior, branch));
+    } else if (!Objects.equals(prior, branch)) {
       TemporalValueType temporal = TemporalValueType.fromSchema(prior);
-      TemporalValueType branchTemporal = TemporalValueType.fromSchema(schema);
+      TemporalValueType branchTemporal = TemporalValueType.fromSchema(branch);
+      if (temporal != null && temporal == branchTemporal && temporal.jdbcType() == type) {
+        // Same-family temporal declarations combine through the shared
+        // datetime rule so the widest declared fractional-second precision
+        // survives and every branch's character text and JSON render the
+        // same digit count.
+        schemas.set(index, IntervalExpressionTypes.commonTemporal(prior, branch));
+        return;
+      }
+      if (temporal == null && branchTemporal == null && prior != null && branch != null && type == Types.TIME) {
+        // Wall-clock TIME declarations without a temporal descriptor combine
+        // through the shared datetime rule like the TIMESTAMP branch above,
+        // so stored logical types and declared precisions alike keep the
+        // widest digits and every branch renders the same width. Declarations
+        // that carry a descriptor keep their lossless representation below.
+        schemas.set(index, IntervalExpressionTypes.commonTemporal(prior, branch));
+        return;
+      }
       if (temporal == null) {
         temporal = branchTemporal;
       } else if (temporal == TemporalValueType.UTC_TIMESTAMP && branchTemporal == TemporalValueType.LOCAL_TIMESTAMP) {
@@ -4300,7 +4377,7 @@ public class JParqPreparedStatement implements PreparedStatement {
       case DECIMAL -> decimalSchemaForValues(values);
       case DATE -> LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT));
       case TIME -> LogicalTypes.timeMillis().addToSchema(Schema.create(Schema.Type.INT));
-      case TIMESTAMP -> LogicalTypes.timestampMillis().addToSchema(Schema.create(Schema.Type.LONG));
+      case TIMESTAMP -> timestampStorageSchema(values);
       case BINARY -> Schema.create(Schema.Type.BYTES);
       case INTERVAL -> IntervalType.infer(values);
       case LOCAL_TIME -> TemporalValueType.LOCAL_TIME.schema();
@@ -4826,8 +4903,12 @@ public class JParqPreparedStatement implements PreparedStatement {
   /**
    * Retains a declared fractional-second precision on a materialized temporal
    * column whose JDBC metadata drops it. The metadata-derived physical type is
-   * kept so stored values keep their existing representation, and precision
-   * already implied by the source storage is not re-declared.
+   * kept unless a coarser timestamp logical type would truncate the declared
+   * precision, and precision already implied by the source storage is not
+   * re-declared. A native-precision declaration keeps the shortest valid text
+   * form: the marker is carried when the families match, and lossy TIME storage
+   * is replaced by the lossless local-time descriptor so the value-driven digits
+   * are never truncated before they are printed (#537).
    *
    * @param valueSchema
    *          metadata-derived column schema
@@ -4844,18 +4925,164 @@ public class JParqPreparedStatement implements PreparedStatement {
     }
     Schema declaration = JdbcTypeMapper.nonNullSchema(declared);
     String precision = declaration == null ? null : declaration.getProp("jparq.temporal.precision");
-    if (precision == null || base.getProp("jparq.temporal.precision") != null
-        || JdbcTypeMapper.mapSchemaToJdbcType(base) != JdbcTypeMapper.mapSchemaToJdbcType(declaration)) {
+    if (precision == null) {
+      return declaration != null && IntervalExpressionTypes.isNativePrecision(declaration)
+          && JdbcTypeMapper.mapSchemaToJdbcType(base) == JdbcTypeMapper.mapSchemaToJdbcType(declaration)
+              ? nativeTimeStorage(base)
+              : valueSchema;
+    }
+    if (JdbcTypeMapper.mapSchemaToJdbcType(base) != JdbcTypeMapper.mapSchemaToJdbcType(declaration)) {
       return valueSchema;
     }
+    int digits = Integer.parseInt(precision);
     Schema storage = JdbcTypeMapper.nonNullSchema(source);
     int implied = IntervalExpressionTypes.logicalPrecision((storage == null ? base : storage).getLogicalType());
-    if (implied == Integer.parseInt(precision)) {
-      return valueSchema;
+    // Widen whenever the storage is coarser than the declared precision, even
+    // when the value schema already carries a precision declaration: a
+    // millis-backed column declared with a finer precision must not truncate
+    // the extra digits (ISO/IEC 9075-2 6.31 SR 5b). When the storage covers
+    // the declared precision the declaration is copied so downstream interval
+    // and JSON resolutions see the intended precision.
+    if (implied < digits || base.getProp("jparq.temporal.precision") == null) {
+      Schema copy = widenTimestampStorage(base, digits, implied);
+      if (copy.getProp("jparq.temporal.precision") == null) {
+        copy.addProp("jparq.temporal.precision", precision);
+      }
+      return copy;
     }
-    Schema copy = IntervalExpressionTypes.copyWithProps(base);
-    copy.addProp("jparq.temporal.precision", precision);
-    return copy;
+    return valueSchema;
+  }
+
+  /**
+   * Carries the native-precision marker onto a materialization schema. Lossy TIME
+   * storage is replaced by the lossless local-time descriptor, because a
+   * native-precision value's digits depend on the execution instant and a millis-
+   * or micros-backed column would truncate them before the shortest valid text
+   * form is printed (#537).
+   *
+   * @param base
+   *          metadata-derived column schema, not null
+   * @return schema carrying the native-precision marker
+   */
+  private static Schema nativeTimeStorage(Schema base) {
+    Schema result = JdbcTypeMapper.mapSchemaToJdbcType(base) == Types.TIME
+        && (base.getLogicalType() instanceof LogicalTypes.TimeMillis
+            || base.getLogicalType() instanceof LogicalTypes.TimeMicros)
+                ? TemporalValueType.LOCAL_TIME.schema()
+                : IntervalExpressionTypes.copyWithProps(base);
+    result.addProp("jparq.temporal.nativePrecision", "true");
+    return result;
+  }
+
+  /**
+   * Selects materialized storage for inferred JDBC timestamps. Microsecond epoch
+   * storage covers the SQL standard year range 0001 through 9999 (ISO/IEC 9075-2
+   * 6.1 SR 6, Table 9) with the implicit six-digit precision (6.1 SR 34). Values
+   * carrying sub-microsecond digits use the lossless UTC timestamp representation
+   * so nanoseconds never overflow a 64-bit epoch count.
+   *
+   * @param values
+   *          inferred column values
+   * @return non-null timestamp value schema
+   */
+  private static Schema timestampStorageSchema(List<Object> values) {
+    boolean subMicros = values.stream()
+        .anyMatch(value -> value instanceof Timestamp timestamp && timestamp.getNanos() % 1_000 != 0);
+    return subMicros
+        ? TemporalValueType.UTC_TIMESTAMP.schema()
+        : LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
+  }
+
+  /**
+   * Widens a coarser UTC or local timestamp logical type when a declared
+   * fractional precision exceeds what its epoch units can represent. Millisecond
+   * storage widens to the matching microsecond storage at six digits or fewer;
+   * precisions 7 through 9 use the lossless UTC or local timestamp representation
+   * rather than 64-bit epoch nanoseconds, whose range is limited to 1677 through
+   * 2262.
+   *
+   * @param base
+   *          metadata-derived value schema
+   * @param digits
+   *          declared fractional-second digits
+   * @param implied
+   *          fractional-second digits implied by the source storage
+   * @return widened timestamp schema, or a property-preserving copy
+   */
+  private static Schema widenTimestampStorage(Schema base, int digits, int implied) {
+    String logicalName = base.getProp("logicalType");
+    boolean utc = "timestamp-millis".equals(logicalName) || "timestamp-micros".equals(logicalName);
+    boolean local = "local-timestamp-millis".equals(logicalName) || "local-timestamp-micros".equals(logicalName);
+    if (implied < digits && (utc || local)) {
+      Schema widened = digits > 6
+          ? (utc ? TemporalValueType.UTC_TIMESTAMP.schema() : TemporalValueType.JDBC_LOCAL_TIMESTAMP.schema())
+          : (utc
+              ? LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG))
+              : LogicalTypes.localTimestampMicros().addToSchema(Schema.create(Schema.Type.LONG)));
+      // The precision declaration is excluded: callers re-declare it, and
+      // Avro refuses to overwrite an existing property with a different value.
+      copyStorageProps(base, widened, "jparq.temporal.precision");
+      return widened;
+    }
+    return IntervalExpressionTypes.copyWithProps(base);
+  }
+
+  /**
+   * Maps 64-bit epoch nanosecond storage to the lossless UTC or local timestamp
+   * representation, whose year range covers the SQL standard range 0001 through
+   * 9999 (ISO/IEC 9075-2 6.1 SR 6, Table 9). Epoch nanoseconds overflow after
+   * 2262, so materialized nanosecond-backed columns must not retain that storage.
+   * Other schemas, including coarser epoch storages covering the full year range,
+   * are returned unchanged.
+   *
+   * @param schema
+   *          chosen storage schema, possibly null-typed
+   * @return UTC or local timestamp storage preserving the schema's properties, or
+   *         the input schema when no mapping applies
+   */
+  private static Schema fullRangeTimestampStorage(Schema schema) {
+    Schema base = JdbcTypeMapper.nonNullSchema(schema);
+    LogicalType logical = base == null ? null : base.getLogicalType();
+    Schema widened = logical instanceof LogicalTypes.TimestampNanos
+        ? TemporalValueType.UTC_TIMESTAMP.schema()
+        : logical instanceof LogicalTypes.LocalTimestampNanos ? TemporalValueType.JDBC_LOCAL_TIMESTAMP.schema() : null;
+    if (widened == null) {
+      return schema;
+    }
+    copyStorageProps(base, widened);
+    return widened;
+  }
+
+  /**
+   * Copies a storage schema's properties except those describing the storage
+   * representation itself, which the target already carries.
+   *
+   * @param source
+   *          schema whose properties are copied
+   * @param target
+   *          schema receiving the properties
+   */
+  private static void copyStorageProps(Schema source, Schema target) {
+    copyStorageProps(source, target, null);
+  }
+
+  /**
+   * Copies a storage schema's properties except those describing the storage
+   * representation itself and one additional excluded property.
+   *
+   * @param source
+   *          schema whose properties are copied
+   * @param target
+   *          schema receiving the properties
+   * @param excluded
+   *          property name to skip, or null to copy every representation property
+   */
+  private static void copyStorageProps(Schema source, Schema target, String excluded) {
+    source.getObjectProps().forEach((name, value) -> {
+      if (!"logicalType".equals(name) && !"jparq.temporalType".equals(name) && !name.equals(excluded)) {
+        target.addProp(name, value);
+      }
+    });
   }
 
   /**
@@ -4884,28 +5111,29 @@ public class JParqPreparedStatement implements PreparedStatement {
     Set<String> usedNames = new LinkedHashSet<>();
     List<Schema> declaredSchemas = null;
     for (int i = 1; i <= columnCount; i++) {
-      String alias = ref == null || ref.columnAliases().isEmpty() ? null : ref.columnAliases().get(i - 1);
-      String sqlLabel = alias == null ? columnLabel(meta, i) : alias;
-      String columnName = MaterializedNames.allocate(sqlLabel, usedNames);
       // Correlated runs must not inherit decimal bounds from the NULL probe.
       Schema valueSchema = ref != null && ref.lateral() && requiresValueInference(meta, i)
           ? Schema.create(Schema.Type.STRING)
           : columnSchema(meta, i);
+      int columnType = meta.getColumnType(i);
+      declaredSchemas = resolveDeclaredSchemas(meta, i, declaredSource, declaredSchemas);
+      Schema declared = declaredSchemaAt(declaredSchemas, i);
       // Non-LATERAL unknown columns are inferred by consumeResultSet instead.
-      if (ref != null && ref.lateral() && meta.getColumnType(i) == Types.OTHER) {
+      if (ref != null && ref.lateral() && columnType == Types.OTHER) {
         Schema inferred = inferSubqueryColumnSchema(ref, i);
         if (inferred != null) {
           valueSchema = inferred;
+        } else if (declared != null && ref.unnest() == null && requiresValueInference(meta, i)) {
+          valueSchema = inferredColumnSchema(columnType, List.of(), declared);
         }
       }
-      int columnType = meta.getColumnType(i);
       if (declaredSource != null && (columnType == Types.TIME || columnType == Types.TIMESTAMP)) {
-        if (declaredSchemas == null) {
-          declaredSchemas = declaredSource.declaredProjectionSchemas();
-        }
-        valueSchema = withDeclaredPrecision(valueSchema, sourceColumnSchema(meta, i),
-            i <= declaredSchemas.size() ? declaredSchemas.get(i - 1) : null);
+        Schema source = sourceColumnSchema(meta, i);
+        valueSchema = withDeclaredPrecision(valueSchema, source, declared);
       }
+      String alias = ref == null || ref.columnAliases().isEmpty() ? null : ref.columnAliases().get(i - 1);
+      String sqlLabel = alias == null ? columnLabel(meta, i) : alias;
+      String columnName = MaterializedNames.allocate(sqlLabel, usedNames);
       Schema union = valueSchema.getType() == Schema.Type.NULL
           ? valueSchema
           : Schema.createUnion(List.of(Schema.create(Schema.Type.NULL), valueSchema));
@@ -5178,30 +5406,22 @@ public class JParqPreparedStatement implements PreparedStatement {
         columnName = columnLabel(meta, i);
         lookupKey = Identifier.lookupKey(columnName);
       }
+      int columnType = meta.getColumnType(i);
+      declaredSchemas = resolveDeclaredSchemas(meta, i, declaredSource, declaredSchemas);
+      Schema declared = declaredSchemaAt(declaredSchemas, i);
       Schema valueSchema;
-      if (requiresValueInference(meta, i) && (!rawRows.isEmpty() || meta.getColumnType(i) == Types.ARRAY)) {
+      if (requiresValueInference(meta, i) && (!rawRows.isEmpty() || columnType == Types.ARRAY)) {
         List<Object> values = new ArrayList<>(rawRows.size());
         for (List<Object> row : rawRows) {
           values.add(row.get(i - 1));
         }
-        ValueColumnType type = switch (meta.getColumnType(i)) {
-          case Types.ARRAY -> ValueColumnType.ARRAY;
-          case Types.STRUCT -> ValueColumnType.STRUCT;
-          case Types.OTHER -> determineColumnType(values);
-          default -> ValueColumnType.DECIMAL;
-        };
-        valueSchema = schemaForColumnType(type, values);
+        valueSchema = inferredColumnSchema(columnType, values, declared);
+      } else if (columnType == Types.OTHER && requiresValueInference(meta, i) && declared != null) {
+        valueSchema = inferredColumnSchema(columnType, List.of(), declared);
+      } else if (declaredSource != null && (columnType == Types.TIME || columnType == Types.TIMESTAMP)) {
+        valueSchema = withDeclaredPrecision(columnSchema(meta, i), sourceColumnSchema(meta, i), declared);
       } else {
-        int columnType = meta.getColumnType(i);
-        if (declaredSource != null && (columnType == Types.TIME || columnType == Types.TIMESTAMP)) {
-          if (declaredSchemas == null) {
-            declaredSchemas = declaredSource.declaredProjectionSchemas();
-          }
-          valueSchema = withDeclaredPrecision(columnSchema(meta, i), sourceColumnSchema(meta, i),
-              i <= declaredSchemas.size() ? declaredSchemas.get(i - 1) : null);
-        } else {
-          valueSchema = columnSchema(meta, i);
-        }
+        valueSchema = columnSchema(meta, i);
       }
       Schema union = valueSchema.getType() == Schema.Type.NULL
           ? valueSchema
@@ -5224,6 +5444,152 @@ public class JParqPreparedStatement implements PreparedStatement {
   }
 
   /**
+   * Builds a materialized value schema for a column requiring value inference,
+   * preferring the producing statement's declared timestamp schema and precision
+   * when the values are JDBC timestamps or the result is empty or all NULL.
+   *
+   * @param columnType
+   *          JDBC column type
+   * @param values
+   *          materialized column values, or an empty list when no rows exist
+   * @param declared
+   *          producing statement's declared column schema, or null
+   * @return non-null value schema
+   * @throws SQLException
+   *           if the values contain incompatible datetime families
+   */
+  private Schema inferredColumnSchema(int columnType, List<Object> values, Schema declared) throws SQLException {
+    ValueColumnType type = switch (columnType) {
+      case Types.ARRAY -> ValueColumnType.ARRAY;
+      case Types.STRUCT -> ValueColumnType.STRUCT;
+      case Types.OTHER -> determineColumnType(values);
+      default -> ValueColumnType.DECIMAL;
+    };
+    Schema inferred = schemaForColumnType(type, values);
+    if (columnType != Types.OTHER || declared == null) {
+      return inferred;
+    }
+    Schema declaration = JdbcTypeMapper.nonNullSchema(declared);
+    String declaredTimePrecision = declaredTextPrecision(declaration);
+    TemporalValueType family = TemporalValueType.fromSchema(inferred);
+    int inferredTimeType = JdbcTypeMapper.mapSchemaToJdbcType(inferred);
+    if ((declaredTimePrecision != null || IntervalExpressionTypes.isNativePrecision(declaration))
+        && (family == TemporalValueType.OFFSET_TIME || family == TemporalValueType.LOCAL_TIME
+            || inferredTimeType == Types.TIME || inferredTimeType == Types.TIME_WITH_TIMEZONE)) {
+      // Value inference cannot recover a declared offset-time or local-time
+      // precision: window, set-operation and conditional columns carry it from
+      // the producing statement's declaration so character text and JSON print
+      // the same digits (ISO/IEC 9075-2 6.13 GR 11 d). A declaration without
+      // an explicit digit count still declares its storage precision, so a
+      // time-micros column feeding a conditional keeps six digits instead of
+      // the generic value-inference type. A native-precision declaration -
+      // LOCALTIME or CURRENT_TIME, whose digits depend on the execution
+      // instant - carries its marker instead of a digit count, so the
+      // value-driven shortest form wins and the nine-digit keyword default
+      // never reaches the column (#537).
+      Schema copy = IntervalExpressionTypes.copyWithProps(inferred);
+      if (declaredTimePrecision != null) {
+        copy.addProp("jparq.temporal.precision", declaredTimePrecision);
+      } else {
+        copy.addProp("jparq.temporal.nativePrecision", "true");
+      }
+      return copy;
+    }
+    if (JdbcTypeMapper.mapSchemaToJdbcType(declaration) != Types.TIMESTAMP) {
+      return inferred;
+    }
+    if (type == ValueColumnType.TIMESTAMP
+        || type == ValueColumnType.STRING && values.stream().allMatch(Objects::isNull)) {
+      Schema copy = fullRangeTimestampStorage(IntervalExpressionTypes.copyWithProps(declaration));
+      Schema valueStorage = JdbcTypeMapper.nonNullSchema(inferred);
+      int valueDigits = TemporalValueType.fromSchema(valueStorage) == TemporalValueType.UTC_TIMESTAMP
+          ? 9
+          : IntervalExpressionTypes.logicalPrecision(valueStorage.getLogicalType());
+      int declaredDigits = IntervalExpressionTypes.logicalPrecision(copy.getLogicalType());
+      String declaredPrecision = copy.getProp("jparq.temporal.precision");
+      // Storage covers the declared precision, never the values' finer digits:
+      // a value beyond the declared precision truncates when written, and #729
+      // casts window defaults to the value expression's type at evaluation.
+      // The micros floor keeps materialized TIMESTAMP storage at the implicit
+      // six-digit precision (6.1 SR 34); without a declaration the values
+      // choose the storage.
+      int targetDigits = declaredPrecision != null ? Math.max(Integer.parseInt(declaredPrecision), 6) : valueDigits;
+      if (declaredDigits < targetDigits) {
+        Schema widened = widenTimestampStorage(copy, targetDigits, declaredDigits);
+        if (declaredPrecision != null && widened.getProp("jparq.temporal.precision") == null) {
+          widened.addProp("jparq.temporal.precision", declaredPrecision);
+        }
+        return widened;
+      }
+      return copy;
+    }
+    return inferred;
+  }
+
+  /**
+   * Resolves the fractional-second digit count a declared temporal schema gives
+   * the character text of a derived column: an explicit declaration wins, and
+   * otherwise the declaration's storage precision is carried, while a
+   * native-precision declaration keeps the shortest valid form and a declaration
+   * without precision information contributes none.
+   *
+   * @param declaration
+   *          declared schema, possibly null
+   * @return declared digit count as text, or null when the declaration gives no
+   *         digit count
+   */
+  private static String declaredTextPrecision(Schema declaration) {
+    if (declaration == null) {
+      return null;
+    }
+    String precision = declaration.getProp("jparq.temporal.precision");
+    if (precision != null || IntervalExpressionTypes.isNativePrecision(declaration)) {
+      return precision;
+    }
+    int storagePrecision = IntervalExpressionTypes.declaredPrecision(declaration);
+    return storagePrecision > 0 ? Integer.toString(storagePrecision) : null;
+  }
+
+  /**
+   * Resolves the producing statement's declared projection schemas once when a
+   * column needs value inference or declared temporal precision.
+   *
+   * @param meta
+   *          metadata describing the column
+   * @param column
+   *          one-based column index
+   * @param declaredSource
+   *          producing statement, or null when its declarations are unknown
+   * @param cached
+   *          previously resolved declarations, or null
+   * @return resolved declarations, or null when none are needed or available
+   * @throws SQLException
+   *           if column metadata or declarations cannot be accessed
+   */
+  private static List<Schema> resolveDeclaredSchemas(ResultSetMetaData meta, int column,
+      JParqPreparedStatement declaredSource, List<Schema> cached) throws SQLException {
+    if (declaredSource == null || cached != null) {
+      return cached;
+    }
+    int columnType = meta.getColumnType(column);
+    return columnType == Types.OTHER && requiresValueInference(meta, column) || columnType == Types.TIME
+        || columnType == Types.TIMESTAMP ? declaredSource.declaredProjectionSchemas() : null;
+  }
+
+  /**
+   * Looks up a column's declared schema within the resolved projection list.
+   *
+   * @param declaredSchemas
+   *          resolved declarations, or null
+   * @param column
+   *          one-based column index
+   * @return declared schema, or null when unavailable
+   */
+  private static Schema declaredSchemaAt(List<Schema> declaredSchemas, int column) {
+    return declaredSchemas != null && column <= declaredSchemas.size() ? declaredSchemas.get(column - 1) : null;
+  }
+
+  /**
    * Determines whether materialized values are needed to infer a column schema.
    *
    * @param meta
@@ -5235,7 +5601,7 @@ public class JParqPreparedStatement implements PreparedStatement {
    * @throws SQLException
    *           if column metadata cannot be accessed
    */
-  private boolean requiresValueInference(ResultSetMetaData meta, int column) throws SQLException {
+  private static boolean requiresValueInference(ResultSetMetaData meta, int column) throws SQLException {
     int type = meta.getColumnType(column);
     Schema source = sourceColumnSchema(meta, column);
     return (type == Types.OTHER && !IntervalType.matches(source)
@@ -5265,20 +5631,22 @@ public class JParqPreparedStatement implements PreparedStatement {
         || TemporalValueType.fromSchema(source) != null || source.getType() == Schema.Type.NULL
         || type == Types.TIME && source.getLogicalType() instanceof LogicalTypes.TimeMillis
         || type == Types.TIME && source.getLogicalType() instanceof LogicalTypes.TimeMicros
-        || JdbcTypeMapper.isCharacterType(type) || JdbcTypeMapper.isBinaryType(type))) {
-      return source;
+        || type == Types.TIMESTAMP && AvroCoercions.isTimestamp(source) || JdbcTypeMapper.isCharacterType(type)
+        || JdbcTypeMapper.isBinaryType(type))) {
+      return type == Types.TIMESTAMP ? fullRangeTimestampStorage(source) : source;
     }
     return switch (type) {
       case Types.NULL -> Schema.create(Schema.Type.NULL);
       case Types.BOOLEAN, Types.BIT -> Schema.create(Schema.Type.BOOLEAN);
-      case Types.TINYINT, Types.SMALLINT, Types.INTEGER -> Schema.create(Schema.Type.INT);
+      case Types.TINYINT, Types.SMALLINT -> JdbcTypeMapper.declaredSchema(JDBCType.valueOf(type));
+      case Types.INTEGER -> Schema.create(Schema.Type.INT);
       case Types.BIGINT -> Schema.create(Schema.Type.LONG);
       case Types.FLOAT, Types.REAL -> Schema.create(Schema.Type.FLOAT);
       case Types.DOUBLE -> Schema.create(Schema.Type.DOUBLE);
       case Types.NUMERIC, Types.DECIMAL -> decimalSchema(meta, column);
       case Types.DATE -> LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT));
       case Types.TIME -> LogicalTypes.timeMillis().addToSchema(Schema.create(Schema.Type.INT));
-      case Types.TIMESTAMP -> LogicalTypes.timestampMillis().addToSchema(Schema.create(Schema.Type.LONG));
+      case Types.TIMESTAMP -> LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
       case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY -> Schema.create(Schema.Type.BYTES);
       case Types.ARRAY -> inferredArraySchema(List.of());
       default -> Schema.create(Schema.Type.STRING);
@@ -5294,7 +5662,7 @@ public class JParqPreparedStatement implements PreparedStatement {
    *          one-based output index
    * @return source schema, or null for computed columns
    */
-  private Schema sourceColumnSchema(ResultSetMetaData meta, int column) {
+  private static Schema sourceColumnSchema(ResultSetMetaData meta, int column) {
     return meta instanceof AvroColumnMetadata avro ? avro.columnValueSchema(column) : null;
   }
 
@@ -5366,12 +5734,15 @@ public class JParqPreparedStatement implements PreparedStatement {
     if (logical instanceof LogicalTypes.LocalTimestampNanos) {
       return toEpochUnits(value, 1_000_000_000L, true);
     }
+    if (logical == null && AvroCoercions.isTimestamp(effective)) {
+      return toEpochUnits(value, AvroCoercions.timestampUnits(effective), AvroCoercions.isLocalTimestamp(effective));
+    }
     if (logical instanceof LogicalTypes.Decimal decimal) {
       return toDecimalBytes(value, decimal);
     }
     return switch (effective.getType()) {
       case BOOLEAN -> asBoolean(value);
-      case INT, LONG -> toExactInteger(value, effective.getType());
+      case INT, LONG -> toExactInteger(value, effective);
       case FLOAT -> asNumber(value).floatValue();
       case DOUBLE -> asNumber(value).doubleValue();
       case BYTES -> toBinary(value);
@@ -5422,22 +5793,28 @@ public class JParqPreparedStatement implements PreparedStatement {
   }
 
   /**
-   * Converts an integral value without truncating fractions or overflowing.
+   * Converts an integral value without truncating fractions or overflowing,
+   * validating a retained TINYINT/SMALLINT declaration against its range.
    *
    * @param value
    *          the numeric value to convert
-   * @param type
-   *          the target INT or LONG Avro type
+   * @param schema
+   *          the target Avro schema, possibly carrying a narrow integer
+   *          declaration
    * @return the exact integer value
    * @throws SQLException
-   *           if the conversion would lose information
+   *           if the value is not numeric, the conversion would lose information,
+   *           or the value is outside a retained narrow integer range (22003,
+   *           ISO/IEC 9075-2 6.13 GR 8a ii)
    */
-  private Number toExactInteger(Object value, Schema.Type type) throws SQLException {
+  private Number toExactInteger(Object value, Schema schema) throws SQLException {
+    Schema.Type type = schema.getType();
+    int narrow = JdbcTypeMapper.narrowIntegerType(schema);
     try {
       if (value instanceof Byte || value instanceof Short || value instanceof Integer) {
         Number number = (Number) value;
         if (type == Schema.Type.INT) {
-          return number.intValue();
+          return (int) NumericType.checkRange(narrow, number.intValue());
         }
         return number.longValue();
       }
@@ -5445,15 +5822,15 @@ public class JParqPreparedStatement implements PreparedStatement {
         if (type == Schema.Type.LONG) {
           return number;
         }
-        return Math.toIntExact(number);
+        return (int) NumericType.checkRange(narrow, Math.toIntExact(number));
       }
       BigDecimal number = value instanceof BigDecimal decimal ? decimal : new BigDecimal(asNumber(value).toString());
       if (type == Schema.Type.INT) {
-        return number.intValueExact();
+        return (int) NumericType.checkRange(narrow, number.intValueExact());
       }
       return number.longValueExact();
     } catch (ArithmeticException | NumberFormatException e) {
-      throw new SQLException("Cannot convert value '" + value + "' to " + type + " without loss", "22003", e);
+      throw new SQLDataException("Cannot convert value '" + value + "' to " + type + " without loss", "22003", e);
     }
   }
 

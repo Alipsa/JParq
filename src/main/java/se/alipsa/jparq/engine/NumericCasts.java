@@ -4,6 +4,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.sql.SQLDataException;
+import se.alipsa.jparq.NumericType;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
 
 /**
@@ -64,14 +65,15 @@ public final class NumericCasts {
             throw new ArithmeticException("Integer overflow");
           }
           BigDecimal integer = digits <= 0 ? BigDecimal.ZERO : decimal.setScale(0, RoundingMode.DOWN);
+          long exact = integer.longValueExact();
           return switch (type) {
-            case TINYINT -> integer.byteValueExact();
-            case SMALLINT -> integer.shortValueExact();
-            case INTEGER -> integer.intValueExact();
-            default -> integer.longValueExact();
+            case TINYINT -> (byte) NumericType.checkRange(type.numericType().jdbcType(), exact);
+            case SMALLINT -> (short) NumericType.checkRange(type.numericType().jdbcType(), exact);
+            case INTEGER -> (int) NumericType.checkRange(type.numericType().jdbcType(), exact);
+            default -> exact;
           };
       }
-    } catch (ArithmeticException exception) {
+    } catch (ArithmeticException | SQLDataException exception) {
       String message = "Cannot cast numeric value '" + SqlExceptions.diagnosticValue(value) + "' to " + target
           + ": value out of range";
       throw new IllegalArgumentException(message, new SQLDataException(message, "22003", exception));

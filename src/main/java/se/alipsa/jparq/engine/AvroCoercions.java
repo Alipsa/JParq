@@ -10,6 +10,7 @@ import java.sql.Date;
 import java.sql.SQLDataException;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.sql.Types;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -24,6 +25,7 @@ import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
+import se.alipsa.jparq.NumericType;
 import se.alipsa.jparq.engine.function.DateTimeFunctions;
 import se.alipsa.jparq.helper.IntervalType;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
@@ -169,8 +171,7 @@ public final class AvroCoercions {
     Schema effective = effectiveSchema(s);
     if (lit instanceof byte[] || lit instanceof ByteBuffer) {
       int targetType = JdbcTypeMapper.mapSchemaToJdbcType(effective);
-      if (targetType != java.sql.Types.OTHER && targetType != java.sql.Types.NULL
-          && !JdbcTypeMapper.isBinaryType(targetType)) {
+      if (targetType != Types.OTHER && targetType != Types.NULL && !JdbcTypeMapper.isBinaryType(targetType)) {
         throw SqlExceptions.syntaxFailure("Cannot compare binary and nonbinary operands");
       }
     }
@@ -358,7 +359,8 @@ public final class AvroCoercions {
    * @return The unwrapped Java object.
    * @throws IllegalArgumentException
    *           if a stored TIME is outside its clock range, carrying SQLState
-   *           22008
+   *           22008, or a stored value overflows a retained TINYINT/SMALLINT
+   *           declaration, carrying SQLState 22003
    */
   public static Object unwrap(Object v, Schema s) {
     if (v == null) {
@@ -398,7 +400,11 @@ public final class AvroCoercions {
           int days = (Integer) v;
           return Date.valueOf(LocalDate.ofEpochDay(days));
         }
-        return ((Number) v).intValue();
+        return switch (JdbcTypeMapper.narrowIntegerType(effective)) {
+          case Types.TINYINT -> narrowByte(v);
+          case Types.SMALLINT -> narrowShort(v);
+          default -> ((Number) v).intValue();
+        };
       case LONG:
         if (effective.getLogicalType() instanceof LogicalTypes.TimeMicros) {
           return unwrapTime(v, 1_000_000L);
@@ -583,6 +589,59 @@ public final class AvroCoercions {
     }
     String prop = schema.getProp("jparq.binary");
     return prop != null && Boolean.parseBoolean(prop);
+  }
+
+  /**
+   * Narrows a stored value to byte, validating against the TINYINT range.
+   *
+   * @param value
+   *          stored numeric value
+   * @return the value as a byte
+   * @throws IllegalArgumentException
+   *           if the value is outside the TINYINT range (22003)
+   */
+  private static byte narrowByte(Object value) {
+    if (value instanceof Byte byteValue) {
+      return byteValue;
+    }
+    return (byte) narrowChecked(value, Types.TINYINT);
+  }
+
+  /**
+   * Narrows a stored value to short, validating against the SMALLINT range.
+   *
+   * @param value
+   *          stored numeric value
+   * @return the value as a short
+   * @throws IllegalArgumentException
+   *           if the value is outside the SMALLINT range (22003)
+   */
+  private static short narrowShort(Object value) {
+    if (value instanceof Short shortValue) {
+      return shortValue;
+    }
+    return (short) narrowChecked(value, Types.SMALLINT);
+  }
+
+  /**
+   * Checks a stored value against a narrow integer range, raising a data
+   * exception instead of truncating overflowing values (#371).
+   *
+   * @param value
+   *          stored numeric value
+   * @param narrowType
+   *          declared narrow JDBC type (Types.TINYINT or Types.SMALLINT)
+   * @return the value as a long within range
+   * @throws IllegalArgumentException
+   *           if the value is out of range (22003, ISO/IEC 9075-2 6.13 GR 8a ii)
+   */
+  private static long narrowChecked(Object value, int narrowType) {
+    long number = ((Number) value).longValue();
+    try {
+      return NumericType.checkRange(narrowType, number);
+    } catch (SQLDataException failure) {
+      throw SqlExceptions.numericRangeFailure(failure.getMessage(), failure);
+    }
   }
 
   /**

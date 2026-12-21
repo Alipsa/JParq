@@ -6,6 +6,8 @@ import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.sql.Date;
+import java.sql.JDBCType;
+import java.sql.SQLDataException;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -23,6 +25,7 @@ import se.alipsa.jparq.engine.AvroCoercions;
 import se.alipsa.jparq.engine.Identifier;
 import se.alipsa.jparq.engine.SqlComparisons;
 import se.alipsa.jparq.engine.SqlExceptions;
+import se.alipsa.jparq.helper.JdbcTypeMapper;
 import se.alipsa.jparq.helper.TemporalInterval;
 
 /** Unit tests for {@link AvroCoercions}. */
@@ -321,5 +324,30 @@ class AvroCoercionsTest {
     Object inner = nested.get("n");
     assertInstanceOf(Map.class, inner);
     assertEquals(Date.valueOf("1970-01-03"), ((Map<?, ?>) inner).get("x"));
+  }
+
+  /**
+   * Stored narrow integer overflows raise an engine failure carrying a
+   * SQLDataException with SQLState 22003.
+   */
+  @Test
+  void narrowIntegerOverflowCarriesDataException() {
+    Schema tinyint = JdbcTypeMapper.declaredSchema(JDBCType.TINYINT);
+    Schema smallint = JdbcTypeMapper.declaredSchema(JDBCType.SMALLINT);
+    assertEquals((byte) 127, AvroCoercions.unwrap(127, tinyint));
+    assertEquals((short) 32767, AvroCoercions.unwrap(32767, smallint));
+    for (Object[] example : new Object[][]{
+        {
+            128, tinyint
+        }, {
+            32768, smallint
+        }
+    }) {
+      var failure = assertThrows(IllegalArgumentException.class,
+          () -> AvroCoercions.unwrap(example[0], (Schema) example[1]));
+      var classified = SqlExceptions.findSqlStateFailure(failure);
+      assertInstanceOf(SQLDataException.class, classified);
+      assertEquals("22003", classified.getSQLState());
+    }
   }
 }

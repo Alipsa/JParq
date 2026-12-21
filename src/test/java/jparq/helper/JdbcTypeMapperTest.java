@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.sql.JDBCType;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
@@ -196,6 +197,31 @@ class JdbcTypeMapperTest {
     assertEquals("STRUCT", JdbcTypeMapper.sqlTypeName(new GenericData.Record(recordSchema)));
     assertEquals("OTHER", JdbcTypeMapper.sqlTypeName(new Object()));
     assertEquals("OTHER", JdbcTypeMapper.sqlTypeName(null));
+  }
+
+  /**
+   * Restricts retained INT declarations to TINYINT and SMALLINT so unrelated
+   * declarations cannot override the INTEGER fallback or DATE/TIME logical types.
+   */
+  @Test
+  void narrowIntegerDeclarationsIgnoreOtherTypes() {
+    Schema intSchema = Schema.create(Schema.Type.INT);
+    intSchema.addProp("jparq.jdbcType", "CHAR");
+    assertEquals(Types.INTEGER, JdbcTypeMapper.narrowIntegerType(intSchema));
+    assertEquals(Types.INTEGER, JdbcTypeMapper.mapSchemaToJdbcType(intSchema));
+    assertEquals(Integer.class.getName(), JdbcTypeMapper.mapSchemaToJavaClassName(intSchema));
+
+    Schema smallintSchema = JdbcTypeMapper.declaredSchema(JDBCType.SMALLINT);
+    assertEquals(Types.SMALLINT, JdbcTypeMapper.narrowIntegerType(smallintSchema));
+    assertEquals(Types.SMALLINT, JdbcTypeMapper.mapSchemaToJdbcType(smallintSchema));
+    assertEquals(Short.class.getName(), JdbcTypeMapper.mapSchemaToJavaClassName(smallintSchema));
+
+    Schema dateWithNarrowProp = LogicalTypes.date().addToSchema(JdbcTypeMapper.declaredSchema(JDBCType.TINYINT));
+    assertEquals(Types.DATE, JdbcTypeMapper.mapSchemaToJdbcType(dateWithNarrowProp));
+    Schema timeWithNarrowProp = LogicalTypes.timeMillis().addToSchema(JdbcTypeMapper.declaredSchema(JDBCType.SMALLINT));
+    assertEquals(Types.TIME, JdbcTypeMapper.mapSchemaToJdbcType(timeWithNarrowProp));
+    assertEquals(Types.INTEGER, JdbcTypeMapper.narrowIntegerType(Schema.create(Schema.Type.STRING)));
+    assertEquals(Types.INTEGER, JdbcTypeMapper.narrowIntegerType(null));
   }
 
   @Test
