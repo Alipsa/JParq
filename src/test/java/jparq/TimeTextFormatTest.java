@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import se.alipsa.jparq.helper.TemporalValueType;
 
 /**
  * Verifies that TIME values render as valid SQL TIME text: explicit casts carry
@@ -44,7 +45,9 @@ class TimeTextFormatTest {
    * which the JDBC time value model truncates (#658). The nullable column
    * exercises nullable TIME declarations in conditionals and set operations. The
    * text table stores the same clock values as character text for comparing
-   * folded TIME-to-character predicates against row evaluation.
+   * folded TIME-to-character predicates against row evaluation. The two
+   * descriptor tables store lossless LOCAL_TIME and OFFSET_TIME character text
+   * with fractions coarser and finer than the logical types (#732 review).
    *
    * @throws Exception
    *           if a fixture cannot be written
@@ -65,6 +68,12 @@ class TimeTextFormatTest {
         .type(Schema.create(Schema.Type.STRING)).noDefault().endRecord();
     write(clockText, List.of(List.of(1, "10:00:00.000"), List.of(2, "10:00:00.500"), List.of(3, "10:00:00.250")),
         "clocktext.parquet");
+    Schema locs = SchemaBuilder.record("locs").fields().requiredInt("id").name("l")
+        .type(TemporalValueType.LOCAL_TIME.schema()).noDefault().endRecord();
+    write(locs, List.of(List.of(1, "10:00:00.123456789"), List.of(2, "11:00:00")), "locs.parquet");
+    Schema offs = SchemaBuilder.record("offs").fields().requiredInt("id").name("o")
+        .type(TemporalValueType.OFFSET_TIME.schema()).noDefault().endRecord();
+    write(offs, List.of(List.of(1, "10:00:00.123456+02:00")), "offs.parquet");
   }
 
   /**
@@ -1562,6 +1571,119 @@ class TimeTextFormatTest {
         }
         assertEquals(stored, texts.stream().sorted().toList(), sql);
       }
+    }
+  }
+
+  /**
+   * A stored LOCAL_TIME descriptor column fixes the value representation rather
+   * than the text width, so its CAST text and derived conditionals keep the
+   * value's own digits per ISO/IEC 9075-2 6.13 GR 11 d): the nine-digit fraction
+   * survives a COALESCE or CASE against a TIME(0) cast, a whole-second value
+   * stays unpadded when the descriptor branch wins, and a set operation keeps the
+   * value-driven digits of both branches (#732 review).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void localTimeDescriptorTextKeepsStoredDigits(boolean predicate, boolean projection) throws Exception {
+    try (var connection = connection(predicate, projection)) {
+      assertTextRows(connection, "SELECT CAST(l AS VARCHAR(40)) FROM locs ORDER BY id",
+          List.of("10:00:00.123456789", "11:00:00"));
+      assertTextRows(connection,
+          "SELECT CAST(COALESCE(l, CAST(TIME '12:00:00' AS TIME(0))) AS VARCHAR(40)) FROM locs WHERE id = 1",
+          List.of("10:00:00.123456789"));
+      assertTextRows(connection,
+          "SELECT CAST(COALESCE(CAST(TIME '12:00:00' AS TIME(0)), l) AS VARCHAR(40)) FROM locs WHERE id = 1",
+          List.of("12:00:00"));
+      assertTextRows(connection,
+          "SELECT CAST(CASE WHEN id = 1 THEN l ELSE CAST(TIME '12:00:00' AS TIME(0)) END AS VARCHAR(40))"
+              + " FROM locs WHERE id = 1",
+          List.of("10:00:00.123456789"));
+      try (var statement = connection.createStatement();
+          var result = statement.executeQuery("SELECT CAST(x AS VARCHAR(40)) FROM (SELECT l AS x FROM locs"
+              + " WHERE id = 1 UNION ALL SELECT CAST(TIME '12:00:00.5' AS TIME(3))) d")) {
+        List<String> texts = new ArrayList<>();
+        while (result.next()) {
+          texts.add(result.getString(1));
+        }
+        assertEquals(List.of("10:00:00.123456789", "12:00:00.5"), texts.stream().sorted().toList());
+      }
+    }
+  }
+
+  /**
+   * A stored OFFSET_TIME descriptor column keeps its stored digits through every
+   * derived route - direct cast, COALESCE, CASE, JSON and set operation - because
+   * a branch fixing no digit count makes the combined digit count unknown instead
+   * of counting zero digits, per ISO/IEC 9075-2 6.13 GR 11 d) (#732 review). The
+   * declared-precision literal branch prints its value's own digits with the
+   * session offset.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void offsetTimeDescriptorDerivedTextKeepsStoredDigits(boolean predicate, boolean projection) throws Exception {
+    try (var connection = connection(predicate, projection)) {
+      assertTextRows(connection, "SELECT CAST(o AS VARCHAR(40)) FROM offs", List.of("10:00:00.123456+02:00"));
+      assertTextRows(connection, "SELECT CAST(COALESCE(o, TIME '12:00:00.5') AS VARCHAR(40)) FROM offs",
+          List.of("10:00:00.123456+02:00"));
+      assertTextRows(connection,
+          "SELECT CAST(CASE WHEN id = 1 THEN o ELSE CAST(TIME '12:00:00' AS TIME WITH TIME ZONE) END"
+              + " AS VARCHAR(40)) FROM offs",
+          List.of("10:00:00.123456+02:00"));
+      assertTextRows(connection,
+          "SELECT JSON_ARRAY(COALESCE(o, CAST(TIME '12:00:00.5' AS TIME(3) WITH TIME ZONE))) FROM offs",
+          List.of("[\"10:00:00.123456+02:00\"]"));
+      try (var statement = connection.createStatement();
+          var result = statement.executeQuery("SELECT CAST(x AS VARCHAR(40)) FROM (SELECT o AS x FROM offs"
+              + " UNION ALL SELECT CAST(TIME '12:00:00.5' AS TIME(3) WITH TIME ZONE)) d")) {
+        List<String> texts = new ArrayList<>();
+        while (result.next()) {
+          texts.add(result.getString(1));
+        }
+        assertEquals(2, texts.size());
+        assertTrue(texts.contains("10:00:00.123456+02:00"), texts.toString());
+        assertTrue(texts.stream().anyMatch(text -> offsetText(text, "12:00:00.5")), texts.toString());
+      }
+    }
+  }
+
+  /**
+   * Runs one query and compares its first column with the expected text rows in
+   * result order.
+   *
+   * @param connection
+   *          open test connection
+   * @param sql
+   *          query whose first-column text is compared
+   * @param expected
+   *          expected text rows in result order
+   * @throws Exception
+   *           if a query fails
+   */
+  private void assertTextRows(Connection connection, String sql, List<String> expected) throws Exception {
+    try (var statement = connection.createStatement(); var result = statement.executeQuery(sql)) {
+      List<String> texts = new ArrayList<>();
+      while (result.next()) {
+        texts.add(result.getString(1));
+      }
+      assertEquals(expected, texts, sql);
     }
   }
 

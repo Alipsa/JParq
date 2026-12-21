@@ -961,10 +961,12 @@ intended, such as `CAST(end_ts - start_ts AS VARCHAR)`. NULL operands still prod
   (`10:00:00.000`), per ISO/IEC 9075-2 §6.13 GR 11 d. A `TIME(p) WITH TIME ZONE` value prints the same width
   followed by its offset, whether it reaches the cast directly or through a derived column, common table
   expression, conditional branch, aggregate, window expression, or set operation branch whose declaration
-  carries the precision — a set operation's combined declaration keeps the widest branch precision; a
-  stored offset column or `CURRENT_TIME` keeps the shortest valid form. The combined declaration governs
-  every branch value's text, so a `CURRENT_TIME` value combined with a precision-declaring branch renders
-  the combined width instead of its native digits until `CURRENT_TIME` itself defaults to precision 0 (#537).
+  carries the precision — a set operation's combined declaration keeps the widest branch precision, while
+  a branch fixing no digit count, such as a stored descriptor column, leaves the combined text
+  value-driven; a stored offset column or `CURRENT_TIME` keeps the shortest valid form. The combined
+  declaration governs every branch value's text, so a `CURRENT_TIME` or `LOCALTIME` value combined
+  with a precision-declaring branch renders the combined width instead of its native digits until
+  the keywords themselves default to precision 0 (#537).
   JDBC `getString` keeps the shortest valid literal form (`10:00:00.5`) because JDBC does not define the text format.
 - Stored `TIME` values outside the half-open range 00:00:00 to 24:00:00 raise `SQLDataException` with SQLState
   `22008`. Rows excluded by a pushed-down `TIME` predicate are pruned before decoding and are therefore not

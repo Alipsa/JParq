@@ -384,9 +384,12 @@ public final class ScalarExpressionSchemas {
    * Resolves the fractional-second digit count fixing the character text of a
    * TIME value cast to a character target, from the operand's declared schema per
    * ISO/IEC 9075-2 6.13 GR 11 d): a storage-backed declaration prints exactly its
-   * precision, while native-precision declarations, non-time sources, and unknown
-   * declarations keep the shortest valid literal form. Shared by the row
-   * evaluator and the literal folder so both routes render the same text.
+   * precision, while native-precision declarations, non-time sources, and
+   * declarations fixing no digit count keep the shortest valid literal form. A
+   * lossless temporal descriptor without a digit declaration, such as a stored
+   * LOCAL_TIME column, fixes the value representation rather than the text width,
+   * so its CAST text keeps the value's own digits (#732 review). Shared by the
+   * row evaluator and the literal folder so both routes render the same text.
    *
    * @param value
    *          evaluated time value
@@ -407,9 +410,20 @@ public final class ScalarExpressionSchemas {
     if (source == null || IntervalExpressionTypes.isNativePrecision(source)) {
       return null;
     }
-    return JdbcTypeMapper.mapSchemaToJdbcType(source) == Types.TIME
-        ? IntervalExpressionTypes.declaredPrecision(source)
-        : null;
+    if (JdbcTypeMapper.mapSchemaToJdbcType(source) != Types.TIME) {
+      return null;
+    }
+    Integer declared = IntervalExpressionTypes.declaredPrecisionOrNull(source);
+    if (declared != null) {
+      return declared;
+    }
+    if (TemporalValueType.fromSchema(source) != null) {
+      // A lossless descriptor keeps the value's stored digits instead of a
+      // zero-width guess drawn from its missing digit declaration.
+      return null;
+    }
+    int storage = IntervalExpressionTypes.logicalPrecision(source.getLogicalType());
+    return storage > 0 ? storage : null;
   }
 
   /**

@@ -98,15 +98,18 @@ public final class IntervalExpressionTypes {
 
   /**
    * One top-level resolution scope: the column and scalar declaration resolvers
-   * plus the per-expression memo that keeps nested CASE/COALESCE resolution
-   * linear in nesting depth (#736). Every branch of a nested conditional
-   * re-enters {@code compositeTemporal} and {@code resolveTemporal} through
+   * plus the per-expression memos that keep nested CASE/COALESCE resolution
+   * linear in nesting depth (#736) and nested datetime-interval chains linear in
+   * chain depth (#738). Every branch of a nested conditional re-enters
+   * {@code compositeTemporal} and {@code resolveTemporal} through
    * {@code temporalType}, {@code combinedTemporalPrecision},
-   * {@code nativeTemporalDeclaration} and the tie check, so without the memo each
-   * nesting level re-resolves every level below it. Entries are keyed by
-   * expression identity - a parse tree gives every expression object exactly one
-   * position - and an absent key rather than a null value marks "not resolved
-   * yet", so a null result caches as a resolved null.
+   * {@code nativeTemporalDeclaration} and the tie check, and every level of an
+   * arithmetic chain re-enters {@code resolve}, {@code temporalType} and
+   * {@code temporalPrecision} through the datetime typing and precision paths, so
+   * without the memos each level re-resolves every level below it. Entries are
+   * keyed by expression identity - a parse tree gives every expression object
+   * exactly one position - and an absent key rather than a null value marks "not
+   * resolved yet", so a null result caches as a resolved null.
    *
    * @param columns
    *          input column declarations
@@ -116,9 +119,16 @@ public final class IntervalExpressionTypes {
    *          memoized {@code compositeTemporal} results
    * @param resolutions
    *          memoized {@code resolveTemporal} results
+   * @param intervals
+   *          memoized {@code resolve} results
+   * @param types
+   *          memoized {@code temporalType} results
+   * @param precisions
+   *          memoized {@code temporalPrecision} results
    */
   private record Resolution(Function<Column, Schema> columns, Function<Select, Schema> subqueries,
-      Map<Expression, Schema> composites, Map<Expression, Schema> resolutions) {
+      Map<Expression, Schema> composites, Map<Expression, Schema> resolutions, Map<Expression, Schema> intervals,
+      Map<Expression, Integer> types, Map<Expression, Integer> precisions) {
 
     /**
      * Opens a fresh resolution scope with empty memos.
@@ -130,7 +140,8 @@ public final class IntervalExpressionTypes {
      * @return the new scope
      */
     static Resolution of(Function<Column, Schema> columns, Function<Select, Schema> subqueries) {
-      return new Resolution(columns, subqueries, new IdentityHashMap<>(), new IdentityHashMap<>());
+      return new Resolution(columns, subqueries, new IdentityHashMap<>(), new IdentityHashMap<>(),
+          new IdentityHashMap<>(), new IdentityHashMap<>(), new IdentityHashMap<>());
     }
   }
 
@@ -152,7 +163,9 @@ public final class IntervalExpressionTypes {
   }
 
   /**
-   * Resolves an interval declaration within one open scope, sharing its memo.
+   * Resolves an interval declaration within one open scope, memoizing per
+   * expression so a nested datetime-interval chain resolves each level once and
+   * the resolution cost stays linear in chain depth (#738).
    *
    * @param expression
    *          expression to inspect
@@ -161,6 +174,25 @@ public final class IntervalExpressionTypes {
    * @return interval schema, or null for noninterval or unknown expressions
    */
   private static Schema resolve(Expression expression, Resolution resolution) {
+    if (resolution.intervals().containsKey(expression)) {
+      return resolution.intervals().get(expression);
+    }
+    Schema schema = resolveIntervalDeclaration(expression, resolution);
+    resolution.intervals().put(expression, schema);
+    return schema;
+  }
+
+  /**
+   * Resolves an interval declaration without memoizing; the scope memo wraps this
+   * method and exceptions propagate uncached.
+   *
+   * @param expression
+   *          expression to inspect
+   * @param resolution
+   *          the open resolution scope
+   * @return interval schema, or null for noninterval or unknown expressions
+   */
+  private static Schema resolveIntervalDeclaration(Expression expression, Resolution resolution) {
     Expression value = ExpressionEvaluator.unwrapParenthesis(expression);
     if (value instanceof CaseExpression choice) {
       return commonBranches(ExpressionBranches.caseResults(choice), resolution);
@@ -591,7 +623,12 @@ public final class IntervalExpressionTypes {
    * wall-clock value keeps microseconds (#537). When the other side declares a
    * precision, that precision wins and the shortest-form marker is dropped from
    * the combined declaration; when neither side declares one, the marker keeps
-   * the shortest valid text form.
+   * the shortest valid text form. A side fixing no digit count - a lossless
+   * temporal descriptor with neither an explicit declaration nor a datetime
+   * logical type - makes the combined digit count unknown: the descriptor side
+   * becomes the combined declaration so each value prints its own digits instead
+   * of the merged physical unit cutting them to zero or padding them (#732
+   * review), the same lossless-declaration rule as {@link #commonOffsetTime}.
    *
    * @param first
    *          first declaration, possibly null
@@ -626,10 +663,20 @@ public final class IntervalExpressionTypes {
     }
     if (knownSide != null) {
       common.addProp("jparq.temporal.precision", Integer.toString(declaredPrecision(knownSide)));
-    } else if (first.getProp("jparq.temporal.precision") != null
-        || second.getProp("jparq.temporal.precision") != null) {
-      common.addProp("jparq.temporal.precision",
-          Integer.toString(Math.max(declaredPrecision(first), declaredPrecision(second))));
+    } else if (first.getProp("jparq.temporal.precision") != null || second.getProp("jparq.temporal.precision") != null
+        || logicalPrecision(first.getLogicalType()) > 0 || logicalPrecision(second.getLogicalType()) > 0) {
+      Integer firstDigits = knownPrecision(first);
+      Integer secondDigits = knownPrecision(second);
+      if (firstDigits != null && secondDigits != null) {
+        common.addProp("jparq.temporal.precision", Integer.toString(Math.max(firstDigits, secondDigits)));
+      } else if (firstDigits == null && TemporalValueType.fromSchema(first) != null) {
+        // The lossless descriptor fixes no digit count, so it becomes the
+        // combined declaration: each value then prints its own digits instead
+        // of the merged physical unit cutting or padding them (#732 review).
+        return copyWithProps(first);
+      } else if (secondDigits == null && TemporalValueType.fromSchema(second) != null) {
+        return copyWithProps(second);
+      }
     }
     return common;
   }
@@ -638,15 +685,18 @@ public final class IntervalExpressionTypes {
    * Combines a wall-clock TIME declaration with a TIME WITH TIME ZONE declaration
    * into the offset-time family: the result has a time zone because one input
    * does, and keeps the largest fractional-second precision of the two (ISO/IEC
-   * 9075-2 9.5 SR 3 e). The precision declaration is added when either input
-   * declares one explicitly or stores a datetime logical type that implies one,
-   * so a stored TIME branch contributes its storage precision even without an
-   * explicit declaration; two inputs with neither keep the shortest valid text
-   * form. A native-precision side such as LOCALTIME contributes no digits of its
-   * own, the same known-side rule as {@link #commonTemporal}: the other side's
-   * declared precision wins when it has one, and the declaration keeps the
-   * shortest form when neither side has a known precision. A null input carries
-   * the other side's declared precision unless that side keeps native digits.
+   * 9075-2 9.5 SR 3 e). The precision declaration is added only when both inputs
+   * fix a digit count - an explicit declaration or a datetime logical type
+   * implying one - so a stored TIME branch contributes its storage precision even
+   * without an explicit declaration. A side fixing no digit count, a lossless
+   * temporal descriptor with neither, makes the combined digit count unknown: no
+   * declaration is added and each value keeps its own digits instead of being cut
+   * to zero (#732 review). A native-precision side such as LOCALTIME contributes
+   * no digits of its own, the same known-side rule as {@link #commonTemporal}:
+   * the other side's declared precision wins when it has one, and the declaration
+   * keeps the shortest form when neither side has a known precision. A null input
+   * carries the other side's declared precision unless that side keeps native
+   * digits.
    *
    * @param first
    *          one of the two declarations, possibly null
@@ -680,8 +730,11 @@ public final class IntervalExpressionTypes {
     } else if (!nativeFirst && !nativeSecond
         && (first.getProp("jparq.temporal.precision") != null || second.getProp("jparq.temporal.precision") != null
             || logicalPrecision(first.getLogicalType()) > 0 || logicalPrecision(second.getLogicalType()) > 0)) {
-      merged.addProp("jparq.temporal.precision",
-          Integer.toString(Math.max(declaredPrecision(first), declaredPrecision(second))));
+      Integer firstDigits = knownPrecision(first);
+      Integer secondDigits = knownPrecision(second);
+      if (firstDigits != null && secondDigits != null) {
+        merged.addProp("jparq.temporal.precision", Integer.toString(Math.max(firstDigits, secondDigits)));
+      }
     }
     return merged;
   }
@@ -728,6 +781,28 @@ public final class IntervalExpressionTypes {
   public static Integer declaredPrecisionOrNull(Schema schema) {
     String precision = schema == null ? null : schema.getProp("jparq.temporal.precision");
     return precision == null ? null : Integer.parseInt(precision);
+  }
+
+  /**
+   * Resolves the digit count a declaration fixes for combined character text: the
+   * explicit precision declaration when present, else the storage precision of a
+   * datetime logical type. A declaration with neither - a lossless temporal
+   * descriptor such as a stored LOCAL_TIME or OFFSET_TIME column - fixes no digit
+   * count, so combining it must not count zero digits and cut the stored value's
+   * own digits (#732 review).
+   *
+   * @param schema
+   *          declaration to inspect, not null
+   * @return the fixed fractional-second digits, or null when the declaration
+   *         fixes none
+   */
+  private static Integer knownPrecision(Schema schema) {
+    Integer declared = declaredPrecisionOrNull(schema);
+    if (declared != null) {
+      return declared;
+    }
+    int storage = logicalPrecision(schema.getLogicalType());
+    return storage > 0 ? storage : null;
   }
 
   /**
@@ -943,7 +1018,8 @@ public final class IntervalExpressionTypes {
 
   /**
    * Resolves fractional-second digits from literal text or declared logical
-   * types.
+   * types, memoizing per expression so a nested datetime-interval chain resolves
+   * each level once and the resolution cost stays linear in chain depth (#738).
    *
    * @param expression
    *          temporal operand
@@ -953,6 +1029,27 @@ public final class IntervalExpressionTypes {
    *         conditional declaration's digit count stays unknown
    */
   private static int temporalPrecision(Expression expression, Resolution resolution) {
+    Integer memoized = resolution.precisions().get(expression);
+    if (memoized != null) {
+      return memoized;
+    }
+    int precision = temporalPrecisionDeclaration(expression, resolution);
+    resolution.precisions().put(expression, precision);
+    return precision;
+  }
+
+  /**
+   * Resolves fractional-second digits without memoizing; the scope memo wraps
+   * this method and exceptions propagate uncached.
+   *
+   * @param expression
+   *          temporal operand
+   * @param resolution
+   *          the open resolution scope
+   * @return fractional-second precision, or {@code UNKNOWN_PRECISION} when a
+   *         conditional declaration's digit count stays unknown
+   */
+  private static int temporalPrecisionDeclaration(Expression expression, Resolution resolution) {
     Expression value = ExpressionEvaluator.unwrapParenthesis(expression);
     if (temporalType(value, resolution) == Types.DATE) {
       return 0;
@@ -1007,7 +1104,9 @@ public final class IntervalExpressionTypes {
   }
 
   /**
-   * Resolves supported temporal operands by declaration.
+   * Resolves supported temporal operands by declaration, memoizing per expression
+   * so a nested datetime-interval chain resolves each level once and the
+   * resolution cost stays linear in chain depth (#738).
    *
    * @param expression
    *          possible temporal operand
@@ -1016,6 +1115,26 @@ public final class IntervalExpressionTypes {
    * @return DATE, TIME, TIMESTAMP, or OTHER
    */
   private static int temporalType(Expression expression, Resolution resolution) {
+    Integer memoized = resolution.types().get(expression);
+    if (memoized != null) {
+      return memoized;
+    }
+    int type = temporalTypeDeclaration(expression, resolution);
+    resolution.types().put(expression, type);
+    return type;
+  }
+
+  /**
+   * Resolves supported temporal operands by declaration without memoizing; the
+   * scope memo wraps this method and exceptions propagate uncached.
+   *
+   * @param expression
+   *          possible temporal operand
+   * @param resolution
+   *          the open resolution scope
+   * @return DATE, TIME, TIMESTAMP, or OTHER
+   */
+  private static int temporalTypeDeclaration(Expression expression, Resolution resolution) {
     Expression value = ExpressionEvaluator.unwrapParenthesis(expression);
     Schema composite = compositeTemporal(value, resolution);
     if (composite != null) {
