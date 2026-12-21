@@ -169,6 +169,20 @@ public final class SqlExceptions {
   }
 
   /**
+   * Creates an engine failure for a value that cannot be converted to a number.
+   *
+   * @param value
+   *          the invalid value
+   * @param cause
+   *          the original numeric conversion failure, or null
+   * @return an engine exception carrying SQLState 22018
+   */
+  public static IllegalArgumentException invalidNumericValue(Object value, Throwable cause) {
+    String message = "Expected numeric value but got " + value;
+    return new IllegalArgumentException(message, new SQLDataException(message, "22018", cause));
+  }
+
+  /**
    * Creates an engine failure carrying the JDBC syntax classification.
    *
    * @param message

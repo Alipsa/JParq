@@ -6,6 +6,7 @@ import java.math.RoundingMode;
 import java.util.List;
 import java.util.Random;
 import se.alipsa.jparq.engine.NumericCasts;
+import se.alipsa.jparq.engine.SqlExceptions;
 
 /**
  * The numeric functions that are supported.
@@ -313,7 +314,7 @@ public class NumericFunctions {
     try {
       return new BigDecimal(value.toString()).longValue();
     } catch (NumberFormatException e) {
-      throw new IllegalArgumentException("Expected numeric value but got " + value, e);
+      throw SqlExceptions.invalidNumericValue(value, e);
     }
   }
 
@@ -327,7 +328,7 @@ public class NumericFunctions {
     try {
       return new BigDecimal(value.toString()).doubleValue();
     } catch (NumberFormatException e) {
-      throw new IllegalArgumentException("Expected numeric value but got " + value, e);
+      throw SqlExceptions.invalidNumericValue(value, e);
     }
   }
 
@@ -348,7 +349,7 @@ public class NumericFunctions {
     try {
       return new BigDecimal(value.toString()).intValue();
     } catch (NumberFormatException e) {
-      throw new IllegalArgumentException("Expected numeric value but got " + value, e);
+      throw SqlExceptions.invalidNumericValue(value, e);
     }
   }
 }
