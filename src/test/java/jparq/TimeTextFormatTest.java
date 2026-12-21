@@ -1672,9 +1672,12 @@ class TimeTextFormatTest {
    * GR 11 d), restoring the behavior a round-14 merge regression broke (#537,
    * #732 review). Window, aggregate and bare keyword branches are covered.
    * LOCALTIME has one value per statement and the padding regression only shows
-   * when the clock value carries fewer than six fraction digits - about a
-   * ten-percent chance per run of this query set - so this end-to-end test is a
-   * probabilistic guard only (#732 review). The deterministic guard is
+   * when the clock value carries fewer than six fraction digits; each query here
+   * runs as its own statement with its own value, so on a microsecond-resolution
+   * clock the detection chance is about ten percent per statement (a
+   * millisecond-resolution clock keeps every value at three digits or fewer and
+   * always exposes the regression), making this end-to-end test a probabilistic
+   * guard only (#732 review). The deterministic guard is
    * TemporalDeclarationMergeTest.nativeSidesMergeWithoutFixedDigits, which pins
    * the merged declaration directly; do not treat this test as sufficient
    * coverage of the merge rule.
