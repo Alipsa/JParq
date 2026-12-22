@@ -73,6 +73,9 @@ SQLState `42000`; use a derived table or CTE to expose their computed values as 
 - Standard `OFFSET ... FETCH FIRST/NEXT ... ROWS ONLY`
 - `LIMIT` and `OFFSET`, including the PostgreSQL shorthand `LIMIT n OFFSET m`
 - MySQL-style `LIMIT offset, count` is rejected with SQLState `0A000`; use `OFFSET` and `LIMIT`.
+- The `WITH TIES` and `PERCENT` options of the `FETCH` clause are not yet implemented and are
+  rejected with SQLState `0A000` instead of returning wrong rows
+  ([#378](https://github.com/Alipsa/JParq/issues/378)); only `ROWS ONLY` is supported.
 
 Row counts accept non-negative integer literals and bound JDBC parameters up to `2147483647`.
 
@@ -1252,7 +1255,7 @@ and after a result has been returned.
 
 | SQLState | Meaning in JParq |
 | --- | --- |
-| `0A000` | Feature not supported (some interval qualifiers, `LIMIT offset, count`, LOB array elements) |
+| `0A000` | Feature not supported (some interval qualifiers, `LIMIT offset, count`, `FETCH ... WITH TIES`/`PERCENT`, LOB array elements) |
 | `21000` | Scalar subquery returned more than one row |
 | `22001` | Cast result does not fit the character length |
 | `22003` | Numeric value out of range or overflow |
@@ -1300,3 +1303,4 @@ These are known gaps relative to the SQL standard or expected behavior. Each is 
 | Equivalent correlation names are not rejected throughout the FROM clause | [#482](https://github.com/Alipsa/JParq/issues/482) |
 | Recursive CTEs expose no numeric declaration, so they cannot combine in `CASE` and `DISTINCT` numeric branches | [#565](https://github.com/Alipsa/JParq/issues/565) |
 | Window `SUM`/`AVG` over `INTERVAL` values is unsupported (`0A000`) | [#676](https://github.com/Alipsa/JParq/issues/676) |
+| `FETCH ... WITH TIES` and `FETCH ... PERCENT` are rejected (`0A000`) until implemented | [#378](https://github.com/Alipsa/JParq/issues/378) |

@@ -1832,17 +1832,42 @@ public final class SqlParser {
    * @return the requested number of rows, {@code -1} when not specified
    * @throws IllegalArgumentException
    *           carrying SQLState 42000 for unsupported expressions, 2201W/2201X
-   *           for negative counts, or 22003 for overflow
+   *           for negative counts, 22003 for overflow, or 0A000 for the WITH TIES
+   *           and PERCENT options
    */
   private static int extractFetch(Fetch fetch) {
     if (fetch == null) {
       return -1;
     }
+    rejectUnsupportedFetchOptions(fetch);
     Expression expression = fetch.getExpression();
     if (expression == null) {
       return 1;
     }
     return extractRowCount(expression, "FETCH");
+  }
+
+  /**
+   * Rejects the FETCH options the engine does not implement, WITH TIES and
+   * PERCENT. The row-count extraction reads only the count expression, so a query
+   * using either option would silently return wrong rows: WITH TIES must retain
+   * the peers of the last retained row (7.13 GR 7 d i), where peers are defined
+   * in 10.10, and PERCENT must retain the ceiling of the percentage of the result
+   * cardinality (7.13 GR 7 b ii).
+   *
+   * @param fetch
+   *          the parsed FETCH clause
+   * @throws IllegalArgumentException
+   *           carrying SQLState 0A000 for the unsupported option
+   */
+  private static void rejectUnsupportedFetchOptions(Fetch fetch) {
+    String options = String.join(" ", fetch.getFetchParameters()).toUpperCase(Locale.ROOT);
+    if (options.contains("WITH TIES")) {
+      throw SqlExceptions.unsupportedFeature("FETCH option WITH TIES is not supported; use ROWS ONLY");
+    }
+    if (options.contains("PERCENT")) {
+      throw SqlExceptions.unsupportedFeature("FETCH option PERCENT is not supported; use ROWS ONLY");
+    }
   }
 
   /**

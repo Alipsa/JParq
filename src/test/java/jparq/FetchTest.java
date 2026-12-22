@@ -2,17 +2,26 @@ package jparq;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import se.alipsa.jparq.JParqSql;
 
 /** Tests for the SQL standard FETCH clause. */
@@ -20,6 +29,14 @@ public class FetchTest {
 
   static JParqSql jparqSql;
 
+  static Path fixtureDir;
+
+  /**
+   * Resolves the shared Parquet fixture directory from the test classpath.
+   *
+   * @throws URISyntaxException
+   *           if the fixture URL is not a valid file URI
+   */
   @BeforeAll
   static void setup() throws URISyntaxException {
     URL mtcarsUrl = FetchTest.class.getResource("/mtcars.parquet");
@@ -27,6 +44,7 @@ public class FetchTest {
 
     Path mtcarsPath = Paths.get(mtcarsUrl.toURI());
     Path dir = mtcarsPath.getParent();
+    fixtureDir = dir;
 
     jparqSql = new JParqSql("jdbc:jparq:" + dir.toAbsolutePath());
   }
@@ -130,5 +148,197 @@ public class FetchTest {
     });
 
     assertEquals(expected, actual, "FETCH NEXT should honor OFFSET semantics");
+  }
+
+  /**
+   * Opens a connection to the shared Parquet fixtures.
+   *
+   * @return the fixture connection
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  private Connection connect() throws SQLException {
+    return DriverManager.getConnection("jdbc:jparq:" + fixtureDir.toAbsolutePath());
+  }
+
+  /**
+   * Asserts that a FETCH option the engine does not implement is rejected with
+   * SQLState 0A000 at preparation and at execution instead of being silently
+   * ignored (#378).
+   *
+   * @param sql
+   *          the query to check
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  private void assertRejectedWithZeroA000(String sql) throws SQLException {
+    try (Connection connection = connect()) {
+      SQLFeatureNotSupportedException prepared = assertThrows(SQLFeatureNotSupportedException.class,
+          () -> connection.prepareStatement(sql), sql);
+      assertEquals("0A000", prepared.getSQLState(), sql);
+      try (Statement statement = connection.createStatement()) {
+        SQLFeatureNotSupportedException executed = assertThrows(SQLFeatureNotSupportedException.class,
+            () -> statement.executeQuery(sql), sql);
+        assertEquals("0A000", executed.getSQLState(), sql);
+      }
+    }
+  }
+
+  /**
+   * Verifies the WITH TIES option is rejected in its FIRST/NEXT, singular/
+   * plural, defaulted-count, and lower-case spellings (#378).
+   *
+   * @param sql
+   *          the query to execute
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT carb FROM mtcars ORDER BY carb DESC FETCH FIRST 1 ROWS WITH TIES",
+      "SELECT carb FROM mtcars ORDER BY carb FETCH NEXT 1 ROWS WITH TIES",
+      "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST ROWS WITH TIES",
+      "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1 ROW WITH TIES",
+      "select carb from mtcars order by carb desc fetch first 1 rows with ties"
+  })
+  void fetchWithTiesIsRejected(String sql) throws SQLException {
+    assertRejectedWithZeroA000(sql);
+  }
+
+  /**
+   * Verifies the PERCENT option is rejected with and without a preceding OFFSET,
+   * combined with WITH TIES, and in lower-case spelling (#378).
+   *
+   * @param sql
+   *          the query to execute
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 10 PERCENT ROWS ONLY",
+      "SELECT carb FROM mtcars ORDER BY carb OFFSET 2 ROWS FETCH FIRST 50 PERCENT ROWS ONLY",
+      "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 10 PERCENT ROW WITH TIES",
+      "select carb from mtcars order by carb fetch first 10 percent rows only"
+  })
+  void fetchPercentIsRejected(String sql) throws SQLException {
+    assertRejectedWithZeroA000(sql);
+  }
+
+  /**
+   * Verifies both options are rejected on grouped queries, which the issue
+   * reported as returning wrong rows (#378).
+   *
+   * @param sql
+   *          the aggregate query to execute
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT carb, COUNT(*) FROM mtcars GROUP BY carb ORDER BY COUNT(*) DESC FETCH FIRST 1 ROWS WITH TIES",
+      "SELECT carb, COUNT(*) FROM mtcars GROUP BY carb ORDER BY carb FETCH FIRST 50 PERCENT ROWS ONLY"
+  })
+  void aggregateFetchOptionsAreRejected(String sql) throws SQLException {
+    assertRejectedWithZeroA000(sql);
+  }
+
+  /**
+   * Verifies both options are rejected on the trailing FETCH of a set operation
+   * (#378).
+   *
+   * @param sql
+   *          the set-operation query to execute
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT carb FROM mtcars UNION ALL SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 2 ROWS WITH TIES",
+      "SELECT carb FROM mtcars UNION ALL SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 50 PERCENT ROWS ONLY"
+  })
+  void setOperationFetchOptionsAreRejected(String sql) throws SQLException {
+    assertRejectedWithZeroA000(sql);
+  }
+
+  /**
+   * Verifies both options are rejected in derived tables and CTEs, whose FETCH
+   * clauses are parsed during preparation and reach the same extraction (#378).
+   *
+   * @param sql
+   *          the nested query to execute
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT * FROM (SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1 ROWS WITH TIES) t",
+      "WITH c AS (SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 10 PERCENT ROWS ONLY) SELECT * FROM c"
+  })
+  void nestedFetchOptionsAreRejected(String sql) throws SQLException {
+    assertRejectedWithZeroA000(sql);
+  }
+
+  /**
+   * Verifies an IN-subquery option is rejected when the subquery is first
+   * evaluated: subquery SQL is parsed lazily, so preparation succeeds and
+   * execution raises the 0A000 rejection instead of returning wrong rows (#378).
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void inSubqueryFetchOptionIsRejectedAtExecution() throws SQLException {
+    String sql = "SELECT carb FROM mtcars WHERE carb IN "
+        + "(SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 2 ROWS WITH TIES)";
+    try (Connection connection = connect(); Statement statement = connection.createStatement()) {
+      SQLFeatureNotSupportedException executed = assertThrows(SQLFeatureNotSupportedException.class,
+          () -> statement.executeQuery(sql));
+      assertEquals("0A000", executed.getSQLState());
+    }
+  }
+
+  /**
+   * Verifies a select-list subquery option is rejected when its value is read:
+   * scalar subqueries evaluate on getter access, and the access then raises the
+   * 0A000 rejection instead of returning a wrong value (#378).
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void selectListSubqueryFetchOptionIsRejectedOnValueAccess() throws SQLException {
+    String sql = "SELECT (SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 2 ROWS WITH TIES) AS x "
+        + "FROM mtcars LIMIT 1";
+    try (Connection connection = connect();
+        Statement statement = connection.createStatement();
+        ResultSet rows = statement.executeQuery(sql)) {
+      assertTrue(rows.next(), "the outer row is produced before the scalar value is read");
+      SQLFeatureNotSupportedException failure = assertThrows(SQLFeatureNotSupportedException.class,
+          () -> rows.getObject(1));
+      assertEquals("0A000", failure.getSQLState());
+    }
+  }
+
+  /**
+   * Verifies the options are rejected statically, so a FETCH count supplied as a
+   * bound parameter does not defer the failure to execution (#378).
+   *
+   * @param sql
+   *          the parameterized query to prepare
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST ? ROWS WITH TIES",
+      "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST ? PERCENT ROWS ONLY"
+  })
+  void fetchOptionsWithBoundParametersAreRejected(String sql) throws SQLException {
+    try (Connection connection = connect()) {
+      SQLFeatureNotSupportedException failure = assertThrows(SQLFeatureNotSupportedException.class,
+          () -> connection.prepareStatement(sql), sql);
+      assertEquals("0A000", failure.getSQLState(), sql);
+    }
   }
 }
