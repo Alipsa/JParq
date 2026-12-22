@@ -84,6 +84,7 @@ import org.slf4j.LoggerFactory;
 import se.alipsa.jparq.engine.ArrayExpressionSchemas;
 import se.alipsa.jparq.engine.AvroCoercions;
 import se.alipsa.jparq.engine.AvroProjections;
+import se.alipsa.jparq.engine.BoundParameters;
 import se.alipsa.jparq.engine.CastExpressions;
 import se.alipsa.jparq.engine.ColumnMappingUtil;
 import se.alipsa.jparq.engine.ColumnsUsed;
@@ -660,9 +661,15 @@ public class JParqPreparedStatement implements PreparedStatement {
       cancellation.markBoundParameters();
     }
     // Rebuild plans that depend on bound parameters or the execution's datetime.
-    // Moving all materialization out of preparation is tracked in #407.
+    // Moving all materialization out of preparation is tracked in #407. The
+    // scope keeps the bound-parameter relaxation active while the rendered
+    // statement is prepared, because prepare-time evaluation such as inline
+    // VALUES rows would otherwise run with the relaxation off.
     if (hasParameters || deferredTimePlanning) {
-      return executeReplannedQuery();
+      BoundParameters.Scope boundScope = BoundParameters.openFor(cancellation);
+      try (boundScope) {
+        return executeReplannedQuery();
+      }
     }
     if (reusablePlan == null) {
       executionPlans = new SubqueryExecutor.ExecutionPlans(validatedTables, operandsPreValidated);

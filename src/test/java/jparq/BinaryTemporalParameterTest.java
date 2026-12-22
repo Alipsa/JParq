@@ -229,10 +229,11 @@ class BinaryTemporalParameterTest {
    * as a literal of its Java type and does not derive a declared type for the
    * parameter yet (#751), so binding a DATE against a TIMESTAMP column compares
    * DATE with TIMESTAMP. Until #751 lands, the mixed-field datetime rejection
-   * (#375) does not apply to executions with bound parameters and the pre-#375
-   * promotion rules decide the row set, which can differ from the standard's
-   * CAST-to-derived-type result (20.6 GR 5 a xxi, 20.10 GR 6 c ii); the target
-   * SQL type of {@code setObject} is likewise ignored until #751.
+   * (#375) does not apply to executions with bound parameters — including
+   * prepare-time evaluation of the rendered statement, such as inline VALUES rows
+   * — and the pre-#375 promotion rules decide the row set, which can differ from
+   * the standard's CAST-to-derived-type result (20.6 GR 5 a xxi, 20.10 GR 6 c
+   * ii); the target SQL type of {@code setObject} is likewise ignored until #751.
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -266,6 +267,20 @@ class BinaryTemporalParameterTest {
       try (var statement = connection.prepareStatement("SELECT id FROM typed WHERE t >= ?")) {
         statement.setTimestamp(1, Timestamp.valueOf("2024-01-01 10:20:30"));
         assertEquals(List.of(), readIds(statement), "setTimestamp against TIME");
+      }
+      try (var statement = connection.prepareStatement(
+          "SELECT x FROM (VALUES (CASE WHEN ? > TIMESTAMP '2024-01-01 00:00:00' THEN 1 ELSE 0 END)) v(x)")) {
+        statement.setDate(1, Date.valueOf("2024-01-02"));
+        assertEquals(List.of(1), readIds(statement), "prepare-time VALUES CASE over a bound DATE");
+      }
+      try (var statement = connection
+          .prepareStatement("SELECT x FROM (VALUES (? - TIMESTAMP '2024-01-01 00:00:00')) v(x)")) {
+        statement.setDate(1, Date.valueOf("2024-01-02"));
+        try (var result = statement.executeQuery()) {
+          assertTrue(result.next());
+          assertNotNull(result.getObject(1));
+          assertFalse(result.next());
+        }
       }
       try (var statement = connection.prepareStatement("SELECT d - ? FROM typed WHERE id = 2")) {
         statement.setTimestamp(1, Timestamp.valueOf("2024-01-02 10:30:00"));

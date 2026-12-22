@@ -12,10 +12,11 @@ package se.alipsa.jparq.engine;
  *
  * <p>
  * The mark covers the whole execution of a parameterized statement, including
- * nested statements and lazily read rows, and follows the thread-local scope
- * pattern of {@link se.alipsa.jparq.engine.function.StatementTime}: it is
- * opened at every execution and result-set boundary and lifted when that scope
- * closes. A parameterized execution relaxes the mixed-field check for the whole
+ * prepare-time evaluation of the rendered statement, nested statements, and
+ * lazily read rows, and follows the thread-local scope pattern of
+ * {@link se.alipsa.jparq.engine.function.StatementTime}: it is opened at every
+ * execution and result-set boundary and lifted when that scope closes. A
+ * parameterized execution relaxes the mixed-field check for the whole
  * execution, not only for the operands rendered from parameters, because the
  * rendered SQL no longer records which literals came from parameters; deriving
  * parameter types and casting bound values is tracked in #751.

@@ -155,8 +155,17 @@ class MixedDatetimeComparisonTest {
   /**
    * Keeps datetime operands paired with non-datetime values executable: the
    * mixed-field rejection applies only when both operands are datetime values
-   * (ISO/IEC 9075-2:2011, 4.6.2), in either operand order. Character, numeric,
-   * boolean, and interval operands keep the engine's existing comparison rules.
+   * (ISO/IEC 9075-2:2011, 4.6.2), in either operand order. The VARCHAR cases keep
+   * the engine's existing literal-coercion behavior.
+   *
+   * <p>
+   * The numeric, boolean, and interval row sets below are known deviations from
+   * the standard, tracked in #535: 8.2 SR 3 requires comparable declared types,
+   * 4.6.2 datetimes with the same primary fields, 4.6.3 intervals of the same
+   * class, and 4.5.2 booleans with booleans. Those comparisons must raise 42000
+   * once #535 lands, at which point the marked assertions have to change to
+   * expect the failure. This test only pins that the #375 mixed-field check does
+   * not fire for non-datetime operands.
    *
    * @throws Exception
    *           if opening the connection fails
@@ -168,6 +177,9 @@ class MixedDatetimeComparisonTest {
       assertCount(statement, "SELECT COUNT(*) FROM mixed WHERE ts > CAST('2024-01-01' AS VARCHAR(30))", 1);
       assertCount(statement, "SELECT COUNT(*) FROM mixed WHERE CAST('2024-01-01' AS VARCHAR(30)) < ts", 1);
       assertCount(statement, "SELECT COUNT(*) FROM mixed WHERE t > CAST('10:00:00' AS VARCHAR(8))", 1);
+      // Known deviations from ISO/IEC 9075-2 tracked in #535: these must raise
+      // 42000 once #535 lands; update the assertions to assertThrows at that
+      // point.
       assertCount(statement, "SELECT COUNT(*) FROM mixed WHERE d > 5", 0);
       assertCount(statement, "SELECT COUNT(*) FROM mixed WHERE 5 < d", 0);
       assertCount(statement, "SELECT COUNT(*) FROM mixed WHERE d > INTERVAL '1' DAY", 1);
