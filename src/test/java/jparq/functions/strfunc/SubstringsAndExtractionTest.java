@@ -108,8 +108,8 @@ class SubstringsAndExtractionTest {
 
   /**
    * Classifies numeric text that fails to parse as SQLState 22018 for both
-   * SUBSTRING and OVERLAY, as CAST does (#491); out-of-range text is a separate
-   * question, it wraps here as it does on main (#744). This pins the behavior
+   * SUBSTRING and OVERLAY, as CAST does (#491). Out-of-range text is narrowed
+   * silently instead of raising 22003, as on main (#744). This pins the behavior
    * #663 asks for: under 6.30 SR 3 and 6.27 SR 4 a character-string operand is
    * itself a syntax-rule violation, so the expected state flips to 42000 when
    * #667 rejects text operands.
