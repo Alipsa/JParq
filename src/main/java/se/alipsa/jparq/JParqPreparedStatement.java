@@ -641,12 +641,17 @@ public class JParqPreparedStatement implements PreparedStatement {
    *          execution cancellation state
    * @return completed or streaming result
    * @throws SQLException
-   *           if execution fails or is canceled
+   *           if the bound parameters are invalid, or execution fails or is
+   *           canceled
    */
   // The context handle must outlive this call when ownership passes to the
   // result.
   @SuppressWarnings("PMD.UseTryWithResources")
   private JParqResultSet executeQuery(QueryCancellation cancellation) throws SQLException {
+    // Validate on every execution, including the marker-free fast path below,
+    // so a value bound to a statement without markers is rejected instead of
+    // ignored.
+    validateParameterBindings(parameterValues);
     // Rebuild plans that depend on bound parameters or the execution's datetime.
     // Moving all materialization out of preparation is tracked in #407.
     if (hasParameters || deferredTimePlanning) {
@@ -6852,18 +6857,40 @@ public class JParqPreparedStatement implements PreparedStatement {
     return new LinkedHashMap<>(parameterValues);
   }
 
+  /**
+   * Validates that the bound parameters cover every marker of the statement and
+   * that no bound index is above the marker count.
+   *
+   * <p>
+   * The SQL states map the embedded-SQL dynamic-parameter rules to JDBC, which
+   * has no USING clause: a statement with markers and no bound value at all
+   * behaves like an execute statement without a parameter using clause and raises
+   * 07004, using clause required for dynamic parameters (ISO/IEC 9075-2 20.12 GR
+   * 5); bound values that do not cover every marker behave like a using clause
+   * whose count does not match and raise 07001, using clause does not match
+   * dynamic parameter specifications (20.10 GR 4); a bound index above the marker
+   * count plays the role of an invalid descriptor item number and raises 07009,
+   * invalid descriptor index (20.4 GR 2, 20.5 GR 2). The check runs on every
+   * execution, so a statement without markers rejects any bound index as out of
+   * range as well; indexes below 1 never reach this method because the setters
+   * drop them silently, and #741 tracks adding the set-time check.
+   *
+   * @param parameters
+   *          the bound parameter values, keyed by marker position
+   * @throws SQLException
+   *           if a marker has no bound value or a bound index is above the marker
+   *           count
+   */
   private void validateParameterBindings(Map<Integer, Object> parameters) throws SQLException {
-    if (!hasParameters) {
-      return;
-    }
+    String missingSqlState = parameters.isEmpty() ? "07004" : "07001";
     for (int i = 1; i <= parameterCount; i++) {
       if (!parameters.containsKey(i)) {
-        throw new SQLException("Parameter " + i + " is not set");
+        throw new SQLException("Parameter " + i + " is not set", missingSqlState);
       }
     }
     for (Integer index : parameters.keySet()) {
-      if (index < 1 || index > parameterCount) {
-        throw new SQLException("Parameter index " + index + " is out of range");
+      if (index > parameterCount) {
+        throw new SQLException("Parameter index " + index + " is out of range", "07009");
       }
     }
   }
@@ -7267,14 +7294,14 @@ public class JParqPreparedStatement implements PreparedStatement {
   }
 
   /**
-   * Renders bound values outside quoted regions and SQL comments.
+   * Renders bound values outside quoted regions and SQL comments. The caller
+   * validates the bindings before rendering.
    *
    * @return SQL with positional markers replaced by bound literals
    * @throws SQLException
-   *           if bindings are invalid, incomplete, or cannot be rendered
+   *           if a bound value cannot be rendered
    */
   private String bindParameters() throws SQLException {
-    validateParameterBindings(parameterValues);
     if (parameterCount == 0) {
       return originalSql;
     }
@@ -8026,6 +8053,16 @@ public class JParqPreparedStatement implements PreparedStatement {
   @Override
   public boolean isCloseOnCompletion() {
     return false;
+  }
+
+  /**
+   * Returns the number of dynamic parameter specifications in the SQL. Used by
+   * {@link JParqStatement} to reject marker SQL that a Statement cannot bind.
+   *
+   * @return the marker count of the prepared SQL
+   */
+  int parameterCount() {
+    return parameterCount;
   }
 
   // Unused PreparedStatement-specific methods (meta, etc.)

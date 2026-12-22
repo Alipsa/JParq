@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.sql.BatchUpdateException;
 import java.sql.Date;
 import java.sql.ParameterMetaData;
 import java.sql.PreparedStatement;
@@ -240,11 +241,43 @@ class JParqPreparedStatementParameterTest {
     }
   }
 
+  /**
+   * Classifies an out-of-range parameter index as SQLState 07009 (invalid
+   * descriptor index, ISO/IEC 9075-2 20.4 GR 2 and 20.5 GR 2). Every valid marker
+   * is bound so that the missing-parameter check passes and the out-of-range
+   * check is what rejects the execution.
+   *
+   * @throws SQLException
+   *           if preparing or closing the statement fails
+   */
   @Test
   void parameterIndexOutOfRangeIsRejected() throws SQLException {
-    try (PreparedStatement ps = connection.prepareStatement("SELECT * FROM mtcars WHERE cyl = ?")) {
-      ps.setInt(2, 4);
-      assertThrows(SQLException.class, ps::executeQuery);
+    try (PreparedStatement ps = connection.prepareStatement("SELECT * FROM mtcars WHERE cyl = ? AND gear = ?")) {
+      ps.setInt(1, 4);
+      ps.setInt(2, 5);
+      ps.setInt(3, 6);
+      SQLException failure = assertThrows(SQLException.class, ps::executeQuery);
+      assertEquals("07009", failure.getSQLState());
+      assertTrue(failure.getMessage().contains("Parameter index 3 is out of range"));
+    }
+  }
+
+  /**
+   * Classifies a bound index on a statement without markers as SQLState 07009
+   * (invalid descriptor index, ISO/IEC 9075-2 20.4 GR 2 and 20.5 GR 2): with no
+   * markers, every bound index is above the marker count, so the binding is
+   * rejected instead of ignored by the marker-free fast path.
+   *
+   * @throws SQLException
+   *           if preparing or closing the statement fails
+   */
+  @Test
+  void bindingOnStatementWithoutMarkersIsOutOfRange() throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement("SELECT model FROM mtcars")) {
+      ps.setInt(1, 4);
+      SQLException failure = assertThrows(SQLException.class, ps::executeQuery);
+      assertEquals("07009", failure.getSQLState());
+      assertTrue(failure.getMessage().contains("Parameter index 1 is out of range"));
     }
   }
 
@@ -588,5 +621,61 @@ class JParqPreparedStatementParameterTest {
     });
     assertEquals("42000", failure.getSQLState());
     assertTrue(failure.getMessage().contains("requires a numeric operand"));
+  }
+
+  /**
+   * Classifies a statement whose markers have no bound values at all as SQLState
+   * 07004 (using clause required for dynamic parameters, ISO/IEC 9075-2 20.12 GR
+   * 5): JDBC has no USING clause, so binding nothing matches executing without
+   * one.
+   *
+   * @throws SQLException
+   *           if preparing or closing the statement fails
+   */
+  @Test
+  void unboundParameterRaisesClassifiedException() throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement("SELECT STRING_AGG(model, ?) FROM mtcars")) {
+      SQLException failure = assertThrows(SQLException.class, ps::executeQuery);
+      assertEquals("07004", failure.getSQLState());
+      assertTrue(failure.getMessage().contains("Parameter 1 is not set"));
+    }
+  }
+
+  /**
+   * Classifies partial binding as SQLState 07001 (using clause does not match
+   * dynamic parameter specifications, ISO/IEC 9075-2 20.10 GR 4) and reports the
+   * first marker without a bound value, not always marker 1.
+   *
+   * @throws SQLException
+   *           if preparing or closing the statement fails
+   */
+  @Test
+  void partiallyBoundParameterRaisesClassifiedException() throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement("SELECT model FROM mtcars WHERE cyl = ? AND gear = ?")) {
+      ps.setInt(1, 4);
+      SQLException failure = assertThrows(SQLException.class, ps::executeQuery);
+      assertEquals("07001", failure.getSQLState());
+      assertTrue(failure.getMessage().contains("Parameter 2 is not set"));
+    }
+  }
+
+  /**
+   * Carries the SQLState of an unbound batch parameter through
+   * {@link BatchUpdateException}: the first queued entry has marker 2 unbound, so
+   * the batch fails with SQLState 07001.
+   *
+   * @throws SQLException
+   *           if preparing, queueing or closing the statement fails
+   */
+  @Test
+  void batchEntryWithUnboundParameterCarriesSqlState() throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement("SELECT model FROM mtcars WHERE cyl = ? AND gear = ?")) {
+      ps.setInt(1, 4);
+      ps.addBatch();
+      ps.setInt(2, 5);
+      ps.addBatch();
+      BatchUpdateException failure = assertThrows(BatchUpdateException.class, ps::executeBatch);
+      assertEquals("07001", failure.getSQLState());
+    }
   }
 }

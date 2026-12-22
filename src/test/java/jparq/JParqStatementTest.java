@@ -9,6 +9,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLSyntaxErrorException;
 import java.sql.Statement;
 import java.util.Properties;
 import org.junit.jupiter.api.AfterEach;
@@ -122,6 +123,37 @@ public class JParqStatementTest {
   void testExecute() throws SQLException {
     String sql = "SELECT * FROM test";
     assertTrue(statement.execute(sql));
+  }
+
+  /**
+   * Classifies a dynamic parameter specification in Statement SQL as SQLState
+   * 42000 (syntax error or access rule violation, ISO/IEC 9075-2 20.13 GR 2b for
+   * execute immediate and 22.1 SR 1 with GR 5 for direct statements): a Statement
+   * cannot bind values, so the marker is a syntax error rather than the
+   * unbound-parameter 07004 of a PreparedStatement. execute(String) delegates to
+   * executeQuery(String) and reports the same state.
+   *
+   * @throws SQLException
+   *           if the statement fails in an unexpected way
+   */
+  @Test
+  void testDynamicParameterInStatementIsSyntaxError() throws SQLException {
+    SQLSyntaxErrorException failure = assertThrows(SQLSyntaxErrorException.class,
+        () -> statement.executeQuery("SELECT * FROM test WHERE cyl = ?"));
+    assertEquals("42000", failure.getSQLState());
+    SQLSyntaxErrorException executeFailure = assertThrows(SQLSyntaxErrorException.class,
+        () -> statement.execute("SELECT * FROM test WHERE cyl = ?"));
+    assertEquals("42000", executeFailure.getSQLState());
+    // A marker-shaped character literal is not a parameter specification.
+    try (ResultSet rs = statement.executeQuery("SELECT '?' AS marker FROM test")) {
+      assertTrue(rs.next());
+      assertEquals("?", rs.getString(1));
+    }
+    // A statement without markers still executes.
+    try (ResultSet rs = statement.executeQuery("SELECT COUNT(*) FROM test WHERE cyl = 4")) {
+      assertTrue(rs.next());
+      assertEquals(11, rs.getInt(1));
+    }
   }
 
   @Test

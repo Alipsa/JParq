@@ -4,6 +4,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLSyntaxErrorException;
 import java.sql.SQLWarning;
 import java.sql.Statement;
 import se.alipsa.jparq.engine.QueryCancellation;
@@ -88,7 +89,15 @@ public class JParqStatement implements Statement {
   /**
    * Executes the query by delegating the work to a temporary PreparedStatement.
    * This ensures the query planning logic is centralized in the prepared
-   * statement class.
+   * statement class. A Statement cannot bind values, so SQL with dynamic
+   * parameter specifications is rejected before execution.
+   *
+   * @param sql
+   *          the SQL query
+   * @return the result set of the query
+   * @throws SQLException
+   *           if the SQL contains dynamic parameter specifications (SQLState
+   *           42000) or execution fails
    */
   @SuppressWarnings({
       "PMD.CloseResource", "PMD.AvoidCatchingGenericException", "PMD.EmptyCatchBlock"
@@ -102,6 +111,16 @@ public class JParqStatement implements Statement {
     try (ExecutionScope execution = beginExecution()) {
       try (JParqPreparedStatement pstmt = new JParqPreparedStatement(this, sql)) {
         execution.cancellation().checkCanceled();
+        // A Statement cannot bind values, so a dynamic parameter
+        // specification here is a syntax error rather than the unbound
+        // parameter of a PreparedStatement: ISO/IEC 9075-2 20.13 GR 2b
+        // (execute immediate) and 22.1 SR 1 with GR 5 (direct statements)
+        // raise a syntax error or access rule violation.
+        if (pstmt.parameterCount() > 0) {
+          throw new SQLSyntaxErrorException(
+              "Dynamic parameter specifications are not allowed in a Statement. Use a PreparedStatement: " + sql,
+              "42000");
+        }
         this.currentRs = pstmt.executeQuery();
         return currentRs;
       } catch (SQLException | RuntimeException exception) {
