@@ -22,6 +22,7 @@ import net.sf.jsqlparser.parser.feature.Feature;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.Statement;
+import net.sf.jsqlparser.statement.select.Fetch;
 import net.sf.jsqlparser.statement.select.FromItemVisitorAdapter;
 import net.sf.jsqlparser.statement.select.Join;
 import net.sf.jsqlparser.statement.select.LateralSubSelect;
@@ -372,7 +373,8 @@ public final class JSqlParserSupport {
   }
 
   /**
-   * Reports row-count operands without changing expression traversal order.
+   * Reports row-count operands and the FETCH clause itself without changing
+   * expression traversal order.
    *
    * @param select
    *          the query owning the clauses
@@ -387,6 +389,7 @@ public final class JSqlParserSupport {
       expressions.inspectRowCount(select.getOffset().getOffset(), "OFFSET");
     }
     if (select.getFetch() != null) {
+      expressions.inspectFetch(select.getFetch());
       expressions.inspectRowCount(select.getFetch().getExpression(), "FETCH");
     }
   }
@@ -538,6 +541,18 @@ public final class JSqlParserSupport {
      */
     protected void inspectRowCount(Expression expression, String clause) {
       // Subclasses may collect clause context independently of expression traversal.
+    }
+
+    /**
+     * Inspects a complete FETCH clause, including the options beside the count
+     * expression, so a subclass can reject unsupported options for every visited
+     * query scope.
+     *
+     * @param fetch
+     *          the FETCH clause of the visited query
+     */
+    protected void inspectFetch(Fetch fetch) {
+      // Subclasses may inspect FETCH options independently of count traversal.
     }
 
     /**

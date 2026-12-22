@@ -3,7 +3,6 @@ package jparq;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.net.URISyntaxException;
@@ -12,7 +11,6 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.Connection;
 import java.sql.DriverManager;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
@@ -280,42 +278,59 @@ public class FetchTest {
   }
 
   /**
-   * Verifies an IN-subquery option is rejected when the subquery is first
-   * evaluated: subquery SQL is parsed lazily, so preparation succeeds and
-   * execution raises the 0A000 rejection instead of returning wrong rows (#378).
+   * Verifies the options are rejected at preparation inside subqueries, even when
+   * a data-dependent guard or the pushdown setting would keep the subquery from
+   * ever executing (#378, #641).
    *
+   * @param sql
+   *          a query whose subquery carries an unsupported FETCH option
    * @throws SQLException
    *           if connection setup fails
    */
-  @Test
-  void inSubqueryFetchOptionIsRejectedAtExecution() throws SQLException {
-    String sql = "SELECT carb FROM mtcars WHERE carb IN "
-        + "(SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 2 ROWS WITH TIES)";
-    try (Connection connection = connect(); Statement statement = connection.createStatement()) {
-      SQLFeatureNotSupportedException executed = assertThrows(SQLFeatureNotSupportedException.class,
-          () -> statement.executeQuery(sql));
-      assertEquals("0A000", executed.getSQLState());
-    }
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT carb FROM mtcars WHERE carb IN (SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 2 ROWS WITH TIES)",
+      "SELECT carb FROM mtcars WHERE carb IN "
+          + "(SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 50 PERCENT ROWS ONLY)",
+      "SELECT carb FROM mtcars WHERE EXISTS (SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 2 ROWS WITH TIES)",
+      "SELECT carb FROM mtcars WHERE carb > (SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 2 ROWS WITH TIES)",
+      "SELECT carb FROM mtcars WHERE carb > ALL "
+          + "(SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 2 ROWS WITH TIES)",
+      "SELECT carb FROM mtcars WHERE carb > 100 AND carb IN "
+          + "(SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1 ROWS WITH TIES)",
+      "SELECT carb FROM mtcars WHERE carb > 100 AND EXISTS "
+          + "(SELECT 1 FROM mtcars ORDER BY carb FETCH FIRST 10 PERCENT ROWS ONLY)",
+      "SELECT CASE WHEN carb > 100 THEN "
+          + "(SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1 ROWS WITH TIES) END FROM mtcars",
+      "SELECT (SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 2 ROWS WITH TIES) AS x FROM mtcars LIMIT 1",
+      "SELECT carb FROM mtcars GROUP BY carb "
+          + "HAVING COUNT(*) > (SELECT COUNT(*) FROM mtcars FETCH FIRST 1 ROWS WITH TIES)"
+  })
+  void subqueryFetchOptionsAreRejectedAtPreparation(String sql) throws SQLException {
+    assertRejectedWithZeroA000(sql);
   }
 
   /**
-   * Verifies a select-list subquery option is rejected when its value is read:
-   * scalar subqueries evaluate on getter access, and the access then raises the
-   * 0A000 rejection instead of returning a wrong value (#378).
+   * Verifies the rejection does not depend on predicate pushdown: with the guard
+   * false the subquery would never execute, yet preparation rejects it under both
+   * settings (#378, #641).
    *
+   * @param predicate
+   *          the predicatePushdown connection property value
    * @throws SQLException
    *           if connection setup fails
    */
-  @Test
-  void selectListSubqueryFetchOptionIsRejectedOnValueAccess() throws SQLException {
-    String sql = "SELECT (SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 2 ROWS WITH TIES) AS x "
-        + "FROM mtcars LIMIT 1";
-    try (Connection connection = connect();
-        Statement statement = connection.createStatement();
-        ResultSet rows = statement.executeQuery(sql)) {
-      assertTrue(rows.next(), "the outer row is produced before the scalar value is read");
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void subqueryRejectionDoesNotDependOnPushdown(boolean predicate) throws SQLException {
+    String sql = "SELECT carb FROM mtcars WHERE carb > 100 AND carb IN "
+        + "(SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1 ROWS WITH TIES)";
+    String url = "jdbc:jparq:" + fixtureDir.toAbsolutePath() + "?predicatePushdown=" + predicate;
+    try (Connection connection = DriverManager.getConnection(url)) {
       SQLFeatureNotSupportedException failure = assertThrows(SQLFeatureNotSupportedException.class,
-          () -> rows.getObject(1));
+          () -> connection.prepareStatement(sql));
       assertEquals("0A000", failure.getSQLState());
     }
   }

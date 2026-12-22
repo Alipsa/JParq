@@ -869,6 +869,12 @@ public final class SqlParser {
 
       /** {@inheritDoc} */
       @Override
+      protected void inspectFetch(Fetch fetch) {
+        rejectUnsupportedFetchOptions(fetch);
+      }
+
+      /** {@inheritDoc} */
+      @Override
       public <S> Void visit(TimeKeyExpression keyword, S context) {
         if (preparation != null) {
           preparation.timeDependent = true;
@@ -1853,7 +1859,10 @@ public final class SqlParser {
    * using either option would silently return wrong rows: WITH TIES must retain
    * the peers of the last retained row (7.13 GR 7 d i), where peers are defined
    * in 10.10, and PERCENT must retain the ceiling of the percentage of the result
-   * cardinality (7.13 GR 7 b ii).
+   * cardinality (7.13 GR 7 b ii). Called both when the plan extraction reads the
+   * clause and from the preparation-time expression validation, so nested
+   * subqueries are rejected even when data or pushdown would keep them from ever
+   * executing.
    *
    * @param fetch
    *          the parsed FETCH clause
@@ -1861,11 +1870,11 @@ public final class SqlParser {
    *           carrying SQLState 0A000 for the unsupported option
    */
   private static void rejectUnsupportedFetchOptions(Fetch fetch) {
-    String options = String.join(" ", fetch.getFetchParameters()).toUpperCase(Locale.ROOT);
-    if (options.contains("WITH TIES")) {
+    List<String> parameters = fetch.getFetchParameters();
+    if (parameters.stream().anyMatch("WITH TIES"::equalsIgnoreCase)) {
       throw SqlExceptions.unsupportedFeature("FETCH option WITH TIES is not supported; use ROWS ONLY");
     }
-    if (options.contains("PERCENT")) {
+    if (parameters.stream().anyMatch("PERCENT"::equalsIgnoreCase)) {
       throw SqlExceptions.unsupportedFeature("FETCH option PERCENT is not supported; use ROWS ONLY");
     }
   }

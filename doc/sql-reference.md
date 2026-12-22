@@ -75,7 +75,7 @@ SQLState `42000`; use a derived table or CTE to expose their computed values as 
 - MySQL-style `LIMIT offset, count` is rejected with SQLState `0A000`; use `OFFSET` and `LIMIT`.
 - The `WITH TIES` and `PERCENT` options of the `FETCH` clause are not yet implemented and are
   rejected with SQLState `0A000` instead of returning wrong rows
-  ([#378](https://github.com/Alipsa/JParq/issues/378)); only `ROWS ONLY` is supported.
+  ([#378](https://github.com/Alipsa/JParq/issues/378)); only `{ROW | ROWS} ONLY` is supported.
 
 Row counts accept non-negative integer literals and bound JDBC parameters up to `2147483647`.
 
