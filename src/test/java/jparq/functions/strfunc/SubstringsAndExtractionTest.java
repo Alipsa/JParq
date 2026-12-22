@@ -81,11 +81,38 @@ class SubstringsAndExtractionTest {
   }
 
   /**
-   * Classifies numeric text that fails to parse as SQLState 22018, matching the
-   * CAST rules for both SUBSTRING and OVERLAY (#491). This pins the behavior #663
-   * asks for: under 6.30 SR 3 and 6.27 SR 4 a character-string operand is itself
-   * a syntax-rule violation, so the expected state flips to 42000 when #667
-   * rejects text operands.
+   * Covers the FunctionSupport call sites of the position and length converter
+   * outside SUBSTRING and OVERLAY: LOCATE (start), LPAD and RPAD (length), INSERT
+   * (start and length) and CHAR (code) share {@code NumericFunctions.toInteger},
+   * so their operands are classified the same way (#491). On main a single-field
+   * INTERVAL worked silently in CHAR, LPAD, RPAD and SPACE through the removed
+   * toString() fallback, and non-numeric operands of LOCATE and INSERT failed
+   * with an unclassified null state; all now raise 42000.
+   */
+  @Test
+  void nonNumericOperandIsSyntaxErrorInOtherCharacterFunctions() {
+    String url = StringFunctionTestSupport.jdbcUrl();
+    SqlFailureAssertions.assertQueryFailsWith(url, "SELECT CHAR(INTERVAL '65' DAY)", "42000",
+        "INTERVAL is not a numeric operand");
+    SqlFailureAssertions.assertQueryFailsWith(url, "SELECT LPAD('a', INTERVAL '3' DAY, 'x')", "42000",
+        "INTERVAL is not a numeric operand");
+    SqlFailureAssertions.assertQueryFailsWith(url, "SELECT RPAD('a', INTERVAL '3' DAY, 'x')", "42000",
+        "INTERVAL is not a numeric operand");
+    SqlFailureAssertions.assertQueryFailsWith(url, "SELECT SPACE(INTERVAL '3' DAY)", "42000",
+        "INTERVAL is not a numeric operand");
+    SqlFailureAssertions.assertQueryFailsWith(url, "SELECT INSERT('abc', TRUE, 1, 'x')", "42000",
+        "BOOLEAN is not a numeric operand");
+    SqlFailureAssertions.assertQueryFailsWith(url, "SELECT LOCATE('b', 'abc', TRUE)", "42000",
+        "BOOLEAN is not a numeric operand");
+  }
+
+  /**
+   * Classifies numeric text that fails to parse as SQLState 22018 for both
+   * SUBSTRING and OVERLAY, as CAST does (#491); out-of-range text is a separate
+   * question, it wraps here as it does on main (#744). This pins the behavior
+   * #663 asks for: under 6.30 SR 3 and 6.27 SR 4 a character-string operand is
+   * itself a syntax-rule violation, so the expected state flips to 42000 when
+   * #667 rejects text operands.
    */
   @Test
   void unparsableTextPositionOperandIsCastError() {
@@ -144,7 +171,10 @@ class SubstringsAndExtractionTest {
    * Confirms the 42000 classification survives query wrappers: it is raised by
    * SqlExceptions.syntaxFailure, a different factory than the 22018 cast failure,
    * so projection, WHERE, scalar subquery, derived table, CTE, aggregate, window
-   * ordering, UNION and VALUES each have to keep the state on their own (#491).
+   * ordering, UNION, VALUES, LATERAL, recursive CTE, INTERSECT, EXCEPT, DISTINCT,
+   * a grouped aggregate and an ARRAY element each have to keep the state on their
+   * own (#491). The empty-input aggregate case is not covered yet: it returns
+   * NULL instead of failing, which #745 tracks.
    */
   @Test
   void syntaxErrorPropagatesThroughQueryContexts() {
@@ -155,7 +185,14 @@ class SubstringsAndExtractionTest {
         "WITH c AS (SELECT SUBSTRING('abc' FROM TRUE) AS x) SELECT * FROM c",
         "SELECT COUNT(SUBSTRING('abc' FROM TRUE)) FROM mtcars",
         "SELECT ROW_NUMBER() OVER (ORDER BY SUBSTRING('abc' FROM TRUE)) FROM mtcars",
-        "SELECT SUBSTRING('abc' FROM TRUE) UNION SELECT 'x'", "VALUES (SUBSTRING('abc' FROM TRUE))"
+        "SELECT SUBSTRING('abc' FROM TRUE) UNION SELECT 'x'", "VALUES (SUBSTRING('abc' FROM TRUE))",
+        "SELECT x FROM (VALUES (1)) v(x) CROSS JOIN LATERAL (SELECT SUBSTRING('abc' FROM TRUE) AS y) l",
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE SUBSTRING('abc' FROM TRUE) = 'x') "
+            + "SELECT * FROM r",
+        "SELECT SUBSTRING('abc' FROM TRUE) INTERSECT SELECT 'x'", "SELECT SUBSTRING('abc' FROM TRUE) EXCEPT SELECT 'x'",
+        "SELECT DISTINCT SUBSTRING('abc' FROM TRUE)",
+        "SELECT cyl, MAX(SUBSTRING(model FROM TRUE)) FROM mtcars GROUP BY cyl",
+        "SELECT ARRAY[SUBSTRING('abc' FROM TRUE)]"
     };
     for (String query : queries) {
       SqlFailureAssertions.assertQueryFailsWith(url, query, "42000", "is not a numeric operand");

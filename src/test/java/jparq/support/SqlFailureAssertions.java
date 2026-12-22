@@ -48,7 +48,7 @@ public final class SqlFailureAssertions {
       }
     });
     assertEquals(expectedState, failure.getSQLState(), "SQLState for: " + query);
-    assertTrue(failure.getMessage().contains(expectedMessagePart),
-        "Message for '" + query + "' was: " + failure.getMessage());
+    String message = String.valueOf(failure.getMessage());
+    assertTrue(message.contains(expectedMessagePart), "Message for '" + query + "' was: " + message);
   }
 }
