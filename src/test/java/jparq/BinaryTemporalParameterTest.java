@@ -5,8 +5,10 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.sql.Date;
+import java.sql.PreparedStatement;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.util.ArrayList;
 import java.util.List;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
@@ -219,6 +221,79 @@ class BinaryTemporalParameterTest {
           }
         }
       }
+    }
+  }
+
+  /**
+   * Keeps mixed-field temporal bindings executable. JParq renders a bound value
+   * as a literal of its Java type and does not derive a declared type for the
+   * parameter yet (#751), so binding a DATE against a TIMESTAMP column compares
+   * DATE with TIMESTAMP. Until #751 lands, the mixed-field datetime rejection
+   * (#375) does not apply to executions with bound parameters and the pre-#375
+   * promotion rules decide the row set, which can differ from the standard's
+   * CAST-to-derived-type result (20.6 GR 5 a xxi, 20.10 GR 6 c ii); the target
+   * SQL type of {@code setObject} is likewise ignored until #751.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if a query fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void mixedFieldParametersStayExecutable(boolean predicate, boolean projection) throws Exception {
+    try (var connection = connection(predicate, projection)) {
+      try (var statement = connection.prepareStatement("SELECT id FROM typed WHERE ts >= ?")) {
+        statement.setDate(1, Date.valueOf("2024-01-01"));
+        assertEquals(List.of(1, 2), readIds(statement), "setDate against TIMESTAMP");
+      }
+      try (var statement = connection.prepareStatement("SELECT id FROM typed WHERE ts >= ?")) {
+        statement.setObject(1, java.time.LocalDate.of(2024, 1, 1));
+        assertEquals(List.of(1, 2), readIds(statement), "setObject LocalDate against TIMESTAMP");
+      }
+      try (var statement = connection.prepareStatement("SELECT id FROM typed WHERE d >= ?")) {
+        statement.setTimestamp(1, Timestamp.valueOf("2024-01-02 10:00:00"));
+        assertEquals(List.of(), readIds(statement), "setTimestamp against DATE");
+      }
+      try (var statement = connection.prepareStatement("SELECT id FROM typed WHERE d >= ?")) {
+        statement.setObject(1, java.time.LocalDateTime.of(2024, 1, 2, 0, 0), java.sql.Types.DATE);
+        assertEquals(List.of(), readIds(statement), "setObject LocalDateTime as DATE against DATE");
+      }
+      try (var statement = connection.prepareStatement("SELECT id FROM typed WHERE t >= ?")) {
+        statement.setTimestamp(1, Timestamp.valueOf("2024-01-01 10:20:30"));
+        assertEquals(List.of(), readIds(statement), "setTimestamp against TIME");
+      }
+      try (var statement = connection.prepareStatement("SELECT d - ? FROM typed WHERE id = 2")) {
+        statement.setTimestamp(1, Timestamp.valueOf("2024-01-02 10:30:00"));
+        try (var result = statement.executeQuery()) {
+          assertTrue(result.next());
+          assertNotNull(result.getObject(1));
+          assertFalse(result.next());
+        }
+      }
+    }
+  }
+
+  /**
+   * Executes the prepared statement and collects the ids of the result rows.
+   *
+   * @param statement
+   *          prepared statement with one bound parameter
+   * @return matching row ids in scan order
+   * @throws Exception
+   *           if the query fails
+   */
+  private static List<Integer> readIds(PreparedStatement statement) throws Exception {
+    try (var result = statement.executeQuery()) {
+      List<Integer> ids = new ArrayList<>();
+      while (result.next()) {
+        ids.add(result.getInt(1));
+      }
+      return ids;
     }
   }
 

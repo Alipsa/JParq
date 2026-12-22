@@ -56,7 +56,9 @@ public final class SqlComparisons {
    *           if binary and nonbinary values, a number and an interval, or
    *           datetime values with different primary datetime fields are
    *           compared; the cause carries SQLState 42000; implicit
-   *           interval-to-text conversion also carries SQLState 42000
+   *           interval-to-text conversion also carries SQLState 42000. The
+   *           mixed-field datetime rejection does not apply while
+   *           {@link BoundParameters#active()} is true (#751)
    */
   public static int typedCompare(Object l, Object r) {
     if (l instanceof Number ln && r instanceof Number rn) {
@@ -86,7 +88,8 @@ public final class SqlComparisons {
           .compareTo(right.withOffsetSameInstant(ZoneOffset.UTC).toLocalTime());
     }
     DateTimeFields leftFields = datetimeFields(l);
-    if (leftFields != null && leftFields != datetimeFields(r)) {
+    DateTimeFields rightFields = datetimeFields(r);
+    if (leftFields != null && rightFields != null && leftFields != rightFields && !BoundParameters.active()) {
       throw syntaxFailure("Cannot compare " + JdbcTypeMapper.sqlTypeName(l) + " with " + JdbcTypeMapper.sqlTypeName(r)
           + "; datetime values are comparable only when they have the same fields");
     }

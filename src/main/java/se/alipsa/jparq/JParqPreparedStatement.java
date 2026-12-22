@@ -652,6 +652,13 @@ public class JParqPreparedStatement implements PreparedStatement {
     // so a value bound to a statement without markers is rejected instead of
     // ignored.
     validateParameterBindings(parameterValues);
+    if (hasParameters) {
+      // Bound values are rendered as literals of their Java type and JParq
+      // does not derive a parameter type yet (#751), so this execution keeps
+      // the pre-#375 promotion rules for bound temporal values instead of
+      // rejecting mixed-field operands (#375).
+      cancellation.markBoundParameters();
+    }
     // Rebuild plans that depend on bound parameters or the execution's datetime.
     // Moving all materialization out of preparation is tracked in #407.
     if (hasParameters || deferredTimePlanning) {

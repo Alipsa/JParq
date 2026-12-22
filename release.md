@@ -5,8 +5,9 @@
 - **Behavior change:** Reject comparisons and subtraction between datetime values with different primary
   datetime fields with SQLState `42000` instead of implicitly converting one side. `DATE` paired with `TIME`
   or `TIMESTAMP`, and `TIME` paired with `TIMESTAMP`, now raise `SQLSyntaxErrorException` in either operand
-  order, including predicates, `CASE`, `NULLIF`, `IN`/`BETWEEN`, and nested queries (#375). Same-field
-  comparisons, explicit casts that align fields, and TIMESTAMP/`TIMESTAMP WITH TIME ZONE` promotion keep
+  order, including predicates, `CASE`, `NULLIF`, `IN`/`BETWEEN`, and nested queries (#375). Executions with
+  bound JDBC parameters keep the previous promotion rules until parameter types are derived (#751).
+  Same-field comparisons, explicit casts that align fields, and TIMESTAMP/`TIMESTAMP WITH TIME ZONE` promotion keep
   working. Per ISO/IEC 9075-2:2011, 4.6.2, items of datetime type are comparable only if they have the same
   primary datetime fields.
 

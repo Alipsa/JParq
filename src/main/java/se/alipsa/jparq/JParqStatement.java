@@ -7,6 +7,7 @@ import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLSyntaxErrorException;
 import java.sql.SQLWarning;
 import java.sql.Statement;
+import se.alipsa.jparq.engine.BoundParameters;
 import se.alipsa.jparq.engine.QueryCancellation;
 import se.alipsa.jparq.engine.function.StatementTime;
 
@@ -167,6 +168,7 @@ public class JParqStatement implements Statement {
   final class ExecutionScope implements AutoCloseable {
     private final QueryCancellation cancellation;
     private final StatementTime.Scope timeScope;
+    private final BoundParameters.Scope boundScope;
 
     /**
      * Captures the shared execution state.
@@ -177,6 +179,7 @@ public class JParqStatement implements Statement {
     private ExecutionScope(QueryCancellation cancellation) {
       this.cancellation = cancellation;
       timeScope = cancellation.statementTime().open();
+      boundScope = BoundParameters.openFor(cancellation);
     }
 
     /**
@@ -190,6 +193,7 @@ public class JParqStatement implements Statement {
 
     @Override
     public void close() {
+      boundScope.close();
       timeScope.close();
       synchronized (JParqStatement.this) {
         executionDepth--;

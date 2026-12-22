@@ -24,6 +24,7 @@ public final class QueryCancellation {
   private static final String CANCELED_MESSAGE = "Statement was canceled";
   private final Set<RecordReader> readers = new HashSet<>();
   private volatile boolean canceled;
+  private volatile boolean boundParameters;
   private final StatementTime statementTime = new StatementTime();
 
   /**
@@ -33,6 +34,27 @@ public final class QueryCancellation {
    */
   public StatementTime statementTime() {
     return statementTime;
+  }
+
+  /**
+   * Returns whether this execution renders JDBC bound parameters as literals of
+   * their Java types.
+   *
+   * @return whether bound parameters are part of this execution
+   */
+  public boolean boundParameters() {
+    return boundParameters;
+  }
+
+  /**
+   * Marks this execution as evaluating JDBC bound parameters. JParq does not
+   * derive a declared type for a bound parameter yet (#751), so the execution
+   * keeps the pre-#375 promotion rules for mixed-field datetime operands instead
+   * of rejecting them (#375). The mark must be set before the execution and its
+   * result sets open their thread-local scopes.
+   */
+  public void markBoundParameters() {
+    boundParameters = true;
   }
 
   /**

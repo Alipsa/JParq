@@ -153,6 +153,31 @@ class MixedDatetimeComparisonTest {
   }
 
   /**
+   * Keeps datetime operands paired with non-datetime values executable: the
+   * mixed-field rejection applies only when both operands are datetime values
+   * (ISO/IEC 9075-2:2011, 4.6.2), in either operand order. Character, numeric,
+   * boolean, and interval operands keep the engine's existing comparison rules.
+   *
+   * @throws Exception
+   *           if opening the connection fails
+   */
+  @Test
+  void nonDatetimeOperandsAreNotRejected() throws Exception {
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      assertCount(statement, "SELECT COUNT(*) FROM mixed WHERE ts > CAST('2024-01-01' AS VARCHAR(30))", 1);
+      assertCount(statement, "SELECT COUNT(*) FROM mixed WHERE CAST('2024-01-01' AS VARCHAR(30)) < ts", 1);
+      assertCount(statement, "SELECT COUNT(*) FROM mixed WHERE t > CAST('10:00:00' AS VARCHAR(8))", 1);
+      assertCount(statement, "SELECT COUNT(*) FROM mixed WHERE d > 5", 0);
+      assertCount(statement, "SELECT COUNT(*) FROM mixed WHERE 5 < d", 0);
+      assertCount(statement, "SELECT COUNT(*) FROM mixed WHERE d > INTERVAL '1' DAY", 1);
+      assertCount(statement, "SELECT COUNT(*) FROM mixed WHERE INTERVAL '1' DAY < d", 1);
+      assertCount(statement, "SELECT COUNT(*) FROM mixed WHERE d = TRUE", 0);
+      assertCount(statement, "SELECT COUNT(*) FROM mixed WHERE TRUE = d", 0);
+    }
+  }
+
+  /**
    * Executes a single-column query and asserts the first column value.
    *
    * @param statement

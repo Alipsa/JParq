@@ -39,6 +39,7 @@ import net.sf.jsqlparser.schema.Table;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericRecord;
 import se.alipsa.jparq.engine.AvroCoercions;
+import se.alipsa.jparq.engine.BoundParameters;
 import se.alipsa.jparq.engine.ColumnMappingProvider;
 import se.alipsa.jparq.engine.ColumnMappingUtil;
 import se.alipsa.jparq.engine.ColumnsUsed;
@@ -620,7 +621,8 @@ public class JParqResultSet extends ResultSetAdapter {
   @Override
   public boolean next() throws SQLException {
     StatementTime.Scope timeScope = cancellation == null ? null : cancellation.statementTime().open();
-    try (timeScope) {
+    BoundParameters.Scope boundScope = BoundParameters.openFor(cancellation);
+    try (timeScope; boundScope) {
       return nextRow();
     }
   }
@@ -826,7 +828,8 @@ public class JParqResultSet extends ResultSetAdapter {
    */
   private Object value(int idx, BiFunction<Object, Schema, Object> decoder) throws SQLException {
     StatementTime.Scope timeScope = cancellation == null ? null : cancellation.statementTime().open();
-    try (timeScope) {
+    BoundParameters.Scope boundScope = BoundParameters.openFor(cancellation);
+    try (timeScope; boundScope) {
       Object value = readValue(idx, decoder);
       if (value instanceof TemporalInterval interval) {
         Optional<Schema> cached = intervalOutputSchemas.get(idx);
@@ -1977,7 +1980,8 @@ public class JParqResultSet extends ResultSetAdapter {
   @Override
   public Time getTime(int columnIndex) throws SQLException {
     StatementTime.Scope timeScope = cancellation == null ? null : cancellation.statementTime().open();
-    try (timeScope) {
+    BoundParameters.Scope boundScope = BoundParameters.openFor(cancellation);
+    try (timeScope; boundScope) {
       return convertTime(value(columnIndex), columnIndex);
     }
   }
@@ -2022,7 +2026,8 @@ public class JParqResultSet extends ResultSetAdapter {
   @Override
   public Time getTime(int columnIndex, Calendar cal) throws SQLException {
     StatementTime.Scope timeScope = cancellation == null ? null : cancellation.statementTime().open();
-    try (timeScope) {
+    BoundParameters.Scope boundScope = BoundParameters.openFor(cancellation);
+    try (timeScope; boundScope) {
       Object v = value(columnIndex);
       if (v == null) {
         return null;
@@ -2322,7 +2327,8 @@ public class JParqResultSet extends ResultSetAdapter {
       return type.cast(getArray(columnIndex));
     }
     StatementTime.Scope timeScope = cancellation == null ? null : cancellation.statementTime().open();
-    try (timeScope) {
+    BoundParameters.Scope boundScope = BoundParameters.openFor(cancellation);
+    try (timeScope; boundScope) {
       return JdbcConversions.convert(getObject(columnIndex), type);
     }
   }
