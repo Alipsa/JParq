@@ -262,6 +262,25 @@ class JParqPreparedStatementParameterTest {
     }
   }
 
+  /**
+   * Classifies a bound index on a statement without markers as SQLState 07009
+   * (invalid descriptor index, ISO/IEC 9075-2 20.4 GR 2 and 20.5 GR 2): with no
+   * markers, every bound index is above the marker count, so the binding is
+   * rejected instead of ignored by the marker-free fast path.
+   *
+   * @throws SQLException
+   *           if preparing or closing the statement fails
+   */
+  @Test
+  void bindingOnStatementWithoutMarkersIsOutOfRange() throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement("SELECT model FROM mtcars")) {
+      ps.setInt(1, 4);
+      SQLException failure = assertThrows(SQLException.class, ps::executeQuery);
+      assertEquals("07009", failure.getSQLState());
+      assertTrue(failure.getMessage().contains("Parameter index 1 is out of range"));
+    }
+  }
+
   @Test
   void handlesEscapedQuotesInSqlString() throws SQLException {
     try (PreparedStatement ps = connection
