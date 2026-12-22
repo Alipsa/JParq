@@ -49,6 +49,7 @@ import net.sf.jsqlparser.expression.TimeValue;
 import net.sf.jsqlparser.expression.TimestampValue;
 import net.sf.jsqlparser.statement.create.table.ColDataType;
 import se.alipsa.jparq.engine.BooleanCasts;
+import se.alipsa.jparq.engine.BoundParameters;
 import se.alipsa.jparq.engine.DecimalCasts;
 import se.alipsa.jparq.engine.IntervalCasts;
 import se.alipsa.jparq.engine.IntervalExpressionTypes;
@@ -727,7 +728,10 @@ public final class DateTimeFunctions {
    * @return the signed day count as a {@link Long} for two DATE values, an
    *         internal interval for other temporal differences, the result of an
    *         interval offset, or {@code null} if not a supported temporal
-   *         subtraction, including TIME paired with DATE or TIMESTAMP; internal
+   *         subtraction, including datetime values with different primary
+   *         datetime fields such as DATE paired with TIMESTAMP or TIME paired
+   *         with either, except while {@link BoundParameters#active()} is true,
+   *         where bound values keep the pre-#375 promotion rules (#751); internal
    *         differences support comparison, extraction, and JDBC interval values
    * @throws IllegalArgumentException
    *           carrying SQLState 42000 for incompatible interval families
@@ -750,15 +754,13 @@ public final class DateTimeFunctions {
     if (isTemporal(left) && isTemporal(right)) {
       TemporalAccessor start = toTemporalAccessor(right);
       TemporalAccessor end = toTemporalAccessor(left);
-      if ((start instanceof LocalTime) != (end instanceof LocalTime)) {
+      if (start == null || end == null || (start.getClass() != end.getClass() && !BoundParameters.active())) {
         return null;
       }
       if (start instanceof LocalDate startDate && end instanceof LocalDate endDate) {
         return ChronoUnit.DAYS.between(startDate, endDate);
       }
-      if (start != null && end != null) {
-        return TemporalInterval.between(start, end);
-      }
+      return TemporalInterval.between(start, end);
     }
     return null;
   }

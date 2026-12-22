@@ -7,7 +7,7 @@ import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
-import java.sql.Timestamp;
+import java.sql.SQLSyntaxErrorException;
 import java.sql.Types;
 import java.util.List;
 import java.util.stream.Stream;
@@ -33,15 +33,16 @@ class WindowAggregateRegressionTest {
   Path directory;
 
   /**
-   * Keeps mixed datetime operands executable both directly and after
-   * materialization. Common DATE/TIMESTAMP promotion is tracked in #431; this
-   * regression checks safe metadata access and values without requiring the
-   * current value-dependent metadata types.
+   * Rejects mixed DATE/TIMESTAMP operands inside a window aggregate: MIN and MAX
+   * compare the CASE results, and items of datetime type are comparable only if
+   * they have the same fields (ISO/IEC 9075-2:2011, 4.6.2). Casting the CASE
+   * branches to a common type, or promoting DATE to TIMESTAMP, is tracked in
+   * #431.
    *
    * @param function
    *          MIN or MAX
    * @throws SQLException
-   *           if execution or metadata access fails
+   *           if execution fails
    */
   @ParameterizedTest
   @ValueSource(strings = {
@@ -56,20 +57,9 @@ class WindowAggregateRegressionTest {
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
         var statement = connection.createStatement()) {
       for (boolean derived : List.of(false, true)) {
-        try (var result = statement.executeQuery(derived ? "SELECT v FROM (" + query + ") d" : query)) {
-          var metadata = result.getMetaData();
-          assertDoesNotThrow(() -> metadata.getColumnType(1));
-          assertNotNull(metadata.getColumnClassName(1));
-          assertDoesNotThrow(() -> metadata.getPrecision(1));
-          assertDoesNotThrow(() -> metadata.getScale(1));
-          int rows = 0;
-          while (result.next()) {
-            assertEquals(Timestamp.valueOf("MAX".equals(function) ? "2020-01-01 10:00:00" : "2020-01-01 00:00:00"),
-                result.getTimestamp(1));
-            rows++;
-          }
-          assertEquals(2, rows);
-        }
+        String sql = derived ? "SELECT v FROM (" + query + ") d" : query;
+        var failure = assertThrows(SQLSyntaxErrorException.class, () -> statement.executeQuery(sql), sql);
+        assertEquals("42000", failure.getSQLState(), sql);
       }
     }
   }
