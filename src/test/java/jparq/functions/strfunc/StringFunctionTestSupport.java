@@ -12,15 +12,31 @@ final class StringFunctionTestSupport {
   private StringFunctionTestSupport() {
   }
 
+  /**
+   * Creates a {@link JParqSql} over the mtcars test dataset.
+   *
+   * @return a new SQL facade for the dataset directory
+   */
   static JParqSql createSql() {
+    return new JParqSql(jdbcUrl());
+  }
+
+  /**
+   * Returns the JDBC URL of the directory holding the mtcars test dataset, for
+   * tests that need a plain {@link java.sql.Connection} because they assert the
+   * SQLState of a failed query, which {@link JParqSql} wraps in a
+   * RuntimeException.
+   *
+   * @return the jdbc:jparq URL of the dataset directory
+   */
+  static String jdbcUrl() {
     try {
       URL mtcarsUrl = StringFunctionTestSupport.class.getResource("/mtcars.parquet");
       if (mtcarsUrl == null) {
         throw new IllegalStateException("mtcars.parquet must be on the test classpath");
       }
       Path mtcarsPath = Paths.get(mtcarsUrl.toURI());
-      Path dir = mtcarsPath.getParent();
-      return new JParqSql("jdbc:jparq:" + dir.toAbsolutePath());
+      return "jdbc:jparq:" + mtcarsPath.getParent().toAbsolutePath();
     } catch (URISyntaxException e) {
       throw new IllegalStateException("Failed to locate mtcars dataset", e);
     }
