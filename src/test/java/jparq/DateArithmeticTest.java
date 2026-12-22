@@ -189,6 +189,45 @@ class DateArithmeticTest {
   }
 
   /**
+   * Classifies subtraction between datetime values with different primary
+   * datetime fields as unsupported arithmetic. Items of datetime type are
+   * comparable only if they have the same fields (ISO/IEC 9075-2:2011 4.6.2), and
+   * the 6.31 grammar offers no datetime difference at all, so DATE paired with
+   * TIMESTAMP has no supported result.
+   *
+   * @param expression
+   *          mixed-field subtraction to execute
+   * @throws Exception
+   *           if opening the connection fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "DATE '2024-01-02' - TIMESTAMP '2024-01-01 12:00:00'", "TIMESTAMP '2024-01-02 12:00:00' - DATE '2024-01-01'",
+      "d - ts1", "ts1 - d"
+  })
+  void mixedFieldDifferencesRaiseSyntaxErrors(String expression) throws Exception {
+    String projection = "SELECT " + expression + " AS x FROM small WHERE id = 0";
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      for (String sql : List.of("SELECT " + expression + " FROM small", projection,
+          "SELECT * FROM (" + projection + ") t", "WITH t AS (" + projection + ") SELECT * FROM t",
+          "SELECT id FROM small WHERE " + expression + " > INTERVAL '1' HOUR")) {
+        var failure = assertThrows(SQLSyntaxErrorException.class, () -> {
+          try (var result = statement.executeQuery(sql)) {
+            result.next();
+            result.getObject(1);
+          }
+        }, sql);
+        assertEquals("42000", failure.getSQLState(), sql);
+        assertTrue(failure.getMessage().contains("Unsupported temporal arithmetic - between"), failure::getMessage);
+        assertTrue(failure.getMessage().contains("DATE"), failure::getMessage);
+        assertTrue(failure.getMessage().contains("TIMESTAMP"), failure::getMessage);
+        assertFalse(failure.getMessage().contains("java.time"), failure::getMessage);
+      }
+    }
+  }
+
+  /**
    * Preserves non-DATE temporal differences as interval values across JDBC and
    * materialization boundaries, including nested UNNEST arrays.
    *
@@ -200,9 +239,8 @@ class DateArithmeticTest {
   @ParameterizedTest
   @ValueSource(strings = {
       "CAST('2024-01-02 00:00:00' AS TIMESTAMP) - CAST('2024-01-01 00:00:00' AS TIMESTAMP)",
-      "TIME '12:00:00' - TIME '10:00:00'", "DATE '2024-01-02' - TIMESTAMP '2024-01-01 12:00:00'",
-      "TIMESTAMP '2024-01-02 12:00:00' - DATE '2024-01-01'", "CURRENT_TIMESTAMP - CURRENT_TIMESTAMP",
-      "CURRENT_TIME - CURRENT_TIME", "-(TIMESTAMP '2024-01-02 00:00:00' - TIMESTAMP '2024-01-01 00:00:00')",
+      "TIME '12:00:00' - TIME '10:00:00'", "CURRENT_TIMESTAMP - CURRENT_TIMESTAMP", "CURRENT_TIME - CURRENT_TIME",
+      "-(TIMESTAMP '2024-01-02 00:00:00' - TIMESTAMP '2024-01-01 00:00:00')",
       "INTERVAL '1' HOUR + (TIMESTAMP '2024-01-02 00:00:00' - TIMESTAMP '2024-01-01 00:00:00')",
       "ARRAY[TIMESTAMP '2024-01-02 00:00:00' - TIMESTAMP '2024-01-01 00:00:00']", "INTERVAL '1' DAY",
       "INTERVAL '1' DAY - INTERVAL '1' HOUR", "INTERVAL '1' DAY + INTERVAL '1' HOUR", "INTERVAL '14' MONTH"

@@ -2,6 +2,14 @@
 
 ### 1.4.0
 
+- **Behavior change:** Reject comparisons and subtraction between datetime values with different primary
+  datetime fields with SQLState `42000` instead of implicitly converting one side. `DATE` paired with `TIME`
+  or `TIMESTAMP`, and `TIME` paired with `TIMESTAMP`, now raise `SQLSyntaxErrorException` in either operand
+  order, including predicates, `CASE`, `NULLIF`, `IN`/`BETWEEN`, and nested queries (#375). Same-field
+  comparisons, explicit casts that align fields, and TIMESTAMP/`TIMESTAMP WITH TIME ZONE` promotion keep
+  working. Per ISO/IEC 9075-2:2011, 4.6.2, items of datetime type are comparable only if they have the same
+  primary datetime fields.
+
 - **Behavior change:** Comparisons between numeric values and `INTERVAL` values now raise SQLState `42000`,
   including comparison operators, `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`, and join conditions. Previously,
   single-field interval literals could be silently read as numbers, such as treating `INTERVAL '6' DAY` as `6`.
