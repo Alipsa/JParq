@@ -242,8 +242,8 @@ public class FetchTest {
   }
 
   /**
-   * Verifies both options are rejected on the trailing FETCH of a set operation
-   * (#378).
+   * Verifies both options are rejected on the trailing FETCH of a set operation,
+   * on a parenthesized branch, and on a set with a VALUES branch (#378).
    *
    * @param sql
    *          the set-operation query to execute
@@ -253,15 +253,18 @@ public class FetchTest {
   @ParameterizedTest
   @ValueSource(strings = {
       "SELECT carb FROM mtcars UNION ALL SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 2 ROWS WITH TIES",
-      "SELECT carb FROM mtcars UNION ALL SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 50 PERCENT ROWS ONLY"
+      "SELECT carb FROM mtcars UNION ALL SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 50 PERCENT ROWS ONLY",
+      "(SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1 ROWS WITH TIES) UNION ALL SELECT carb FROM mtcars",
+      "SELECT 1 UNION ALL VALUES (2),(3) FETCH FIRST 1 ROWS WITH TIES"
   })
   void setOperationFetchOptionsAreRejected(String sql) throws SQLException {
     assertRejectedWithZeroA000(sql);
   }
 
   /**
-   * Verifies both options are rejected in derived tables and CTEs, whose FETCH
-   * clauses are parsed during preparation and reach the same extraction (#378).
+   * Verifies both options are rejected in derived tables, CTEs (including
+   * recursive CTEs) and LATERAL subqueries, whose FETCH clauses are parsed during
+   * preparation and reach the same extraction (#378).
    *
    * @param sql
    *          the nested query to execute
@@ -271,7 +274,11 @@ public class FetchTest {
   @ParameterizedTest
   @ValueSource(strings = {
       "SELECT * FROM (SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1 ROWS WITH TIES) t",
-      "WITH c AS (SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 10 PERCENT ROWS ONLY) SELECT * FROM c"
+      "WITH c AS (SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 10 PERCENT ROWS ONLY) SELECT * FROM c",
+      "SELECT m.carb FROM mtcars m, LATERAL (SELECT carb AS c FROM mtcars x "
+          + "WHERE x.carb = m.carb ORDER BY carb FETCH FIRST 1 ROWS WITH TIES) l",
+      "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) "
+          + "SELECT n FROM r ORDER BY n FETCH FIRST 1 ROWS WITH TIES"
   })
   void nestedFetchOptionsAreRejected(String sql) throws SQLException {
     assertRejectedWithZeroA000(sql);
@@ -307,6 +314,49 @@ public class FetchTest {
           + "HAVING COUNT(*) > (SELECT COUNT(*) FROM mtcars FETCH FIRST 1 ROWS WITH TIES)"
   })
   void subqueryFetchOptionsAreRejectedAtPreparation(String sql) throws SQLException {
+    assertRejectedWithZeroA000(sql);
+  }
+
+  /**
+   * Verifies both options are rejected in query shapes that change how the row
+   * limit interacts with the result: DISTINCT, window functions, LIMIT combined
+   * with FETCH, and OFFSET with FETCH NEXT (#378).
+   *
+   * @param sql
+   *          the query to execute
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT DISTINCT carb FROM mtcars ORDER BY carb FETCH FIRST 1 ROWS WITH TIES",
+      "SELECT carb, ROW_NUMBER() OVER (ORDER BY carb) FROM mtcars ORDER BY carb FETCH FIRST 1 ROWS WITH TIES",
+      "SELECT carb FROM mtcars ORDER BY carb LIMIT 5 FETCH FIRST 1 ROWS WITH TIES",
+      "SELECT carb FROM mtcars ORDER BY carb OFFSET 1 ROWS FETCH NEXT 1 ROWS WITH TIES"
+  })
+  void fetchOptionsAcrossQueryShapesAreRejected(String sql) throws SQLException {
+    assertRejectedWithZeroA000(sql);
+  }
+
+  /**
+   * Verifies both options are rejected on VALUES queries, top-level and nested in
+   * an IN subquery or a CTE, whose row-limit clauses the expression validation
+   * now inspects like every other query scope (#378; the ROWS ONLY gap for
+   * top-level VALUES remains tracked in #754).
+   *
+   * @param sql
+   *          the VALUES query to execute
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "VALUES (1),(1),(2) ORDER BY 1 FETCH FIRST 1 ROWS WITH TIES",
+      "VALUES (1),(1),(2) ORDER BY 1 FETCH FIRST 10 PERCENT ROWS ONLY",
+      "SELECT carb FROM mtcars WHERE carb IN (VALUES (1),(2) FETCH FIRST 1 ROWS WITH TIES) ORDER BY carb",
+      "WITH v(x) AS (VALUES (1),(2),(3) FETCH FIRST 1 ROWS WITH TIES) SELECT x FROM v"
+  })
+  void valuesFetchOptionsAreRejected(String sql) throws SQLException {
     assertRejectedWithZeroA000(sql);
   }
 

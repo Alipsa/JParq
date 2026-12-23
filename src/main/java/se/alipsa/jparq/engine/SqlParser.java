@@ -845,8 +845,9 @@ public final class SqlParser {
 
   /**
    * Validates decimal bounds and binary lengths and rejects aggregate FILTER
-   * clauses in one pass before query planning, optionally collecting row-count
-   * parameters and datetime dependencies.
+   * clauses and the unsupported FETCH options WITH TIES and PERCENT in one pass
+   * before query planning, optionally collecting row-count parameters and
+   * datetime dependencies.
    *
    * @param statement
    *          parsed SELECT, including nested scopes
@@ -854,7 +855,7 @@ public final class SqlParser {
    *          optional preparation analysis destination
    * @throws IllegalArgumentException
    *           if bounds are invalid or FILTER is present; the cause carries
-   *           SQLState 42000
+   *           SQLState 42000, or 0A000 for the FETCH options
    */
   private static void validateExpressions(net.sf.jsqlparser.statement.select.Select statement,
       PreparationContext preparation) {

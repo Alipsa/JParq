@@ -359,6 +359,7 @@ public final class JSqlParserSupport {
       @Override
       public <S> Void visit(Values values, S context) {
         expressions.visitQuery(values, () -> {
+          inspectRowCounts(values, expressions);
           visitWithItems(values.getWithItemsList(), context);
           expressions.visitClause(StatementExpressionVisitor.Clause.VALUES_ROWS,
               () -> expressions.visitExpressions(values.getExpressions(), context));
