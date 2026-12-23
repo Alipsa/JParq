@@ -1936,8 +1936,8 @@ public class JParqPreparedStatement implements PreparedStatement {
     coerceSetRows(componentRows, componentTypes, componentSchemas, sqlTypes, sourceSchemas);
     List<List<Object>> combined = evaluateSetOperation(components, componentRows, setKeyFunction(sqlTypes));
     SetOrdering ordering = applySetOrdering(combined, labels, sqlTypes, sourceSchemas, parsedSetQuery.orderBy());
-    List<List<Object>> sliced = applySetLimitOffset(ordering, parsedSetQuery.limit(), parsedSetQuery.offset(),
-        parsedSetQuery.fetchPercent(), parsedSetQuery.fetchWithTies());
+    List<List<Object>> sliced = applySetLimitOffset(ordering, parsedSetQuery.limit(), parsedSetQuery.limitCap(),
+        parsedSetQuery.offset(), parsedSetQuery.fetchPercent(), parsedSetQuery.fetchWithTies());
     return JParqResultSet.materializedResult("set_operation_result", labels, sqlTypes, sliced, sourceSchemas);
   }
 
@@ -2596,13 +2596,17 @@ public class JParqPreparedStatement implements PreparedStatement {
   /**
    * Apply set operation OFFSET and FETCH processing to the provided rows using
    * the 7.13 GR 6 and GR 7 row limiting rules: the OFFSET removal runs first, the
-   * FETCH count or PERCENT value bounds the window, and WITH TIES retains the
-   * peers of the last retained row under the set sort specifications.
+   * FETCH count or PERCENT value bounds the window, WITH TIES retains the peers
+   * of the last retained row under the set sort specifications, and the
+   * non-standard LIMIT clause caps the final window as a hard output limit.
    *
    * @param ordering
    *          ordered rows with their ORDER BY key values
    * @param limit
    *          limit value (-1 to disable)
+   * @param limitCap
+   *          the original LIMIT clause value (-1 when absent), a hard cap on the
+   *          final window
    * @param offset
    *          number of rows to skip before emitting results
    * @param percent
@@ -2612,8 +2616,8 @@ public class JParqPreparedStatement implements PreparedStatement {
    *          whether WITH TIES retains the peers of the last retained row
    * @return a view of {@code rows} honoring the requested limit/offset/fetch
    */
-  private List<List<Object>> applySetLimitOffset(SetOrdering ordering, int limit, int offset, BigDecimal percent,
-      boolean withTies) {
+  private List<List<Object>> applySetLimitOffset(SetOrdering ordering, int limit, int limitCap, int offset,
+      BigDecimal percent, boolean withTies) {
     List<List<Object>> rows = ordering.rows();
     if (rows.isEmpty()) {
       return rows;
@@ -2626,7 +2630,7 @@ public class JParqPreparedStatement implements PreparedStatement {
     // The peer relation reads the ORDER BY key values, so the window scans the
     // aligned key list; the resulting bounds index the output rows.
     List<List<Object>> window = ordering.keys().isEmpty() ? rows : ordering.keys();
-    FetchSlicer.Bounds bounds = FetchSlicer.bounds(window, offset, limit, percent, withTies, peers);
+    FetchSlicer.Bounds bounds = FetchSlicer.bounds(window, offset, limit, limitCap, percent, withTies, peers);
     return new ArrayList<>(rows.subList(bounds.start(), bounds.end()));
   }
 
@@ -7453,14 +7457,18 @@ public class JParqPreparedStatement implements PreparedStatement {
   }
 
   /**
-   * Normalizes a FETCH PERCENT value: any nonnegative decimal is accepted, and a
-   * percentage above 100 simply retains every row at run time.
+   * Normalizes a FETCH PERCENT value: any nonnegative decimal is accepted, and
+   * values outside (0, 100] clamp to the engine bounds. Clamping does not change
+   * the result: any percentage at or above 100 retains the full result, and any
+   * positive percentage down to 1E-12 retains a single row at the largest
+   * possible cardinality. The clamp also keeps the rendered literal small,
+   * because rendering expands an extreme exponent into a huge digit string.
    *
    * @param value
    *          the bound parameter value
    * @param clause
    *          the FETCH PERCENT clause name
-   * @return the nonnegative percentage
+   * @return the clamped nonnegative percentage
    * @throws SQLDataException
    *           for a negative, non-finite, or nonnumeric percentage
    */
@@ -7480,6 +7488,12 @@ public class JParqPreparedStatement implements PreparedStatement {
     }
     if (decimal.signum() < 0) {
       throw SqlExceptions.invalidRowCount(clause, value);
+    }
+    if (decimal.compareTo(FetchSlicer.MAX_PERCENT) > 0) {
+      return FetchSlicer.MAX_PERCENT;
+    }
+    if (decimal.signum() > 0 && decimal.compareTo(FetchSlicer.MIN_PERCENT) < 0) {
+      return FetchSlicer.MIN_PERCENT;
     }
     return decimal;
   }

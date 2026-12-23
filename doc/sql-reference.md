@@ -79,12 +79,18 @@ SQLState `42000`; use a derived table or CTE to expose their computed values as 
 - `PERCENT` bounds the window by `CEILING(FFP * LOCT / 100)`, where LOCT is the cardinality before
   the OFFSET removal (7.13 GR 7 b ii, NOTE 251). A percentage above the cardinality clamps to the
   full result, and `FETCH FIRST n PERCENT ROWS WITH TIES` applies both rules.
+- Combining `LIMIT` with `FETCH` is non-standard; the `LIMIT` row count acts as a hard cap on the
+  final result, so `WITH TIES` peers never extend the result beyond the `LIMIT` row count. In set
+  operations write `LIMIT` or `OFFSET` before `FETCH`: JSqlParser 5.4 drops a row-limiting clause
+  written after `FETCH` in that position
+  ([JSQLParser/JSqlParser#3037](https://github.com/JSQLParser/JSqlParser/issues/3037)).
 - `WITH TIES` and `PERCENT` on `VALUES` queries remain rejected with SQLState `0A000`; row limiting
   on `VALUES` is tracked in [#754](https://github.com/Alipsa/JParq/issues/754).
 
 Row counts accept non-negative integer literals and bound JDBC parameters up to `2147483647`. A
 row count of zero, literal or computed, yields an empty result; the 7.13 GR 7 c data exception for
-a count below one is not raised.
+a count below one is not raised (tracked in
+[#757](https://github.com/Alipsa/JParq/issues/757)).
 
 | Row count | Result |
 | --- | --- |
@@ -97,7 +103,10 @@ a count below one is not raised.
 | Other expressions (bitwise NOT, arithmetic, subqueries, literal `NULL`) | `42000` |
 
 A `FETCH ... PERCENT` parameter accepts any non-negative numeric value, fractional included; the
-ceiling formula above rounds it. Invalid text is `22018`, and a negative or NULL value is `2201W`.
+ceiling formula above rounds it. Values outside (0, 100] clamp to the engine bounds without changing
+the result: a percentage at or above 100 retains the full result, and any positive percentage down
+to `1E-12` retains a single row. An approximate literal that overflows `DOUBLE`, such as `1e400`,
+clamps to 100% the same way. Invalid text is `22018`, and a negative or NULL value is `2201W`.
 
 ### Joins
 

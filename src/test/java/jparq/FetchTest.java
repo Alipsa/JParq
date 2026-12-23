@@ -197,7 +197,9 @@ public class FetchTest {
 
   /**
    * Verifies WITH TIES with a zero count yields no rows, matching the engine
-   * convention for a zero row count.
+   * convention for a zero row count. The 7.13 GR 7 c data exception for a
+   * computed count below one is tracked engine-wide in
+   * [#757](https://github.com/Alipsa/JParq/issues/757).
    *
    * @throws SQLException
    *           if the query fails
@@ -229,7 +231,8 @@ public class FetchTest {
 
   /**
    * Verifies the PERCENT value scales the cardinality with ceiling rounding and
-   * that counts above the cardinality clamp to the full result.
+   * that counts above the cardinality clamp to the full result. An approximate
+   * literal that overflows DOUBLE clamps to 100% like the bound-parameter path.
    *
    * @param sql
    *          the query to execute
@@ -243,6 +246,7 @@ public class FetchTest {
       "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1 PERCENT ROWS ONLY | 1",
       "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 100 PERCENT ROWS ONLY | 32",
       "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 200 PERCENT ROWS ONLY | 32",
+      "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1e400 PERCENT ROWS ONLY | 32",
       "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 0 PERCENT ROWS ONLY | 0"
   })
   void fetchPercentCardinalityBoundaries(String sql, int expectedRows) throws SQLException {
@@ -656,6 +660,24 @@ public class FetchTest {
   }
 
   /**
+   * Verifies extreme FETCH PERCENT parameters clamp to the engine bounds before
+   * rendering instead of expanding the exponent into a huge literal: values above
+   * 100 retain the full result and tiny positive values retain a single row,
+   * because clamping does not change the computed window.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void fetchPercentParameterClampsExtremeExponents() throws SQLException {
+    String sql = "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST ? PERCENT ROWS ONLY";
+    assertEquals(32, executeWithParameter(sql, "1e99999999"), sql);
+    assertEquals(32, executeWithParameter(sql, new BigDecimal("1E+99999999")), sql);
+    assertEquals(1, executeWithParameter(sql, "1e-99999999"), sql);
+    assertEquals(1, executeWithParameter(sql, new BigDecimal("1E-99999999")), sql);
+  }
+
+  /**
    * Verifies a bound FETCH row count with WITH TIES executes when the bound value
    * is valid and is classified when it is negative.
    *
@@ -671,8 +693,8 @@ public class FetchTest {
 
   /**
    * Verifies the options execute in query shapes that change how the row limit
-   * interacts with the result: LIMIT combined with FETCH, and OFFSET with FETCH
-   * NEXT.
+   * interacts with the result: LIMIT combined with FETCH acts as a hard cap on
+   * the final window, and OFFSET combines with FETCH NEXT.
    *
    * @param sql
    *          the query to execute
@@ -685,7 +707,13 @@ public class FetchTest {
   @CsvSource(delimiter = '|', value = {
       "SELECT carb FROM mtcars ORDER BY carb LIMIT 2 FETCH FIRST 50 PERCENT ROWS ONLY | 2",
       "SELECT carb FROM mtcars ORDER BY carb LIMIT 10 FETCH FIRST 10 PERCENT ROWS ONLY | 4",
-      "SELECT carb FROM mtcars ORDER BY carb LIMIT 5 FETCH FIRST 1 ROWS WITH TIES | 7",
+      "SELECT carb FROM mtcars ORDER BY carb LIMIT 5 FETCH FIRST 1 ROWS WITH TIES | 5",
+      "SELECT carb FROM mtcars ORDER BY carb LIMIT 10 FETCH FIRST 1 ROWS WITH TIES | 7",
+      "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1 ROWS WITH TIES LIMIT 3 | 3",
+      "SELECT carb FROM mtcars UNION ALL SELECT carb FROM mtcars"
+          + " ORDER BY carb LIMIT 3 FETCH FIRST 1 ROWS WITH TIES | 3",
+      "SELECT carb, COUNT(*) AS c FROM mtcars GROUP BY carb ORDER BY c DESC"
+          + " FETCH FIRST 1 ROWS WITH TIES LIMIT 1 | 1",
       "SELECT carb FROM mtcars ORDER BY carb OFFSET 1 ROWS FETCH NEXT 1 ROWS WITH TIES | 6"
   })
   void limitCombinedWithFetchWindow(String sql, int expectedRows) throws SQLException {

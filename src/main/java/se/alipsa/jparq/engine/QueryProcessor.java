@@ -40,6 +40,7 @@ public final class QueryProcessor implements AutoCloseable {
   private final int offset;
   private final BigDecimal fetchPercent;
   private final boolean fetchWithTies;
+  private final int limitCap;
   private final boolean fetchWindow;
   private final boolean buffered;
   private final int preOffset;
@@ -89,6 +90,7 @@ public final class QueryProcessor implements AutoCloseable {
     private int offset;
     private BigDecimal fetchPercent;
     private boolean fetchWithTies;
+    private int limitCap = -1;
     private int preOffset;
     private List<SqlParser.OrderKey> preOrderBy = List.of();
     private List<String> distinctColumns;
@@ -268,6 +270,20 @@ public final class QueryProcessor implements AutoCloseable {
     }
 
     /**
+     * Provide the original LIMIT clause value as a hard cap on the final FETCH
+     * window. WITH TIES peers never extend the buffered result beyond this row
+     * count.
+     *
+     * @param limitCap
+     *          the LIMIT row count, or {@code -1} when the query has no LIMIT
+     * @return {@code this} for chaining
+     */
+    public Options limitCap(int limitCap) {
+      this.limitCap = limitCap;
+      return this;
+    }
+
+    /**
      * Apply an OFFSET that must be enforced prior to any pre-stage processing.
      *
      * @param preOffset
@@ -441,6 +457,7 @@ public final class QueryProcessor implements AutoCloseable {
     this.orderByExpressions = normalizeOrderByExpressions(opts.orderByExpressions);
     this.fetchPercent = opts.fetchPercent;
     this.fetchWithTies = opts.fetchWithTies;
+    this.limitCap = opts.limitCap;
     this.fetchWindow = fetchPercent != null || fetchWithTies;
     this.buffered = !this.orderBy.isEmpty() || hasPreStage || windowed || fetchWindow;
     this.evaluator = (opts.schema != null)
@@ -582,13 +599,14 @@ public final class QueryProcessor implements AutoCloseable {
         // 7.13 GR 7: the OFFSET removal runs first (GR 6), the percentage count
         // scales the cardinality before the offset removal (NOTE 251), and
         // WITH TIES retains the peers of the last retained row (GR 7 d i). The
-        // truncated buffer is the whole window, so the emitted-count limit check
-        // does not apply to it.
+        // non-standard LIMIT clause caps that window as a hard output limit.
+        // The truncated buffer is the whole window, so the emitted-count limit
+        // check does not apply to it.
         BiPredicate<GenericRecord, GenericRecord> arePeers = orderComparator == null
             ? null
             : (a, b) -> orderComparator.compare(a, b) == 0;
-        FetchSlicer.Bounds bounds = FetchSlicer.bounds(buf, effectiveOffset, limit, fetchPercent, fetchWithTies,
-            arePeers);
+        FetchSlicer.Bounds bounds = FetchSlicer.bounds(buf, effectiveOffset, limit, limitCap, fetchPercent,
+            fetchWithTies, arePeers);
         this.sorted = new ArrayList<>(buf.subList(bounds.start(), bounds.end()));
         this.idx = 0;
       } else {

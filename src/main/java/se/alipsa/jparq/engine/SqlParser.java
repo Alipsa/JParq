@@ -223,6 +223,10 @@ public final class SqlParser {
    *          queries)
    * @param limit
    *          the limit value (-1 if none)
+   * @param limitCap
+   *          the original LIMIT clause value (-1 if none), applied as a hard cap
+   *          on the final window so WITH TIES peers never exceed the LIMIT row
+   *          count
    * @param offset
    *          number of rows to skip after filtering (0 if not specified)
    * @param fetchPercent
@@ -271,8 +275,8 @@ public final class SqlParser {
    *          the common table expressions that can be referenced from this query
    */
   public record Select(List<String> labels, List<String> columnNames, String table, String tableAlias, Expression where,
-      int limit, int offset, BigDecimal fetchPercent, boolean fetchWithTies, List<OrderKey> orderBy, boolean distinct,
-      boolean innerDistinct, List<String> innerDistinctColumns, List<Expression> expressions,
+      int limit, int limitCap, int offset, BigDecimal fetchPercent, boolean fetchWithTies, List<OrderKey> orderBy,
+      boolean distinct, boolean innerDistinct, List<String> innerDistinctColumns, List<Expression> expressions,
       List<Integer> expressionOrder, List<QualifiedWildcard> qualifiedWildcards, List<Expression> groupByExpressions,
       List<List<Integer>> groupingSets, Expression having, int preLimit, int preOffset, List<OrderKey> preOrderBy,
       List<TableReference> tableReferences, List<CommonTableExpression> commonTableExpressions) implements Query {
@@ -318,6 +322,10 @@ public final class SqlParser {
    *          order specification applied to the combined result
    * @param limit
    *          optional limit applied after the set operation (-1 if not specified)
+   * @param limitCap
+   *          the original LIMIT clause value (-1 if none), applied as a hard cap
+   *          on the final window so WITH TIES peers never exceed the LIMIT row
+   *          count
    * @param offset
    *          number of rows to skip from the combined result (0 if not specified)
    * @param fetchPercent
@@ -328,7 +336,7 @@ public final class SqlParser {
    * @param commonTableExpressions
    *          the common table expressions that can be referenced from this query
    */
-  public record SetQuery(List<SetComponent> components, List<SetOrder> orderBy, int limit, int offset,
+  public record SetQuery(List<SetComponent> components, List<SetOrder> orderBy, int limit, int limitCap, int offset,
       BigDecimal fetchPercent, boolean fetchWithTies,
       List<CommonTableExpression> commonTableExpressions) implements Query {
   }
@@ -1507,6 +1515,7 @@ public final class SqlParser {
     // The consuming SELECT uses only its own bounds, ordering, and DISTINCT.
     final FetchShape fetch = extractFetch(ps.getFetch());
     final int limit = resolveLimit(ps.getLimit(), fetch);
+    final int limitCap = extractLimit(ps.getLimit());
     final int offset = computeOffset(ps);
     List<OrderKey> orderKeys = computeOrderKeys(ps, projection.labels(), projection.expressions(), tableRefs);
     // 7.13 SR 32: WITH TIES retains the peers of the last counted row, so the
@@ -1559,7 +1568,7 @@ public final class SqlParser {
     GroupByInfo groupByInfo = parseGroupBy(ps.getGroupBy(), tableRefs);
 
     return new Select(labelsCopy, physicalCopy, fromInfo.tableName(), fromInfo.tableAlias(), combinedWhere, limit,
-        offset, fetch.percent(), fetch.withTies(), orderCopy, distinct, false, List.of(), expressionCopy,
+        limitCap, offset, fetch.percent(), fetch.withTies(), orderCopy, distinct, false, List.of(), expressionCopy,
         expressionOrderCopy, wildcardCopy, groupByInfo.expressions(), groupByInfo.groupingSets(), combinedHaving, -1, 0,
         List.of(), tableRefs, List.copyOf(ctes));
   }
@@ -1696,7 +1705,7 @@ public final class SqlParser {
     List<String> columnCopy = List.copyOf(columnNames);
     List<Expression> expressionCopy = List.copyOf(expressions);
     List<Integer> orderCopy = List.copyOf(expressionOrder);
-    return new Select(labelCopy, columnCopy, fromInfo.tableName(), fromInfo.tableAlias(), null, -1, 0, null, false,
+    return new Select(labelCopy, columnCopy, fromInfo.tableName(), fromInfo.tableAlias(), null, -1, -1, 0, null, false,
         List.of(), false, false, List.of(), expressionCopy, orderCopy, List.of(), List.of(), List.of(), null, -1, 0,
         List.of(), tableRefs, List.copyOf(ctes));
   }
@@ -1748,8 +1757,9 @@ public final class SqlParser {
     validateSetOrderPositions(orderBy, components.getFirst());
     FetchShape fetch = extractFetch(list.getFetch());
     int limit = resolveLimit(list.getLimit(), fetch);
+    int limitCap = extractLimit(list.getLimit());
     int offset = extractOffset(list.getOffset());
-    return new SetQuery(List.copyOf(components), orderBy, limit, offset, fetch.percent(), fetch.withTies(),
+    return new SetQuery(List.copyOf(components), orderBy, limit, limitCap, offset, fetch.percent(), fetch.withTies(),
         List.copyOf(ctes));
   }
 
@@ -1908,7 +1918,10 @@ public final class SqlParser {
   /**
    * Reads the FETCH PERCENT value as an exact decimal. JDBC parameters use a
    * temporary zero during syntax validation; execution reparses the query after
-   * binding parameter values, like the integer row counts.
+   * binding parameter values, like the integer row counts. An approximate literal
+   * that overflows the engine's double parsing clamps to
+   * {@link FetchSlicer#MAX_PERCENT}, because any percentage at or above 100
+   * retains the full result.
    *
    * @param expression
    *          the parsed percentage expression
@@ -1936,12 +1949,20 @@ public final class SqlParser {
       value = new BigDecimal(literal.getBigIntegerValue());
     } else if (magnitude instanceof DoubleValue literal) {
       double doubleValue = literal.getValue();
-      if (Double.isNaN(doubleValue) || Double.isInfinite(doubleValue)) {
+      if (Double.isNaN(doubleValue)) {
         throw SqlExceptions.syntaxFailure(
             "FETCH PERCENT requires a nonnegative numeric literal: " + SqlExceptions.describe(expression));
       }
-      // The shortest round-tripping decimal recovers the literal as written.
-      value = new BigDecimal(Double.toString(doubleValue));
+      if (Double.isInfinite(doubleValue)) {
+        // An approximate literal that overflows the double parsing is a
+        // nonnegative numeric value above any distinguishable percentage: the
+        // full result survives, so it clamps like the bound-parameter path
+        // instead of rejecting a valid nonnegative numeric literal.
+        value = FetchSlicer.MAX_PERCENT;
+      } else {
+        // The shortest round-tripping decimal recovers the literal as written.
+        value = new BigDecimal(Double.toString(doubleValue));
+      }
     } else {
       throw SqlExceptions
           .syntaxFailure("FETCH PERCENT requires a nonnegative numeric literal: " + SqlExceptions.describe(expression));
@@ -1990,8 +2011,10 @@ public final class SqlParser {
 
   /**
    * Resolve the effective LIMIT by combining SQL LIMIT and FETCH clauses. When
-   * both are supplied (which is non-standard), the more restrictive value is
-   * returned so that the result set never exceeds either clause. A FETCH PERCENT
+   * both are supplied (which is non-standard), the more restrictive value bounds
+   * the counted window. WITH TIES may extend that window with the peers of the
+   * last counted row, and the original LIMIT clause caps the final window as a
+   * hard output limit (see {@link FetchSlicer#bounds}). A FETCH PERCENT
    * contributes no integer count; its effective count is computed from the
    * cardinality at run time and combined with an integer count by taking the more
    * restrictive value then.
@@ -2811,7 +2834,7 @@ public final class SqlParser {
     List<Integer> orderCopy = List.copyOf(newExpressionOrder);
 
     return new Select(labelCopy, physicalCopy, select.table(), select.tableAlias(), select.where(), select.limit(),
-        select.offset(), select.fetchPercent(), select.fetchWithTies(),
+        select.limitCap(), select.offset(), select.fetchPercent(), select.fetchWithTies(),
         select.hasMultipleTables()
             ? select.orderBy()
             : resolveOrderKeys(select.orderBy(), labelCopy, expressionCopy, null),
@@ -2850,8 +2873,8 @@ public final class SqlParser {
    */
   private static Select asSelectAll(Select select) {
     return new Select(List.of(), List.of(), select.table(), select.tableAlias(), select.where(), select.limit(),
-        select.offset(), select.fetchPercent(), select.fetchWithTies(), select.orderBy(), select.distinct(),
-        select.innerDistinct(), select.innerDistinctColumns(), List.of(), List.of(), List.of(),
+        select.limitCap(), select.offset(), select.fetchPercent(), select.fetchWithTies(), select.orderBy(),
+        select.distinct(), select.innerDistinct(), select.innerDistinctColumns(), List.of(), List.of(), List.of(),
         select.groupByExpressions(), select.groupingSets(), select.having(), select.preLimit(), select.preOffset(),
         select.preOrderBy(), select.tableReferences(), select.commonTableExpressions());
   }
@@ -3163,7 +3186,7 @@ public final class SqlParser {
       java.util.function.Function<Column, String> columnBinding) {
     Set<String> inputs = inputSchema == null ? null : MaterializedNames.lookupIndex(inputSchema).keySet();
     return new Select(select.labels(), select.columnNames(), select.table(), select.tableAlias(), select.where(),
-        select.limit(), select.offset(), select.fetchPercent(), select.fetchWithTies(),
+        select.limit(), select.limitCap(), select.offset(), select.fetchPercent(), select.fetchWithTies(),
         resolveOrderKeys(select.orderBy(), select.labels(), select.expressions(), columnBinding, inputs),
         select.distinct(), select.innerDistinct(), select.innerDistinctColumns(), select.expressions(),
         select.expressionOrder(), select.qualifiedWildcards(), select.groupByExpressions(), select.groupingSets(),

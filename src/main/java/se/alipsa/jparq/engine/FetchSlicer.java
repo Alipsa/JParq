@@ -17,11 +17,31 @@ import java.util.function.BiPredicate;
  * cardinality before the OFFSET removal (GR 7 a, NOTE 251). A computed count
  * below one yields an empty window: the engine-wide convention treats a zero
  * row count as an empty result rather than raising the GR 7 c data exception,
- * matching the pinned treatment of a literal zero count.
+ * matching the pinned treatment of a literal zero count. The non-standard LIMIT
+ * clause caps the final window as a hard output limit, so WITH TIES peers never
+ * extend the result beyond the LIMIT row count.
  */
 public final class FetchSlicer {
 
   private static final BigDecimal HUNDRED = BigDecimal.valueOf(100);
+
+  /**
+   * The largest FETCH PERCENT value the engine distinguishes (7.13 GR 7 b ii).
+   * Any percentage at or above 100 yields FFRC >= LOCT, so the full result
+   * survives either way; larger values clamp to this bound before a bound
+   * parameter is rendered, which keeps the rendered literal small without
+   * changing the result.
+   */
+  public static final BigDecimal MAX_PERCENT = HUNDRED;
+
+  /**
+   * The smallest positive FETCH PERCENT value the engine distinguishes (7.13 GR 7
+   * b ii). The cardinality LOCT never exceeds {@link Integer#MAX_VALUE}, so any
+   * percentage in (0, 1E-12] yields FFRC = 1; smaller positive values clamp to
+   * this bound before a bound parameter is rendered, which keeps the rendered
+   * literal small without changing the result.
+   */
+  public static final BigDecimal MIN_PERCENT = new BigDecimal("1E-12");
 
   /**
    * The half-open row window {@code [start, end)} surviving OFFSET and FETCH.
@@ -50,6 +70,11 @@ public final class FetchSlicer {
    * @param limit
    *          the resolved integer row count from LIMIT and FETCH, or {@code -1}
    *          when neither specifies a count
+   * @param limitCap
+   *          the original LIMIT clause value, or {@code -1} when the query has no
+   *          LIMIT clause; a hard cap on the final window so the result never
+   *          exceeds the LIMIT row count even when WITH TIES extends the counted
+   *          window
    * @param percent
    *          the FETCH PERCENT value (GR 7 b ii), or {@code null} when the clause
    *          does not use PERCENT
@@ -59,34 +84,42 @@ public final class FetchSlicer {
    * @param arePeers
    *          the peer relation over two rows, or {@code null} when peers cannot
    *          be determined; consulted only for WITH TIES
+   * @param <T>
+   *          the row type
    * @return the surviving {@link Bounds}
    */
-  public static <T> Bounds bounds(List<T> sortedRows, int offset, int limit, BigDecimal percent, boolean withTies,
-      BiPredicate<T, T> arePeers) {
+  public static <T> Bounds bounds(List<T> sortedRows, int offset, int limit, int limitCap, BigDecimal percent,
+      boolean withTies, BiPredicate<T, T> arePeers) {
     int total = sortedRows.size();
     int start = Math.min(Math.max(0, offset), total);
+    // The LIMIT clause caps the final window as a hard output limit, so the
+    // peer scan stops at the cap and the result never exceeds the LIMIT count.
+    int cap = limitCap >= 0 ? (int) Math.min((long) start + limitCap, total) : total;
     int count = effectiveCount(total, limit, percent);
+    int end;
     if (count < 0) {
-      return new Bounds(start, total);
+      end = total;
+    } else {
+      long endLong = (long) start + count;
+      end = endLong >= total ? total : (int) endLong;
     }
-    long endLong = (long) start + count;
-    int end = endLong >= total ? total : (int) endLong;
-    if (withTies && arePeers != null && end > start && end < total) {
+    if (withTies && arePeers != null && end > start && end < cap) {
       T last = sortedRows.get(end - 1);
       int candidate = end;
-      while (candidate < total && arePeers.test(last, sortedRows.get(candidate))) {
+      while (candidate < cap && arePeers.test(last, sortedRows.get(candidate))) {
         candidate++;
       }
       end = candidate;
     }
-    return new Bounds(start, end);
+    return new Bounds(start, Math.min(end, cap));
   }
 
   /**
    * Computes the FETCH row count (FFRC) of GR 7 b: the PERCENT value scaled by
    * the cardinality before the OFFSET removal and rounded up, combined with an
-   * integer count by taking the more restrictive value so the result never
-   * exceeds either clause.
+   * integer count by taking the more restrictive value so the counted window
+   * never exceeds either clause. WITH TIES may extend the window beyond this
+   * count with the peers of the last counted row.
    *
    * @param total
    *          the cardinality of T before the OFFSET removal (LOCT, NOTE 251)

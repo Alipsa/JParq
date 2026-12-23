@@ -413,7 +413,7 @@ public class JParqResultSet extends ResultSetAdapter {
         QueryProcessor.Options options = QueryProcessor.Options.builder().schema(reader.schema())
             .distinct(select.distinct()).distinctColumns(distinctProjection).distinctExpressions(select.expressions())
             .orderBy(select.orderBy()).fetchPercent(select.fetchPercent()).fetchWithTies(select.fetchWithTies())
-            .subqueryExecutor(subqueryExecutor).outerQualifiers(queryQualifiers)
+            .limitCap(select.limitCap()).subqueryExecutor(subqueryExecutor).outerQualifiers(queryQualifiers)
             .qualifierColumnMapping(this.qualifierColumnMapping).unqualifiedColumnMapping(this.unqualifiedColumnMapping)
             .offset(select.offset()).windowPlan(windowPlan).orderByExpressions(orderByExpressions);
         List<String> projectionColumns = requestedColumns;
@@ -525,8 +525,8 @@ public class JParqResultSet extends ResultSetAdapter {
         List<String> distinctProjection = resolveDistinctColumns(select);
         QueryProcessor.Options options = QueryProcessor.Options.builder().schema(schema).distinct(select.distinct())
             .distinctColumns(distinctProjection).distinctExpressions(select.expressions()).orderBy(order)
-            .fetchPercent(select.fetchPercent()).fetchWithTies(select.fetchWithTies()).firstAlreadyRead(first)
-            .subqueryExecutor(subqueryExecutor).outerQualifiers(queryQualifiers)
+            .fetchPercent(select.fetchPercent()).fetchWithTies(select.fetchWithTies()).limitCap(select.limitCap())
+            .firstAlreadyRead(first).subqueryExecutor(subqueryExecutor).outerQualifiers(queryQualifiers)
             .qualifierColumnMapping(this.qualifierColumnMapping).unqualifiedColumnMapping(this.unqualifiedColumnMapping)
             .offset(select.offset()).windowPlan(windowPlan).orderByExpressions(orderByExpressions);
         this.qp = new QueryProcessor(reader, proj, effectiveResidual, select.limit(), options);
@@ -630,8 +630,9 @@ public class JParqResultSet extends ResultSetAdapter {
   /**
    * Slices ordered distinct aggregate output using the 7.13 GR 6 and GR 7 row
    * limiting rules: the OFFSET removal runs first, the FETCH count or PERCENT
-   * value bounds the window, and WITH TIES retains the peers of the last retained
-   * row under the sort specifications.
+   * value bounds the window, WITH TIES retains the peers of the last retained row
+   * under the sort specifications, and the non-standard LIMIT clause caps the
+   * final window as a hard output limit.
    *
    * @param rows
    *          full ordered result after DISTINCT
@@ -649,8 +650,8 @@ public class JParqResultSet extends ResultSetAdapter {
     // The peer relation reads the ORDER BY key values, so the window scans the
     // aligned key list; the resulting bounds index the output rows.
     List<List<Object>> window = sortKeys.isEmpty() ? rows : sortKeys;
-    FetchSlicer.Bounds bounds = FetchSlicer.bounds(window, select.offset(), select.limit(), select.fetchPercent(),
-        select.fetchWithTies(), peers);
+    FetchSlicer.Bounds bounds = FetchSlicer.bounds(window, select.offset(), select.limit(), select.limitCap(),
+        select.fetchPercent(), select.fetchWithTies(), peers);
     return new ArrayList<>(rows.subList(bounds.start(), bounds.end()));
   }
 
