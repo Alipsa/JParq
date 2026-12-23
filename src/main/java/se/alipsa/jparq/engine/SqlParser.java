@@ -845,16 +845,18 @@ public final class SqlParser {
 
   /**
    * Validates decimal bounds and binary lengths and rejects aggregate FILTER
-   * clauses in one pass before query planning, optionally collecting row-count
-   * parameters and datetime dependencies.
+   * clauses and the unsupported FETCH options WITH TIES and PERCENT in one pass
+   * before query planning, optionally collecting row-count parameters and
+   * datetime dependencies.
    *
    * @param statement
    *          parsed SELECT, including nested scopes
    * @param preparation
    *          optional preparation analysis destination
    * @throws IllegalArgumentException
-   *           if bounds are invalid or FILTER is present; the cause carries
-   *           SQLState 42000
+   *           if bounds are invalid, FILTER is present, or a FETCH clause uses
+   *           WITH TIES or PERCENT; the cause carries SQLState 42000, or 0A000
+   *           for the FETCH options
    */
   private static void validateExpressions(net.sf.jsqlparser.statement.select.Select statement,
       PreparationContext preparation) {
@@ -865,6 +867,12 @@ public final class SqlParser {
         if (preparation != null && expression instanceof JdbcParameter parameter) {
           preparation.rowCountParameters.put(parameter.getIndex(), clause);
         }
+      }
+
+      /** {@inheritDoc} */
+      @Override
+      protected void inspectFetch(Fetch fetch) {
+        rejectUnsupportedFetchOptions(fetch);
       }
 
       /** {@inheritDoc} */
@@ -1832,17 +1840,45 @@ public final class SqlParser {
    * @return the requested number of rows, {@code -1} when not specified
    * @throws IllegalArgumentException
    *           carrying SQLState 42000 for unsupported expressions, 2201W/2201X
-   *           for negative counts, or 22003 for overflow
+   *           for negative counts, 22003 for overflow, or 0A000 for the WITH TIES
+   *           and PERCENT options
    */
   private static int extractFetch(Fetch fetch) {
     if (fetch == null) {
       return -1;
     }
+    rejectUnsupportedFetchOptions(fetch);
     Expression expression = fetch.getExpression();
     if (expression == null) {
       return 1;
     }
     return extractRowCount(expression, "FETCH");
+  }
+
+  /**
+   * Rejects the FETCH options the engine does not implement, WITH TIES and
+   * PERCENT. The row-count extraction reads only the count expression, so a query
+   * using either option would silently return wrong rows: WITH TIES must retain
+   * the peers of the last retained row (7.13 GR 7 d i), where peers are defined
+   * in 10.10, and PERCENT must retain the ceiling of the percentage of the result
+   * cardinality (7.13 GR 7 b ii). Called both when the plan extraction reads the
+   * clause and from the preparation-time expression validation, so nested
+   * subqueries are rejected even when data or pushdown would keep them from ever
+   * executing.
+   *
+   * @param fetch
+   *          the parsed FETCH clause
+   * @throws IllegalArgumentException
+   *           carrying SQLState 0A000 for the unsupported option
+   */
+  private static void rejectUnsupportedFetchOptions(Fetch fetch) {
+    List<String> parameters = fetch.getFetchParameters();
+    if (parameters.stream().anyMatch("WITH TIES"::equalsIgnoreCase)) {
+      throw SqlExceptions.unsupportedFeature("FETCH option WITH TIES is not supported; use ROWS ONLY");
+    }
+    if (parameters.stream().anyMatch("PERCENT"::equalsIgnoreCase)) {
+      throw SqlExceptions.unsupportedFeature("FETCH option PERCENT is not supported; use ROWS ONLY");
+    }
   }
 
   /**
