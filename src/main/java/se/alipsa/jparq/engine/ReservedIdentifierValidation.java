@@ -3,8 +3,10 @@ package se.alipsa.jparq.engine;
 import java.util.Locale;
 import java.util.Set;
 import net.sf.jsqlparser.expression.Alias;
+import net.sf.jsqlparser.expression.AnalyticExpression;
 import net.sf.jsqlparser.expression.AnyComparisonExpression;
 import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.select.AllTableColumns;
 import net.sf.jsqlparser.statement.select.FromItem;
@@ -33,6 +35,14 @@ import net.sf.jsqlparser.statement.select.Values;
  * accepted in some positions (#415). Type and function designators the old
  * lexer treated as plain identifiers stay usable, and non-reserved dialect
  * keywords the old lexer over-rejected are newly accepted.
+ *
+ * <p>
+ * This is a partial check: it covers those 49 words, not the full 324-word
+ * production. Reserved words outside the set — ALL, CASE, BY, and the rest —
+ * were already accepted by JSqlParser 5.4 in every checked position, so queries
+ * such as {@code FROM mtcars AS all}, {@code SELECT carb AS case}, or
+ * {@code WITH by AS (...)} run on both parser builds. Closing that pre-existing
+ * gap is tracked in #415.
  */
 final class ReservedIdentifierValidation {
 
@@ -75,6 +85,13 @@ final class ReservedIdentifierValidation {
     if (query.getWithItemsList() != null) {
       for (var item : query.getWithItemsList()) {
         validateIdentifier(item.getAliasName(), "common table expression name");
+        if (item.getWithItemList() != null) {
+          for (var column : item.getWithItemList()) {
+            if (column.getExpression() instanceof Column columnName) {
+              validateIdentifier(columnName.getColumnName(), "common table expression column name");
+            }
+          }
+        }
         visitSelect(item.getSelect());
       }
     }
@@ -106,12 +123,14 @@ final class ReservedIdentifierValidation {
         join.getOnExpressions().forEach(ReservedIdentifierValidation::visitExpression);
       }
     }
-    query.getSelectItems().forEach(item -> {
-      validateIdentifier(item.getAliasName(), "output column alias");
-      if (!(item.getExpression() instanceof AllTableColumns)) {
-        visitExpression(item.getExpression());
-      }
-    });
+    if (query.getSelectItems() != null) {
+      query.getSelectItems().forEach(item -> {
+        validateIdentifier(item.getAliasName(), "output column alias");
+        if (!(item.getExpression() instanceof AllTableColumns)) {
+          visitExpression(item.getExpression());
+        }
+      });
+    }
     visitExpression(query.getWhere());
     visitExpression(query.getHaving());
     visitExpression(query.getQualify());
@@ -128,14 +147,18 @@ final class ReservedIdentifierValidation {
       query.getDistinct().getOnSelectItems().forEach(item -> visitExpression(item.getExpression()));
     }
     if (query.getWindowDefinitions() != null) {
-      query.getWindowDefinitions()
-          .forEach(window -> window.getAllExpressions().forEach(ReservedIdentifierValidation::visitExpression));
+      for (var window : query.getWindowDefinitions()) {
+        validateIdentifier(window.getWindowName(), "window name");
+        validateIdentifier(window.getBaseWindowName(), "window name");
+        window.getAllExpressions().forEach(ReservedIdentifierValidation::visitExpression);
+      }
     }
   }
 
   /**
    * Checks a FROM input: nested queries, grouped inputs with joins, table
-   * functions, table names, and every alias the input carries.
+   * functions, table names, and every alias the input carries, including its
+   * column list.
    *
    * @param input
    *          FROM input, or null for a table-free query
@@ -160,6 +183,11 @@ final class ReservedIdentifierValidation {
     Alias alias = input.getAlias();
     if (alias != null) {
       validateIdentifier(alias.getName(), "alias");
+      if (alias.getAliasColumns() != null) {
+        for (Alias.AliasColumn column : alias.getAliasColumns()) {
+          validateIdentifier(column.name, "derived table column name");
+        }
+      }
     }
     if (input instanceof Table table) {
       validateIdentifier(table.getName(), "table name");
@@ -197,6 +225,13 @@ final class ReservedIdentifierValidation {
       public <S> Void visit(AnyComparisonExpression comparison, S context) {
         visitSelect(comparison.getSelect());
         return null;
+      }
+
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(AnalyticExpression analytic, S context) {
+        validateIdentifier(analytic.getWindowName(), "window name");
+        return super.visit(analytic, context);
       }
     }, null);
   }

@@ -870,10 +870,14 @@ public final class SqlParser {
    * @return the normalized query
    * @throws JSQLParserException
    *           if parsing fails
+   * @throws IllegalArgumentException
+   *           if a pre-execution check rejects the query, carrying the classified
+   *           SQLState in its cause
    */
   private static Query parseWithJsqlParser(String sql, boolean allowQualifiedWildcards, PreparationContext preparation,
       boolean skipIntervalOperands) throws JSQLParserException {
     var stmt = (net.sf.jsqlparser.statement.select.Select) JSqlParserSupport.parseStatement(sql);
+    NonStandardSyntaxValidation.validate(stmt);
     validateExpressions(stmt, preparation);
     SqlExpressionNormalizer.normalize(stmt);
     RelationQualifierValidation.validate(stmt);

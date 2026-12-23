@@ -34,6 +34,19 @@ class ReservedIdentifierTest {
   }
 
   /**
+   * Supplies the reserved words the parser newly accepts in common table
+   * expression column lists. CURRENT is absent: both parser builds parse it there
+   * as a temporal keyword rather than an identifier, so it stays accepted on main
+   * and on this branch.
+   *
+   * @return reserved SQL keywords newly accepted by the parser in CTE column
+   *         lists
+   */
+  private static Stream<String> cteColumnListReservedWords() {
+    return Stream.of("between", "exists", "full", "only", "returns", "unknown");
+  }
+
+  /**
    * Opens the shared Parquet fixtures.
    *
    * @return a JDBC connection
@@ -139,6 +152,68 @@ class ReservedIdentifierTest {
   }
 
   /**
+   * Rejects reserved words in derived table column lists, a position where the
+   * parser newly accepts all seven words the old lexer rejected.
+   *
+   * @param name
+   *          the reserved word used without identifier quotes
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @ParameterizedTest
+  @MethodSource("parserRelaxedReservedWords")
+  void rejectsReservedWordsInDerivedColumnLists(String name) throws SQLException {
+    String sql = "SELECT * FROM (SELECT 1, 2) AS t(x, " + name + ")";
+    try (Connection connection = connect()) {
+      var error = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
+      assertEquals("42000", error.getSQLState(), sql);
+    }
+  }
+
+  /**
+   * Rejects reserved words in common table expression column lists, the positions
+   * where the old lexer accepted all but CURRENT.
+   *
+   * @param name
+   *          the reserved word used without identifier quotes
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @ParameterizedTest
+  @MethodSource("cteColumnListReservedWords")
+  void rejectsReservedWordsInCteColumnLists(String name) throws SQLException {
+    String sql = "WITH c(" + name + ") AS (SELECT model FROM mtcars) SELECT * FROM c";
+    try (Connection connection = connect()) {
+      var error = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
+      assertEquals("42000", error.getSQLState(), sql);
+    }
+  }
+
+  /**
+   * Rejects reserved words used as named window references and as WINDOW
+   * definition names.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void rejectsReservedWordsAsWindowNames() throws SQLException {
+    try (Connection connection = connect()) {
+      for (String name : new String[]{
+          "between", "current", "exists", "full", "only", "returns", "unknown"
+      }) {
+        for (String sql : new String[]{
+            "SELECT SUM(carb) OVER " + name + " FROM mtcars",
+            "SELECT SUM(carb) FROM mtcars WINDOW " + name + " AS (ORDER BY carb)",
+        }) {
+          var error = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
+          assertEquals("42000", error.getSQLState(), sql);
+        }
+      }
+    }
+  }
+
+  /**
    * Rejects reserved words in nested query scopes that execution might skip.
    *
    * @throws SQLException
@@ -168,6 +243,9 @@ class ReservedIdentifierTest {
     assertEquals(11,
         countRows("WITH \"current\" AS (SELECT model FROM mtcars WHERE cyl = 4) SELECT q.model FROM \"current\" q"));
     assertEquals(1, countRows("SELECT COUNT(*) FROM (SELECT model FROM mtcars WHERE cyl = 4) \"only\""));
+    assertEquals(1, countRows("SELECT COUNT(*) FROM (SELECT model, cyl FROM mtcars WHERE cyl = 4) t(x, \"full\")"));
+    assertEquals(32, countRows("WITH c(\"exists\") AS (SELECT model FROM mtcars) SELECT * FROM c"));
+    assertEquals(1, countRows("SELECT COUNT(carb) FROM mtcars WINDOW \"full\" AS (ORDER BY carb)"));
   }
 
   /**
