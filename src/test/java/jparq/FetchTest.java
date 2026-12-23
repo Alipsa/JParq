@@ -231,8 +231,9 @@ public class FetchTest {
 
   /**
    * Verifies the PERCENT value scales the cardinality with ceiling rounding and
-   * that counts above the cardinality clamp to the full result. An approximate
-   * literal that overflows DOUBLE clamps to 100% like the bound-parameter path.
+   * that counts above the cardinality clamp to the full result. A literal that
+   * overflows DOUBLE, such as 1e400, clamps to 100% like the bound-parameter
+   * path.
    *
    * @param sql
    *          the query to execute
@@ -251,6 +252,46 @@ public class FetchTest {
   })
   void fetchPercentCardinalityBoundaries(String sql, int expectedRows) throws SQLException {
     assertEquals(expectedRows, countRows(sql), sql);
+  }
+
+  /**
+   * Verifies PERCENT literals parse exactly instead of through the engine's
+   * double parsing: a magnitude that underflows DOUBLE retains a single row like
+   * the same value bound as a parameter, an exact decimal with more than 324
+   * leading fractional zeros does the same, a huge magnitude clamps to the full
+   * result, and a zero of any scale retains no rows.
+   *
+   * @throws SQLException
+   *           if the query fails
+   */
+  @Test
+  void fetchPercentLiteralParsesExactly() throws SQLException {
+    assertEquals(1, countRows("SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1e-400 PERCENT ROWS ONLY"));
+    String tinyDecimal = "0." + "0".repeat(330) + "1";
+    assertEquals(1,
+        countRows("SELECT carb FROM mtcars ORDER BY carb FETCH FIRST " + tinyDecimal + " PERCENT ROWS ONLY"));
+    assertEquals(32, countRows("SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1e99999999 PERCENT ROWS ONLY"));
+    assertEquals(0, countRows("SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 0E-99999999 PERCENT ROWS ONLY"));
+  }
+
+  /**
+   * Verifies a negative PERCENT literal is classified as 2201W even when its
+   * magnitude underflows DOUBLE, so -1e-400 is not silently read as zero.
+   *
+   * @throws SQLException
+   *           if the query fails
+   */
+  @Test
+  void fetchPercentNegativeLiteralUnderflowRejected() throws SQLException {
+    String sql = "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST -1e-400 PERCENT ROWS ONLY";
+    try (Connection connection = connect()) {
+      SQLException failure = assertThrows(SQLException.class, () -> {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+          statement.executeQuery();
+        }
+      }, sql);
+      assertEquals("2201W", failure.getSQLState(), sql);
+    }
   }
 
   /**
@@ -662,8 +703,10 @@ public class FetchTest {
   /**
    * Verifies extreme FETCH PERCENT parameters clamp to the engine bounds before
    * rendering instead of expanding the exponent into a huge literal: values above
-   * 100 retain the full result and tiny positive values retain a single row,
-   * because clamping does not change the computed window.
+   * 100 retain the full result, tiny positive values retain a single row, and
+   * zeros of any scale retain no rows, because clamping does not change the
+   * computed window and rendering a zero with an extreme exponent would expand it
+   * into a huge digit string.
    *
    * @throws SQLException
    *           if connection setup fails
@@ -675,6 +718,8 @@ public class FetchTest {
     assertEquals(32, executeWithParameter(sql, new BigDecimal("1E+99999999")), sql);
     assertEquals(1, executeWithParameter(sql, "1e-99999999"), sql);
     assertEquals(1, executeWithParameter(sql, new BigDecimal("1E-99999999")), sql);
+    assertEquals(0, executeWithParameter(sql, "0E-99999999"), sql);
+    assertEquals(0, executeWithParameter(sql, new BigDecimal("0E-99999999")), sql);
   }
 
   /**

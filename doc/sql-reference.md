@@ -103,10 +103,12 @@ a count below one is not raised (tracked in
 | Other expressions (bitwise NOT, arithmetic, subqueries, literal `NULL`) | `42000` |
 
 A `FETCH ... PERCENT` parameter accepts any non-negative numeric value, fractional included; the
-ceiling formula above rounds it. Values outside (0, 100] clamp to the engine bounds without changing
-the result: a percentage at or above 100 retains the full result, and any positive percentage down
-to `1E-12` retains a single row. An approximate literal that overflows `DOUBLE`, such as `1e400`,
-clamps to 100% the same way. Invalid text is `22018`, and a negative or NULL value is `2201W`.
+ceiling formula above rounds it. PERCENT literals parse exactly instead of through `DOUBLE`, so a
+magnitude that underflows or overflows `DOUBLE`, such as `1e-400` or `1e400`, keeps its exact
+value. Values outside (0, 100] clamp to the engine bounds without changing the result, for
+literals and parameters alike: a percentage at or above 100 retains the full result, and any
+positive percentage down to `1E-12` retains a single row. Invalid text is `22018`, and a negative
+or NULL value is `2201W`.
 
 ### Joins
 

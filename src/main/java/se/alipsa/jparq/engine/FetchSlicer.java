@@ -28,9 +28,8 @@ public final class FetchSlicer {
   /**
    * The largest FETCH PERCENT value the engine distinguishes (7.13 GR 7 b ii).
    * Any percentage at or above 100 yields FFRC >= LOCT, so the full result
-   * survives either way; larger values clamp to this bound before a bound
-   * parameter is rendered, which keeps the rendered literal small without
-   * changing the result.
+   * survives either way; larger values clamp to this bound at parse or bind time,
+   * which keeps the rendered literal small without changing the result.
    */
   public static final BigDecimal MAX_PERCENT = HUNDRED;
 
@@ -38,8 +37,8 @@ public final class FetchSlicer {
    * The smallest positive FETCH PERCENT value the engine distinguishes (7.13 GR 7
    * b ii). The cardinality LOCT never exceeds {@link Integer#MAX_VALUE}, so any
    * percentage in (0, 1E-12] yields FFRC = 1; smaller positive values clamp to
-   * this bound before a bound parameter is rendered, which keeps the rendered
-   * literal small without changing the result.
+   * this bound at parse or bind time, which keeps the rendered literal small
+   * without changing the result.
    */
   public static final BigDecimal MIN_PERCENT = new BigDecimal("1E-12");
 
@@ -55,6 +54,31 @@ public final class FetchSlicer {
   }
 
   private FetchSlicer() {
+  }
+
+  /**
+   * Clamps a nonnegative FETCH PERCENT value to the engine bounds. A zero of any
+   * scale normalizes to {@code BigDecimal.ZERO}, because scaling or rendering a
+   * zero with an extreme exponent expands it into a huge digit string; values
+   * above {@link #MAX_PERCENT} and positive values below {@link #MIN_PERCENT}
+   * clamp to those bounds without changing the computed window (GR 7 b ii).
+   * Callers classify negative values before clamping.
+   *
+   * @param percent
+   *          the nonnegative percentage to clamp
+   * @return the clamped percentage
+   */
+  public static BigDecimal clampPercent(BigDecimal percent) {
+    if (percent.signum() == 0) {
+      return BigDecimal.ZERO;
+    }
+    if (percent.compareTo(MAX_PERCENT) > 0) {
+      return MAX_PERCENT;
+    }
+    if (percent.compareTo(MIN_PERCENT) < 0) {
+      return MIN_PERCENT;
+    }
+    return percent;
   }
 
   /**

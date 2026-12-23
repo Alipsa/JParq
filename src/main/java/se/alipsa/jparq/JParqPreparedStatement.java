@@ -7461,8 +7461,9 @@ public class JParqPreparedStatement implements PreparedStatement {
    * values outside (0, 100] clamp to the engine bounds. Clamping does not change
    * the result: any percentage at or above 100 retains the full result, and any
    * positive percentage down to 1E-12 retains a single row at the largest
-   * possible cardinality. The clamp also keeps the rendered literal small,
-   * because rendering expands an extreme exponent into a huge digit string.
+   * possible cardinality. The clamp also normalizes a zero of any scale, because
+   * rendering expands an extreme exponent — including one on a zero — into a huge
+   * digit string.
    *
    * @param value
    *          the bound parameter value
@@ -7489,13 +7490,7 @@ public class JParqPreparedStatement implements PreparedStatement {
     if (decimal.signum() < 0) {
       throw SqlExceptions.invalidRowCount(clause, value);
     }
-    if (decimal.compareTo(FetchSlicer.MAX_PERCENT) > 0) {
-      return FetchSlicer.MAX_PERCENT;
-    }
-    if (decimal.signum() > 0 && decimal.compareTo(FetchSlicer.MIN_PERCENT) < 0) {
-      return FetchSlicer.MIN_PERCENT;
-    }
-    return decimal;
+    return FetchSlicer.clampPercent(decimal);
   }
 
   private String renderLiteral(Object value) throws SQLException {

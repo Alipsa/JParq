@@ -1918,14 +1918,17 @@ public final class SqlParser {
   /**
    * Reads the FETCH PERCENT value as an exact decimal. JDBC parameters use a
    * temporary zero during syntax validation; execution reparses the query after
-   * binding parameter values, like the integer row counts. An approximate literal
-   * that overflows the engine's double parsing clamps to
-   * {@link FetchSlicer#MAX_PERCENT}, because any percentage at or above 100
-   * retains the full result.
+   * binding parameter values, like the integer row counts. The literal text is
+   * parsed exactly rather than through the engine's double parsing, which would
+   * underflow a tiny magnitude such as 1e-400 to zero and overflow a huge one
+   * such as 1e400 to infinity. The exact value then clamps to the engine bounds
+   * like the bound-parameter path, which does not change the result: any
+   * percentage at or above 100 retains the full result, and any positive
+   * percentage down to 1E-12 retains a single row.
    *
    * @param expression
    *          the parsed percentage expression
-   * @return the non-negative percentage value
+   * @return the clamped non-negative percentage value
    * @throws IllegalArgumentException
    *           carrying SQLState 42000 for non-numeric expressions, or 2201W for a
    *           negative percentage
@@ -1948,20 +1951,14 @@ public final class SqlParser {
     if (magnitude instanceof LongValue literal) {
       value = new BigDecimal(literal.getBigIntegerValue());
     } else if (magnitude instanceof DoubleValue literal) {
-      double doubleValue = literal.getValue();
-      if (Double.isNaN(doubleValue)) {
+      // The literal text recovers the value exactly; reading the double would
+      // underflow a tiny magnitude such as 1e-400 to zero and overflow a huge
+      // one such as 1e400 to infinity, changing the computed window.
+      try {
+        value = new BigDecimal(literal.toString());
+      } catch (NumberFormatException e) {
         throw SqlExceptions.syntaxFailure(
             "FETCH PERCENT requires a nonnegative numeric literal: " + SqlExceptions.describe(expression));
-      }
-      if (Double.isInfinite(doubleValue)) {
-        // An approximate literal that overflows the double parsing is a
-        // nonnegative numeric value above any distinguishable percentage: the
-        // full result survives, so it clamps like the bound-parameter path
-        // instead of rejecting a valid nonnegative numeric literal.
-        value = FetchSlicer.MAX_PERCENT;
-      } else {
-        // The shortest round-tripping decimal recovers the literal as written.
-        value = new BigDecimal(Double.toString(doubleValue));
       }
     } else {
       throw SqlExceptions
@@ -1974,7 +1971,7 @@ public final class SqlParser {
       SQLDataException failure = SqlExceptions.invalidRowCount("FETCH PERCENT", value);
       throw new IllegalArgumentException(failure.getMessage(), failure);
     }
-    return value;
+    return FetchSlicer.clampPercent(value);
   }
 
   /**
