@@ -854,8 +854,9 @@ public final class SqlParser {
    * @param preparation
    *          optional preparation analysis destination
    * @throws IllegalArgumentException
-   *           if bounds are invalid or FILTER is present; the cause carries
-   *           SQLState 42000, or 0A000 for the FETCH options
+   *           if bounds are invalid, FILTER is present, or a FETCH clause uses
+   *           WITH TIES or PERCENT; the cause carries SQLState 42000, or 0A000
+   *           for the FETCH options
    */
   private static void validateExpressions(net.sf.jsqlparser.statement.select.Select statement,
       PreparationContext preparation) {

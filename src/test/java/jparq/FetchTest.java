@@ -11,6 +11,8 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
@@ -358,6 +360,50 @@ public class FetchTest {
   })
   void valuesFetchOptionsAreRejected(String sql) throws SQLException {
     assertRejectedWithZeroA000(sql);
+  }
+
+  /**
+   * Verifies that FETCH row-count parameters on VALUES queries are registered
+   * during preparation and classified when the bound value is rendered, like the
+   * row-count parameters of every other query scope: an invalid count is rejected
+   * instead of silently returning all rows (7.13 GR 7 c). The literal form
+   * remains ignored on top-level VALUES until #754 teaches planning about its row
+   * limits.
+   *
+   * @param sql
+   *          the parameterized VALUES query
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "VALUES (1),(2) FETCH FIRST ? ROWS ONLY",
+      "SELECT carb FROM mtcars WHERE carb IN (VALUES (1),(2) FETCH FIRST ? ROWS ONLY)"
+  })
+  void valuesFetchRowCountParameterIsRejectedWhenNegative(String sql) throws SQLException {
+    try (Connection connection = connect(); PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, -1);
+      SQLDataException failure = assertThrows(SQLDataException.class, statement::executeQuery, sql);
+      assertEquals("2201W", failure.getSQLState(), sql);
+    }
+  }
+
+  /**
+   * Verifies that non-numeric FETCH row-count text on a VALUES query is
+   * classified as a data error, matching the treatment of row-count parameters
+   * everywhere else.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void valuesFetchRowCountParameterRejectsNonNumericText() throws SQLException {
+    String sql = "VALUES (1),(2) FETCH FIRST ? ROWS ONLY";
+    try (Connection connection = connect(); PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setString(1, "abc");
+      SQLDataException failure = assertThrows(SQLDataException.class, statement::executeQuery, sql);
+      assertEquals("22018", failure.getSQLState(), sql);
+    }
   }
 
   /**
