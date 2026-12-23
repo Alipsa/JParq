@@ -45,6 +45,9 @@ import se.alipsa.jparq.helper.TemporalEscapeValidation;
 
 /** Shares identifier-aware JSqlParser entry points across query planning. */
 public final class JSqlParserSupport {
+  /** The clause name reported for a FETCH PERCENT count operand. */
+  public static final String FETCH_PERCENT_CLAUSE = "FETCH PERCENT";
+
   private JSqlParserSupport() {
   }
 
@@ -375,7 +378,9 @@ public final class JSqlParserSupport {
 
   /**
    * Reports row-count operands and the FETCH clause itself without changing
-   * expression traversal order.
+   * expression traversal order. A FETCH PERCENT count is reported under its own
+   * clause name so a subclass can validate percentage bindings differently from
+   * integer row counts.
    *
    * @param select
    *          the query owning the clauses
@@ -390,9 +395,27 @@ public final class JSqlParserSupport {
       expressions.inspectRowCount(select.getOffset().getOffset(), "OFFSET");
     }
     if (select.getFetch() != null) {
-      expressions.inspectFetch(select.getFetch());
-      expressions.inspectRowCount(select.getFetch().getExpression(), "FETCH");
+      expressions.inspectFetch(select.getFetch(), select);
+      boolean percent = hasFetchOption(select.getFetch(), "PERCENT");
+      expressions.inspectRowCount(select.getFetch().getExpression(), percent ? FETCH_PERCENT_CLAUSE : "FETCH");
     }
+  }
+
+  /**
+   * Reports whether a FETCH clause carries one of its option keywords. JSqlParser
+   * exposes the options as uppercase entries of the fetch parameter list, with
+   * {@code WITH TIES} as a single entry.
+   *
+   * @param fetch
+   *          the parsed FETCH clause, never null
+   * @param option
+   *          the option keyword to look for, such as {@code WITH TIES} or
+   *          {@code PERCENT}
+   * @return whether the clause carries the option
+   */
+  static boolean hasFetchOption(Fetch fetch, String option) {
+    List<String> parameters = fetch.getFetchParameters();
+    return parameters != null && parameters.stream().anyMatch(option::equalsIgnoreCase);
   }
 
   /**
@@ -545,15 +568,19 @@ public final class JSqlParserSupport {
     }
 
     /**
-     * Inspects a complete FETCH clause, including the options beside the count
-     * expression, so a subclass can reject unsupported options for every visited
-     * query scope.
+     * Inspects a complete FETCH clause together with the query scope owning it,
+     * including the options beside the count expression, so a subclass can validate
+     * the clause against its scope for every visited query.
      *
      * @param fetch
      *          the FETCH clause of the visited query
+     * @param scope
+     *          the query owning the clause, a plain select, parenthesized select,
+     *          set operation, or VALUES row list
      */
-    protected void inspectFetch(Fetch fetch) {
-      // Subclasses may inspect FETCH options independently of count traversal.
+    protected void inspectFetch(Fetch fetch, Select scope) {
+      // Subclasses may inspect FETCH options and their scope independently of count
+      // traversal.
     }
 
     /**

@@ -26,6 +26,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -568,8 +569,11 @@ public final class AggregateFunctions {
    *          computed rows in SELECT order
    * @param sqlTypes
    *          SQL types associated with each result column
+   * @param sortKeys
+   *          the precomputed ORDER BY key values of each row, aligned with
+   *          {@code rows}; empty when the query has no ORDER BY
    */
-  public record AggregateResult(List<List<Object>> rows, List<Integer> sqlTypes) {
+  public record AggregateResult(List<List<Object>> rows, List<Integer> sqlTypes, List<List<Object>> sortKeys) {
     /**
      * Canonical constructor ensuring result collections are present.
      *
@@ -577,10 +581,14 @@ public final class AggregateFunctions {
      *          computed rows in SELECT order
      * @param sqlTypes
      *          SQL types associated with each result column
+     * @param sortKeys
+     *          the precomputed ORDER BY key values of each row, aligned with
+     *          {@code rows}
      */
     public AggregateResult {
       Objects.requireNonNull(rows, "rows");
       Objects.requireNonNull(sqlTypes, "sqlTypes");
+      sortKeys = sortKeys == null ? List.of() : List.copyOf(sortKeys);
     }
   }
 
@@ -2155,8 +2163,9 @@ public final class AggregateFunctions {
       }
     }
 
+    Map<AggregatedRow, List<Object>> sortKeyValues = Map.of();
     if (orderBy != null && !orderBy.isEmpty()) {
-      sortAggregatedRows(rows, plan, orderBy, new ScalarExecution(subqueryExecutor, outerQualifiers,
+      sortKeyValues = sortAggregatedRows(rows, plan, orderBy, new ScalarExecution(subqueryExecutor, outerQualifiers,
           normalizedCorrelationContext, scalarExpressions, groupedSubqueries));
     }
 
@@ -2178,8 +2187,11 @@ public final class AggregateFunctions {
     }
 
     List<List<Object>> projectedRows = rows.stream().map(AggregatedRow::rowValues).toList();
+    List<List<Object>> projectedSortKeys = sortKeyValues.isEmpty()
+        ? List.of()
+        : rows.stream().map(sortKeyValues::get).toList();
 
-    return new AggregateResult(List.copyOf(projectedRows), List.copyOf(columnSqlTypes));
+    return new AggregateResult(List.copyOf(projectedRows), List.copyOf(columnSqlTypes), List.copyOf(projectedSortKeys));
   }
 
   /**
@@ -2195,9 +2207,11 @@ public final class AggregateFunctions {
    *          ordering expressions
    * @param execution
    *          scalar execution context
+   * @return the precomputed sort key values per group, keyed by the same row
+   *         instances the caller holds
    */
-  private static void sortAggregatedRows(List<AggregatedRow> rows, AggregatePlan plan, List<OrderKey> orderBy,
-      ScalarExecution execution) {
+  private static Map<AggregatedRow, List<Object>> sortAggregatedRows(List<AggregatedRow> rows, AggregatePlan plan,
+      List<OrderKey> orderBy, ScalarExecution execution) {
     Map<String, OrderValueAccessor> accessorByColumn = buildOrderAccessors(plan);
     List<OrderValueAccessor> accessors = new ArrayList<>(orderBy.size());
     Map<String, Integer> groupIndexes = groupIndexLookup(plan.groupExpressions());
@@ -2256,25 +2270,69 @@ public final class AggregateFunctions {
     }
     Comparator<AggregatedRow> comparator = (left, right) -> {
       for (int index = 0; index < orderBy.size(); index++) {
-        OrderKey key = orderBy.get(index);
-        Object lv = sortKeys.get(left).get(index);
-        Object rv = sortKeys.get(right).get(index);
-        boolean hasNull = lv == null || rv == null;
-        int nullCmp = OrderingUtil.compareNulls(lv, rv, key.asc(), key.nullOrdering());
-        if (nullCmp != 0) {
-          return nullCmp;
-        }
-        if (hasNull) {
-          continue;
-        }
-        int cmp = SqlComparisons.typedCompare(lv, rv);
+        int cmp = compareOrderValues(sortKeys.get(left).get(index), sortKeys.get(right).get(index), orderBy.get(index));
         if (cmp != 0) {
-          return key.asc() ? cmp : -cmp;
+          return cmp;
         }
       }
       return 0;
     };
     rows.sort(comparator);
+    return sortKeys;
+  }
+
+  /**
+   * Compares two precomputed ORDER BY key values under a single ordering key,
+   * applying the key's direction and NULL placement. Two rows are peers when this
+   * comparison is zero for every ordering key (10.10 GR 1 i).
+   *
+   * @param left
+   *          the left key value
+   * @param right
+   *          the right key value
+   * @param key
+   *          the ordering key describing direction and NULL placement
+   * @return negative when {@code left} sorts first, zero when the values are
+   *         peers under the key, positive otherwise
+   */
+  static int compareOrderValues(Object left, Object right, OrderKey key) {
+    boolean hasNull = left == null || right == null;
+    int nullCmp = OrderingUtil.compareNulls(left, right, key.asc(), key.nullOrdering());
+    if (nullCmp != 0) {
+      return nullCmp;
+    }
+    if (hasNull) {
+      return 0;
+    }
+    int cmp = SqlComparisons.typedCompare(left, right);
+    if (cmp == 0) {
+      return 0;
+    }
+    return key.asc() ? cmp : -cmp;
+  }
+
+  /**
+   * Builds the peer relation for WITH TIES over precomputed ORDER BY key values:
+   * two rows are peers when no ordering key distinguishes them, so the rows are
+   * not distinct with respect to the sort specifications (10.10 GR 1 i).
+   *
+   * @param orderBy
+   *          the ordering keys the key values were computed under
+   * @return the peer predicate, or {@code null} when there are no ordering keys
+   */
+  public static BiPredicate<List<Object>, List<Object>> peersPredicate(List<OrderKey> orderBy) {
+    if (orderBy == null || orderBy.isEmpty()) {
+      return null;
+    }
+    List<OrderKey> keys = List.copyOf(orderBy);
+    return (left, right) -> {
+      for (int index = 0; index < keys.size(); index++) {
+        if (compareOrderValues(left.get(index), right.get(index), keys.get(index)) != 0) {
+          return false;
+        }
+      }
+      return true;
+    };
   }
 
   /**

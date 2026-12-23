@@ -1,5 +1,6 @@
 package se.alipsa.jparq.engine;
 
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.sql.SQLDataException;
 import java.sql.SQLSyntaxErrorException;
@@ -222,8 +223,17 @@ public final class SqlParser {
    *          queries)
    * @param limit
    *          the limit value (-1 if none)
+   * @param limitCap
+   *          the original LIMIT clause value (-1 if none), applied as a hard cap
+   *          on the final window so WITH TIES peers never exceed the LIMIT row
+   *          count
    * @param offset
    *          number of rows to skip after filtering (0 if not specified)
+   * @param fetchPercent
+   *          the FETCH PERCENT value (7.13 GR 7 b ii), or {@code null} when the
+   *          FETCH clause does not use PERCENT
+   * @param fetchWithTies
+   *          whether the FETCH clause carries WITH TIES (7.13 GR 7 d i)
    * @param orderBy
    *          ORDER BY keys (empty if none)
    * @param distinct
@@ -265,11 +275,11 @@ public final class SqlParser {
    *          the common table expressions that can be referenced from this query
    */
   public record Select(List<String> labels, List<String> columnNames, String table, String tableAlias, Expression where,
-      int limit, int offset, List<OrderKey> orderBy, boolean distinct, boolean innerDistinct,
-      List<String> innerDistinctColumns, List<Expression> expressions, List<Integer> expressionOrder,
-      List<QualifiedWildcard> qualifiedWildcards, List<Expression> groupByExpressions, List<List<Integer>> groupingSets,
-      Expression having, int preLimit, int preOffset, List<OrderKey> preOrderBy, List<TableReference> tableReferences,
-      List<CommonTableExpression> commonTableExpressions) implements Query {
+      int limit, int limitCap, int offset, BigDecimal fetchPercent, boolean fetchWithTies, List<OrderKey> orderBy,
+      boolean distinct, boolean innerDistinct, List<String> innerDistinctColumns, List<Expression> expressions,
+      List<Integer> expressionOrder, List<QualifiedWildcard> qualifiedWildcards, List<Expression> groupByExpressions,
+      List<List<Integer>> groupingSets, Expression having, int preLimit, int preOffset, List<OrderKey> preOrderBy,
+      List<TableReference> tableReferences, List<CommonTableExpression> commonTableExpressions) implements Query {
 
     /**
      * returns "*" if no explicit projection.
@@ -312,13 +322,44 @@ public final class SqlParser {
    *          order specification applied to the combined result
    * @param limit
    *          optional limit applied after the set operation (-1 if not specified)
+   * @param limitCap
+   *          the original LIMIT clause value (-1 if none), applied as a hard cap
+   *          on the final window so WITH TIES peers never exceed the LIMIT row
+   *          count
    * @param offset
    *          number of rows to skip from the combined result (0 if not specified)
+   * @param fetchPercent
+   *          the FETCH PERCENT value (7.13 GR 7 b ii), or {@code null} when the
+   *          FETCH clause does not use PERCENT
+   * @param fetchWithTies
+   *          whether the FETCH clause carries WITH TIES (7.13 GR 7 d i)
    * @param commonTableExpressions
    *          the common table expressions that can be referenced from this query
    */
-  public record SetQuery(List<SetComponent> components, List<SetOrder> orderBy, int limit, int offset,
+  public record SetQuery(List<SetComponent> components, List<SetOrder> orderBy, int limit, int limitCap, int offset,
+      BigDecimal fetchPercent, boolean fetchWithTies,
       List<CommonTableExpression> commonTableExpressions) implements Query {
+  }
+
+  /**
+   * The row-count shape of a FETCH clause: an integer count, a PERCENT value, and
+   * the WITH TIES option in any combination (7.13 GR 7 b, GR 7 d i).
+   *
+   * @param count
+   *          the integer row count, {@code -1} when the clause uses PERCENT or no
+   *          clause is present
+   * @param percent
+   *          the FETCH PERCENT value (GR 7 b ii), or {@code null} when the clause
+   *          does not use PERCENT
+   * @param withTies
+   *          whether the clause carries WITH TIES (GR 7 d i)
+   */
+  record FetchShape(int count, BigDecimal percent, boolean withTies) {
+
+    /**
+     * The shape of an absent FETCH clause: no count, no percentage, no WITH TIES.
+     */
+    static final FetchShape NONE = new FetchShape(-1, null, false);
   }
 
   /**
@@ -845,18 +886,18 @@ public final class SqlParser {
 
   /**
    * Validates decimal bounds and binary lengths and rejects aggregate FILTER
-   * clauses and the unsupported FETCH options WITH TIES and PERCENT in one pass
-   * before query planning, optionally collecting row-count parameters and
-   * datetime dependencies.
+   * clauses and structurally invalid FETCH clauses in one pass before query
+   * planning, optionally collecting row-count parameters and datetime
+   * dependencies.
    *
    * @param statement
    *          parsed SELECT, including nested scopes
    * @param preparation
    *          optional preparation analysis destination
    * @throws IllegalArgumentException
-   *           if bounds are invalid, FILTER is present, or a FETCH clause uses
-   *           WITH TIES or PERCENT; the cause carries SQLState 42000, or 0A000
-   *           for the FETCH options
+   *           if bounds are invalid or FILTER is present; a FETCH clause violates
+   *           7.13 SR 32 (WITH TIES without ORDER BY, SQLState 42000), or uses
+   *           WITH TIES or PERCENT on VALUES (SQLState 0A000)
    */
   private static void validateExpressions(net.sf.jsqlparser.statement.select.Select statement,
       PreparationContext preparation) {
@@ -871,8 +912,8 @@ public final class SqlParser {
 
       /** {@inheritDoc} */
       @Override
-      protected void inspectFetch(Fetch fetch) {
-        rejectUnsupportedFetchOptions(fetch);
+      protected void inspectFetch(Fetch fetch, net.sf.jsqlparser.statement.select.Select scope) {
+        validateFetchScope(fetch, scope);
       }
 
       /** {@inheritDoc} */
@@ -1472,9 +1513,16 @@ public final class SqlParser {
     }
     // Derived tables and CTEs materialize their own relational operations.
     // The consuming SELECT uses only its own bounds, ordering, and DISTINCT.
-    final int limit = computeLimit(ps);
+    final FetchShape fetch = extractFetch(ps.getFetch());
+    final int limit = resolveLimit(ps.getLimit(), fetch);
+    final int limitCap = extractLimit(ps.getLimit());
     final int offset = computeOffset(ps);
     List<OrderKey> orderKeys = computeOrderKeys(ps, projection.labels(), projection.expressions(), tableRefs);
+    // 7.13 SR 32: WITH TIES retains the peers of the last counted row, so the
+    // rows must be ordered by the clause it applies to.
+    if (fetch.withTies() && orderKeys.isEmpty()) {
+      throw SqlExceptions.syntaxFailure("FETCH WITH TIES requires an ORDER BY clause");
+    }
     final boolean distinct = ps.getDistinct() != null;
 
     List<String> labels = projection.labels();
@@ -1520,9 +1568,9 @@ public final class SqlParser {
     GroupByInfo groupByInfo = parseGroupBy(ps.getGroupBy(), tableRefs);
 
     return new Select(labelsCopy, physicalCopy, fromInfo.tableName(), fromInfo.tableAlias(), combinedWhere, limit,
-        offset, orderCopy, distinct, false, List.of(), expressionCopy, expressionOrderCopy, wildcardCopy,
-        groupByInfo.expressions(), groupByInfo.groupingSets(), combinedHaving, -1, 0, List.of(), tableRefs,
-        List.copyOf(ctes));
+        limitCap, offset, fetch.percent(), fetch.withTies(), orderCopy, distinct, false, List.of(), expressionCopy,
+        expressionOrderCopy, wildcardCopy, groupByInfo.expressions(), groupByInfo.groupingSets(), combinedHaving, -1, 0,
+        List.of(), tableRefs, List.copyOf(ctes));
   }
 
   /**
@@ -1657,9 +1705,9 @@ public final class SqlParser {
     List<String> columnCopy = List.copyOf(columnNames);
     List<Expression> expressionCopy = List.copyOf(expressions);
     List<Integer> orderCopy = List.copyOf(expressionOrder);
-    return new Select(labelCopy, columnCopy, fromInfo.tableName(), fromInfo.tableAlias(), null, -1, 0, List.of(), false,
-        false, List.of(), expressionCopy, orderCopy, List.of(), List.of(), List.of(), null, -1, 0, List.of(), tableRefs,
-        List.copyOf(ctes));
+    return new Select(labelCopy, columnCopy, fromInfo.tableName(), fromInfo.tableAlias(), null, -1, -1, 0, null, false,
+        List.of(), false, false, List.of(), expressionCopy, orderCopy, List.of(), List.of(), List.of(), null, -1, 0,
+        List.of(), tableRefs, List.copyOf(ctes));
   }
 
   /**
@@ -1707,9 +1755,12 @@ public final class SqlParser {
     }
     List<SetOrder> orderBy = parseSetOrderBy(list.getOrderByElements());
     validateSetOrderPositions(orderBy, components.getFirst());
-    int limit = resolveLimit(list.getLimit(), list.getFetch());
+    FetchShape fetch = extractFetch(list.getFetch());
+    int limit = resolveLimit(list.getLimit(), fetch);
+    int limitCap = extractLimit(list.getLimit());
     int offset = extractOffset(list.getOffset());
-    return new SetQuery(List.copyOf(components), orderBy, limit, offset, List.copyOf(ctes));
+    return new SetQuery(List.copyOf(components), orderBy, limit, limitCap, offset, fetch.percent(), fetch.withTies(),
+        List.copyOf(ctes));
   }
 
   /**
@@ -1833,68 +1884,148 @@ public final class SqlParser {
   }
 
   /**
-   * Extract the row-count from a FETCH clause.
+   * Extract the row-count shape from a FETCH clause: an integer count, a PERCENT
+   * value, the WITH TIES option, or any combination (7.13 GR 7 b, GR 7 d i). The
+   * count is {@code -1} when the clause specifies PERCENT or no clause is
+   * present; an omitted count defaults to one row (GR 7 b iii).
    *
    * @param fetch
    *          FETCH clause (may be {@code null})
-   * @return the requested number of rows, {@code -1} when not specified
+   * @return the resolved fetch shape
    * @throws IllegalArgumentException
-   *           carrying SQLState 42000 for unsupported expressions, 2201W/2201X
-   *           for negative counts, 22003 for overflow, or 0A000 for the WITH TIES
-   *           and PERCENT options
+   *           carrying SQLState 42000 for unsupported expressions, 2201W for
+   *           negative counts or percentages, or 22003 for overflow
    */
-  private static int extractFetch(Fetch fetch) {
+  private static FetchShape extractFetch(Fetch fetch) {
     if (fetch == null) {
-      return -1;
+      return FetchShape.NONE;
     }
-    rejectUnsupportedFetchOptions(fetch);
+    boolean withTies = JSqlParserSupport.hasFetchOption(fetch, "WITH TIES");
+    if (JSqlParserSupport.hasFetchOption(fetch, "PERCENT")) {
+      Expression expression = fetch.getExpression();
+      if (expression == null) {
+        throw SqlExceptions.syntaxFailure("FETCH PERCENT requires a percentage value");
+      }
+      return new FetchShape(-1, extractPercentValue(expression), withTies);
+    }
     Expression expression = fetch.getExpression();
     if (expression == null) {
-      return 1;
+      return new FetchShape(1, null, withTies);
     }
-    return extractRowCount(expression, "FETCH");
+    return new FetchShape(extractRowCount(expression, "FETCH"), null, withTies);
   }
 
   /**
-   * Rejects the FETCH options the engine does not implement, WITH TIES and
-   * PERCENT. The row-count extraction reads only the count expression, so a query
-   * using either option would silently return wrong rows: WITH TIES must retain
-   * the peers of the last retained row (7.13 GR 7 d i), where peers are defined
-   * in 10.10, and PERCENT must retain the ceiling of the percentage of the result
-   * cardinality (7.13 GR 7 b ii). Called both when the plan extraction reads the
-   * clause and from the preparation-time expression validation, so nested
-   * subqueries are rejected even when data or pushdown would keep them from ever
-   * executing.
+   * Reads the FETCH PERCENT value as an exact decimal. JDBC parameters use a
+   * temporary zero during syntax validation; execution reparses the query after
+   * binding parameter values, like the integer row counts. The literal text is
+   * parsed exactly rather than through the engine's double parsing, which would
+   * underflow a tiny magnitude such as 1e-400 to zero and overflow a huge one
+   * such as 1e400 to infinity. The exact value then clamps to the engine bounds
+   * like the bound-parameter path, which does not change the result: any
+   * percentage at or above 100 retains the full result, and any positive
+   * percentage down to 1E-12 retains a single row.
+   *
+   * @param expression
+   *          the parsed percentage expression
+   * @return the clamped non-negative percentage value
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 for non-numeric expressions, or 2201W for a
+   *           negative percentage
+   */
+  private static BigDecimal extractPercentValue(Expression expression) {
+    if (expression instanceof JdbcParameter) {
+      return BigDecimal.ZERO;
+    }
+    Expression magnitude = expression;
+    char sign = '+';
+    if (expression instanceof SignedExpression signed) {
+      if (signed.getSign() != '+' && signed.getSign() != '-') {
+        throw SqlExceptions.syntaxFailure(
+            "FETCH PERCENT requires a nonnegative numeric literal: " + SqlExceptions.describe(expression));
+      }
+      magnitude = signed.getExpression();
+      sign = signed.getSign();
+    }
+    BigDecimal value;
+    if (magnitude instanceof LongValue literal) {
+      value = new BigDecimal(literal.getBigIntegerValue());
+    } else if (magnitude instanceof DoubleValue literal) {
+      // The literal text recovers the value exactly; reading the double would
+      // underflow a tiny magnitude such as 1e-400 to zero and overflow a huge
+      // one such as 1e400 to infinity, changing the computed window.
+      try {
+        value = new BigDecimal(literal.toString());
+      } catch (NumberFormatException e) {
+        throw SqlExceptions.syntaxFailure(
+            "FETCH PERCENT requires a nonnegative numeric literal: " + SqlExceptions.describe(expression));
+      }
+    } else {
+      throw SqlExceptions
+          .syntaxFailure("FETCH PERCENT requires a nonnegative numeric literal: " + SqlExceptions.describe(expression));
+    }
+    if (sign == '-') {
+      value = value.negate();
+    }
+    if (value.signum() < 0) {
+      SQLDataException failure = SqlExceptions.invalidRowCount("FETCH PERCENT", value);
+      throw new IllegalArgumentException(failure.getMessage(), failure);
+    }
+    return FetchSlicer.clampPercent(value);
+  }
+
+  /**
+   * Validates the structural rules of a FETCH clause before planning: WITH TIES
+   * requires an ORDER BY clause in the same query (7.13 SR 32), and the VALUES
+   * row-limiting scope does not implement WITH TIES or PERCENT yet. Plain count
+   * FETCH clauses on VALUES keep their existing treatment.
    *
    * @param fetch
    *          the parsed FETCH clause
+   * @param scope
+   *          the query owning the clause
    * @throws IllegalArgumentException
-   *           carrying SQLState 0A000 for the unsupported option
+   *           carrying SQLState 42000 for WITH TIES without ORDER BY, or 0A000
+   *           for WITH TIES or PERCENT on VALUES
    */
-  private static void rejectUnsupportedFetchOptions(Fetch fetch) {
-    List<String> parameters = fetch.getFetchParameters();
-    if (parameters.stream().anyMatch("WITH TIES"::equalsIgnoreCase)) {
-      throw SqlExceptions.unsupportedFeature("FETCH option WITH TIES is not supported; use ROWS ONLY");
+  private static void validateFetchScope(Fetch fetch, net.sf.jsqlparser.statement.select.Select scope) {
+    boolean withTies = JSqlParserSupport.hasFetchOption(fetch, "WITH TIES");
+    boolean percent = JSqlParserSupport.hasFetchOption(fetch, "PERCENT");
+    if (scope instanceof Values) {
+      if (withTies || percent) {
+        throw SqlExceptions
+            .unsupportedFeature("FETCH option " + (withTies ? "WITH TIES" : "PERCENT") + " is not supported on VALUES");
+      }
+      return;
     }
-    if (parameters.stream().anyMatch("PERCENT"::equalsIgnoreCase)) {
-      throw SqlExceptions.unsupportedFeature("FETCH option PERCENT is not supported; use ROWS ONLY");
+    if (withTies) {
+      var orderBy = scope.getOrderByElements();
+      if (orderBy == null || orderBy.isEmpty()) {
+        throw SqlExceptions.syntaxFailure("FETCH WITH TIES requires an ORDER BY clause");
+      }
     }
   }
 
   /**
    * Resolve the effective LIMIT by combining SQL LIMIT and FETCH clauses. When
-   * both are supplied (which is non-standard), the more restrictive value is
-   * returned so that the result set never exceeds either clause.
+   * both are supplied (which is non-standard), the more restrictive value bounds
+   * the counted window. WITH TIES may extend that window with the peers of the
+   * last counted row, and the original LIMIT clause caps the final window as a
+   * hard output limit (see {@link FetchSlicer#bounds}). A FETCH PERCENT
+   * contributes no integer count; its effective count is computed from the
+   * cardinality at run time and combined with an integer count by taking the more
+   * restrictive value then.
    *
    * @param limit
    *          LIMIT clause (may be {@code null})
    * @param fetch
-   *          FETCH clause (may be {@code null})
-   * @return the effective limit, or {@code -1} when neither clause is specified
+   *          the resolved FETCH shape
+   * @return the effective limit, or {@code -1} when neither clause specifies an
+   *         integer count
    */
-  private static int resolveLimit(Limit limit, Fetch fetch) {
+  private static int resolveLimit(Limit limit, FetchShape fetch) {
     int limitValue = extractLimit(limit);
-    int fetchValue = extractFetch(fetch);
+    int fetchValue = fetch.count();
     if (limitValue >= 0 && fetchValue >= 0) {
       return Math.min(limitValue, fetchValue);
     }
@@ -2700,7 +2831,7 @@ public final class SqlParser {
     List<Integer> orderCopy = List.copyOf(newExpressionOrder);
 
     return new Select(labelCopy, physicalCopy, select.table(), select.tableAlias(), select.where(), select.limit(),
-        select.offset(),
+        select.limitCap(), select.offset(), select.fetchPercent(), select.fetchWithTies(),
         select.hasMultipleTables()
             ? select.orderBy()
             : resolveOrderKeys(select.orderBy(), labelCopy, expressionCopy, null),
@@ -2739,10 +2870,10 @@ public final class SqlParser {
    */
   private static Select asSelectAll(Select select) {
     return new Select(List.of(), List.of(), select.table(), select.tableAlias(), select.where(), select.limit(),
-        select.offset(), select.orderBy(), select.distinct(), select.innerDistinct(), select.innerDistinctColumns(),
-        List.of(), List.of(), List.of(), select.groupByExpressions(), select.groupingSets(), select.having(),
-        select.preLimit(), select.preOffset(), select.preOrderBy(), select.tableReferences(),
-        select.commonTableExpressions());
+        select.limitCap(), select.offset(), select.fetchPercent(), select.fetchWithTies(), select.orderBy(),
+        select.distinct(), select.innerDistinct(), select.innerDistinctColumns(), List.of(), List.of(), List.of(),
+        select.groupByExpressions(), select.groupingSets(), select.having(), select.preLimit(), select.preOffset(),
+        select.preOrderBy(), select.tableReferences(), select.commonTableExpressions());
   }
 
   private static Map<String, List<QualifiedExpansionColumn>> normaliseQualifierColumns(
@@ -2938,11 +3069,6 @@ public final class SqlParser {
     return new AndExpression(left, right);
   }
 
-  // LIMIT
-  private static int computeLimit(PlainSelect ps) {
-    return resolveLimit(ps.getLimit(), ps.getFetch());
-  }
-
   private static int computeOffset(PlainSelect ps) {
     return extractOffset(ps.getOffset());
   }
@@ -3057,7 +3183,7 @@ public final class SqlParser {
       java.util.function.Function<Column, String> columnBinding) {
     Set<String> inputs = inputSchema == null ? null : MaterializedNames.lookupIndex(inputSchema).keySet();
     return new Select(select.labels(), select.columnNames(), select.table(), select.tableAlias(), select.where(),
-        select.limit(), select.offset(),
+        select.limit(), select.limitCap(), select.offset(), select.fetchPercent(), select.fetchWithTies(),
         resolveOrderKeys(select.orderBy(), select.labels(), select.expressions(), columnBinding, inputs),
         select.distinct(), select.innerDistinct(), select.innerDistinctColumns(), select.expressions(),
         select.expressionOrder(), select.qualifiedWildcards(), select.groupByExpressions(), select.groupingSets(),

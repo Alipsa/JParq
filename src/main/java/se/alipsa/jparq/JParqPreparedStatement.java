@@ -54,6 +54,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -93,6 +94,7 @@ import se.alipsa.jparq.engine.CorrelatedSubqueryRewriter;
 import se.alipsa.jparq.engine.CorrelationMappings;
 import se.alipsa.jparq.engine.DecimalCasts;
 import se.alipsa.jparq.engine.ExpressionEvaluator;
+import se.alipsa.jparq.engine.FetchSlicer;
 import se.alipsa.jparq.engine.HadoopConfigurations;
 import se.alipsa.jparq.engine.Identifier;
 import se.alipsa.jparq.engine.InMemoryRecordReader;
@@ -1933,8 +1935,9 @@ public class JParqPreparedStatement implements PreparedStatement {
     }
     coerceSetRows(componentRows, componentTypes, componentSchemas, sqlTypes, sourceSchemas);
     List<List<Object>> combined = evaluateSetOperation(components, componentRows, setKeyFunction(sqlTypes));
-    List<List<Object>> ordered = applySetOrdering(combined, labels, sqlTypes, sourceSchemas, parsedSetQuery.orderBy());
-    List<List<Object>> sliced = applySetLimitOffset(ordered, parsedSetQuery.limit(), parsedSetQuery.offset());
+    SetOrdering ordering = applySetOrdering(combined, labels, sqlTypes, sourceSchemas, parsedSetQuery.orderBy());
+    List<List<Object>> sliced = applySetLimitOffset(ordering, parsedSetQuery.limit(), parsedSetQuery.limitCap(),
+        parsedSetQuery.offset(), parsedSetQuery.fetchPercent(), parsedSetQuery.fetchWithTies());
     return JParqResultSet.materializedResult("set_operation_result", labels, sqlTypes, sliced, sourceSchemas);
   }
 
@@ -2490,7 +2493,8 @@ public class JParqPreparedStatement implements PreparedStatement {
    *          retained output schemas, including interval types
    * @param orderBy
    *          order specification parsed from the set operation query
-   * @return ordered rows (or the original rows when no ordering is requested)
+   * @return the ordered rows with their ORDER BY key values (or the original rows
+   *         without keys when no ordering is requested)
    * @throws SQLException
    *           if an ORDER BY key carries neither position, label, nor expression
    * @throws IllegalArgumentException
@@ -2498,10 +2502,10 @@ public class JParqPreparedStatement implements PreparedStatement {
    *           column cannot be resolved, even when the result is empty, with
    *           SQLState 42000
    */
-  private List<List<Object>> applySetOrdering(List<List<Object>> rows, List<String> labels, List<Integer> sqlTypes,
+  private SetOrdering applySetOrdering(List<List<Object>> rows, List<String> labels, List<Integer> sqlTypes,
       List<Schema> valueSchemas, List<SqlParser.SetOrder> orderBy) throws SQLException {
     if (orderBy == null || orderBy.isEmpty()) {
-      return rows;
+      return new SetOrdering(rows, List.of(), List.of());
     }
     // Resolve every key before the empty-result shortcut so invalid
     // positional references and unknown labels still fail on an empty result.
@@ -2554,7 +2558,7 @@ public class JParqPreparedStatement implements PreparedStatement {
       resolved.add(new ResolvedSetOrder(index, order.asc(), order.expression(), order.nullOrdering()));
     }
     if (rows.isEmpty()) {
-      return rows;
+      return new SetOrdering(rows, List.of(), List.of());
     }
     ValueExpressionEvaluator evaluator = null;
     Schema setOrderSchema = null;
@@ -2581,33 +2585,53 @@ public class JParqPreparedStatement implements PreparedStatement {
 
     sortableRows.sort((left, right) -> compareSetRows(left.keys(), right.keys(), resolved));
     List<List<Object>> sorted = new ArrayList<>(sortableRows.size());
+    List<List<Object>> sortedKeys = new ArrayList<>(sortableRows.size());
     for (SortableSetRow sortableRow : sortableRows) {
       sorted.add(sortableRow.row());
+      sortedKeys.add(sortableRow.keys());
     }
-    return sorted;
+    return new SetOrdering(sorted, sortedKeys, resolved);
   }
 
   /**
-   * Apply set operation OFFSET and LIMIT processing to the provided rows.
+   * Apply set operation OFFSET and FETCH processing to the provided rows using
+   * the 7.13 GR 6 and GR 7 row limiting rules: the OFFSET removal runs first, the
+   * FETCH count or PERCENT value bounds the window, WITH TIES retains the peers
+   * of the last retained row under the set sort specifications, and the
+   * non-standard LIMIT clause caps the final window as a hard output limit.
    *
-   * @param rows
-   *          ordered row data
+   * @param ordering
+   *          ordered rows with their ORDER BY key values
    * @param limit
    *          limit value (-1 to disable)
+   * @param limitCap
+   *          the original LIMIT clause value (-1 when absent), a hard cap on the
+   *          final window
    * @param offset
    *          number of rows to skip before emitting results
-   * @return a view of {@code rows} honoring the requested limit/offset
+   * @param percent
+   *          the FETCH PERCENT value (GR 7 b ii), or {@code null} when the clause
+   *          does not use PERCENT
+   * @param withTies
+   *          whether WITH TIES retains the peers of the last retained row
+   * @return a view of {@code rows} honoring the requested limit/offset/fetch
    */
-  private List<List<Object>> applySetLimitOffset(List<List<Object>> rows, int limit, int offset) {
+  private List<List<Object>> applySetLimitOffset(SetOrdering ordering, int limit, int limitCap, int offset,
+      BigDecimal percent, boolean withTies) {
+    List<List<Object>> rows = ordering.rows();
     if (rows.isEmpty()) {
       return rows;
     }
-    int start = Math.max(0, offset);
-    if (start >= rows.size()) {
-      return List.of();
+    BiPredicate<List<Object>, List<Object>> peers = null;
+    if (withTies && !ordering.keys().isEmpty()) {
+      List<ResolvedSetOrder> orders = ordering.orders();
+      peers = (left, right) -> compareSetRows(left, right, orders) == 0;
     }
-    int end = limit >= 0 ? Math.min(rows.size(), start + limit) : rows.size();
-    return new ArrayList<>(rows.subList(start, end));
+    // The peer relation reads the ORDER BY key values, so the window scans the
+    // aligned key list; the resulting bounds index the output rows.
+    List<List<Object>> window = ordering.keys().isEmpty() ? rows : ordering.keys();
+    FetchSlicer.Bounds bounds = FetchSlicer.bounds(window, offset, limit, limitCap, percent, withTies, peers);
+    return new ArrayList<>(rows.subList(bounds.start(), bounds.end()));
   }
 
   /**
@@ -3002,6 +3026,21 @@ public class JParqPreparedStatement implements PreparedStatement {
   }
 
   private record SortableSetRow(List<Object> row, List<Object> keys) {
+  }
+
+  /**
+   * Ordered set operation output with its ORDER BY key values.
+   *
+   * @param rows
+   *          the ordered rows
+   * @param keys
+   *          the rows' ORDER BY key values, aligned with the rows; empty when the
+   *          query has no ORDER BY
+   * @param orders
+   *          the resolved order directives the keys were computed under; empty
+   *          when the query has no ORDER BY
+   */
+  private record SetOrdering(List<List<Object>> rows, List<List<Object>> keys, List<ResolvedSetOrder> orders) {
   }
 
   /**
@@ -7377,18 +7416,23 @@ public class JParqPreparedStatement implements PreparedStatement {
   }
 
   /**
-   * Normalizes integral numeric row-count parameters without altering other
-   * bindings.
+   * Normalizes numeric row-count parameters without altering other bindings.
+   * Integer clauses require a nonnegative integer; a FETCH PERCENT value may be
+   * any nonnegative decimal because the effective count is the ceiling of the
+   * percentage of the cardinality.
    *
    * @param value
    *          the bound parameter value
    * @param clause
-   *          the LIMIT, OFFSET, or FETCH clause name
-   * @return an integer row count
+   *          the LIMIT, OFFSET, FETCH, or FETCH PERCENT clause name
+   * @return an integer row count, or a decimal percentage for FETCH PERCENT
    * @throws SQLDataException
    *           for invalid row counts, invalid numeric text, or integer overflow
    */
-  private int normalizeRowCountParameter(Object value, String clause) throws SQLDataException {
+  private Object normalizeRowCountParameter(Object value, String clause) throws SQLDataException {
+    if (JSqlParserSupport.FETCH_PERCENT_CLAUSE.equals(clause)) {
+      return normalizePercentParameter(value, clause);
+    }
     if (!(value instanceof Number) && !(value instanceof String) && !(value instanceof Character)) {
       throw SqlExceptions.invalidRowCount(clause, value);
     }
@@ -7410,6 +7454,43 @@ public class JParqPreparedStatement implements PreparedStatement {
           clause + " row count exceeds " + Integer.MAX_VALUE + ": " + SqlExceptions.diagnosticValue(value), "22003");
     }
     return decimal.intValueExact();
+  }
+
+  /**
+   * Normalizes a FETCH PERCENT value: any nonnegative decimal is accepted, and
+   * values outside (0, 100] clamp to the engine bounds. Clamping does not change
+   * the result: any percentage at or above 100 retains the full result, and any
+   * positive percentage down to 1E-12 retains a single row at the largest
+   * possible cardinality. The clamp also normalizes a zero of any scale, because
+   * rendering expands an extreme exponent — including one on a zero — into a huge
+   * digit string.
+   *
+   * @param value
+   *          the bound parameter value
+   * @param clause
+   *          the FETCH PERCENT clause name
+   * @return the clamped nonnegative percentage
+   * @throws SQLDataException
+   *           for a negative, non-finite, or nonnumeric percentage
+   */
+  private BigDecimal normalizePercentParameter(Object value, String clause) throws SQLDataException {
+    if (!(value instanceof Number) && !(value instanceof String) && !(value instanceof Character)) {
+      throw SqlExceptions.invalidRowCount(clause, value);
+    }
+    BigDecimal decimal;
+    try {
+      decimal = new BigDecimal(value.toString().trim());
+    } catch (NumberFormatException e) {
+      if (value instanceof String || value instanceof Character) {
+        throw new SQLDataException(
+            "Invalid numeric text for " + clause + " value: " + SqlExceptions.diagnosticValue(value), "22018", e);
+      }
+      throw SqlExceptions.invalidRowCount(clause, value);
+    }
+    if (decimal.signum() < 0) {
+      throw SqlExceptions.invalidRowCount(clause, value);
+    }
+    return FetchSlicer.clampPercent(decimal);
   }
 
   private String renderLiteral(Object value) throws SQLException {
