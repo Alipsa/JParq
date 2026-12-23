@@ -878,6 +878,7 @@ public final class SqlParser {
     SqlExpressionNormalizer.normalize(stmt);
     RelationQualifierValidation.validate(stmt);
     ArrayQueryValidation.validate(stmt, table -> null, skipIntervalOperands);
+    ReservedIdentifierValidation.validate(stmt);
     if (preparation != null) {
       preparation.statement = stmt;
     }

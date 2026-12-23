@@ -430,6 +430,20 @@ public class FetchTest {
   }
 
   /**
+   * Verifies a LIMIT written after the set-level FETCH is applied as a hard cap
+   * on the final result: the Manticore parser keeps the trailing clause that
+   * JSqlParser 5.4 dropped (#758, JSQLParser/JSqlParser#3037).
+   *
+   * @throws SQLException
+   *           if the query fails
+   */
+  @Test
+  void trailingLimitAfterSetFetchCapsTheResult() throws SQLException {
+    assertEquals(3, countRows("SELECT carb FROM mtcars UNION ALL SELECT carb FROM mtcars "
+        + "ORDER BY carb FETCH FIRST 5 ROWS ONLY LIMIT 3"));
+  }
+
+  /**
    * Verifies Syntax Rule 32: WITH TIES requires an ORDER BY clause in the same
    * query expression, rejected with SQLState 42000 at preparation.
    *

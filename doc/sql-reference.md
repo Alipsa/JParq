@@ -80,10 +80,11 @@ SQLState `42000`; use a derived table or CTE to expose their computed values as 
   the OFFSET removal (7.13 GR 7 b ii, NOTE 251). A percentage above the cardinality clamps to the
   full result, and `FETCH FIRST n PERCENT ROWS WITH TIES` applies both rules.
 - Combining `LIMIT` with `FETCH` is non-standard; the `LIMIT` row count acts as a hard cap on the
-  final result, so `WITH TIES` peers never extend the result beyond the `LIMIT` row count. In set
-  operations write `LIMIT` or `OFFSET` before `FETCH`: JSqlParser 5.4 drops a row-limiting clause
-  written after `FETCH` in that position
-  ([JSQLParser/JSqlParser#3037](https://github.com/JSQLParser/JSqlParser/issues/3037)).
+  final result, so `WITH TIES` peers never extend the result beyond the `LIMIT` row count. A
+  `LIMIT` or `OFFSET` written after the set-level `FETCH` is applied as well (the parser keeps the
+  trailing clause,
+  [JSQLParser/JSqlParser#3037](https://github.com/JSQLParser/JSqlParser/issues/3037)); prefer the
+  standard `OFFSET`-before-`FETCH` ordering.
 - `WITH TIES` and `PERCENT` on `VALUES` queries remain rejected with SQLState `0A000`; row limiting
   on `VALUES` is tracked in [#754](https://github.com/Alipsa/JParq/issues/754).
 
