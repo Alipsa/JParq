@@ -1,6 +1,7 @@
 package se.alipsa.jparq.engine;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -9,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
@@ -36,6 +38,10 @@ public final class QueryProcessor implements AutoCloseable {
   private final SubqueryExecutor subqueryExecutor;
   private final int preLimit;
   private final int offset;
+  private final BigDecimal fetchPercent;
+  private final boolean fetchWithTies;
+  private final boolean fetchWindow;
+  private final boolean buffered;
   private final int preOffset;
   private final List<SqlParser.OrderKey> preOrderBy;
   private final boolean hasPreStage;
@@ -81,6 +87,8 @@ public final class QueryProcessor implements AutoCloseable {
     private SubqueryExecutor subqueryExecutor;
     private int preLimit = -1;
     private int offset;
+    private BigDecimal fetchPercent;
+    private boolean fetchWithTies;
     private int preOffset;
     private List<SqlParser.OrderKey> preOrderBy = List.of();
     private List<String> distinctColumns;
@@ -230,6 +238,32 @@ public final class QueryProcessor implements AutoCloseable {
      */
     public Options offset(int offset) {
       this.offset = Math.max(0, offset);
+      return this;
+    }
+
+    /**
+     * Provide the FETCH PERCENT value (7.13 GR 7 b ii). A percentage forces
+     * buffering because the effective count depends on the full cardinality.
+     *
+     * @param fetchPercent
+     *          the percentage value, or {@code null} when the FETCH clause does not
+     *          use PERCENT
+     * @return {@code this} for chaining
+     */
+    public Options fetchPercent(BigDecimal fetchPercent) {
+      this.fetchPercent = fetchPercent;
+      return this;
+    }
+
+    /**
+     * Enable WITH TIES peer retention (7.13 GR 7 d i) for the buffered result.
+     *
+     * @param fetchWithTies
+     *          whether the FETCH clause carries WITH TIES
+     * @return {@code this} for chaining
+     */
+    public Options fetchWithTies(boolean fetchWithTies) {
+      this.fetchWithTies = fetchWithTies;
       return this;
     }
 
@@ -405,6 +439,10 @@ public final class QueryProcessor implements AutoCloseable {
         : opts.preStageDistinctColumns;
     this.orderBy = canonicalizeOrderKeys(opts.orderBy);
     this.orderByExpressions = normalizeOrderByExpressions(opts.orderByExpressions);
+    this.fetchPercent = opts.fetchPercent;
+    this.fetchWithTies = opts.fetchWithTies;
+    this.fetchWindow = fetchPercent != null || fetchWithTies;
+    this.buffered = !this.orderBy.isEmpty() || hasPreStage || windowed || fetchWindow;
     this.evaluator = (opts.schema != null)
         ? new ExpressionEvaluator(opts.schema, subqueryExecutor, outerQualifiers, qualifierColumnMapping,
             unqualifiedColumnMapping)
@@ -421,7 +459,7 @@ public final class QueryProcessor implements AutoCloseable {
       registerDistinct(firstAlreadyRead);
     }
 
-    if (!this.orderBy.isEmpty() || hasPreStage || windowed) {
+    if (buffered) {
       // Buffered input includes firstAlreadyRead; it has not been emitted from
       // this processor, regardless of the caller's streaming-prefetch hint.
       this.emitted = 0;
@@ -529,22 +567,39 @@ public final class QueryProcessor implements AutoCloseable {
 
       // Building the comparator resolves each key once, so invalid positional
       // references fail even when there is nothing to sort.
+      final Comparator<GenericRecord> orderComparator;
       if (!orderBy.isEmpty() && sortSchema != null) {
-        Comparator<GenericRecord> comparator = buildComparator(sortSchema, orderBy);
+        orderComparator = buildComparator(sortSchema, orderBy);
         if (buf.size() > 1) {
-          buf.sort(comparator);
+          buf.sort(orderComparator);
         }
+      } else {
+        orderComparator = null;
       }
 
-      this.sorted = buf;
       int effectiveOffset = Math.max(0, offset - preOffsetApplied);
-      if (effectiveOffset >= sorted.size()) {
-        this.idx = sorted.size();
-        this.skipped = offset;
+      if (fetchWindow) {
+        // 7.13 GR 7: the OFFSET removal runs first (GR 6), the percentage count
+        // scales the cardinality before the offset removal (NOTE 251), and
+        // WITH TIES retains the peers of the last retained row (GR 7 d i). The
+        // truncated buffer is the whole window, so the emitted-count limit check
+        // does not apply to it.
+        BiPredicate<GenericRecord, GenericRecord> arePeers = orderComparator == null
+            ? null
+            : (a, b) -> orderComparator.compare(a, b) == 0;
+        FetchSlicer.Bounds bounds = FetchSlicer.bounds(buf, effectiveOffset, limit, fetchPercent, fetchWithTies,
+            arePeers);
+        this.sorted = new ArrayList<>(buf.subList(bounds.start(), bounds.end()));
+        this.idx = 0;
       } else {
-        this.idx = effectiveOffset;
-        this.skipped = offset;
+        this.sorted = buf;
+        if (effectiveOffset >= sorted.size()) {
+          this.idx = sorted.size();
+        } else {
+          this.idx = effectiveOffset;
+        }
       }
+      this.skipped = offset;
     } catch (IOException e) {
       throw new RuntimeException("ORDER BY buffer/sort failed", e);
     }
@@ -792,12 +847,14 @@ public final class QueryProcessor implements AutoCloseable {
    *           on read error
    */
   public GenericRecord nextMatching() throws IOException {
-    if (limit >= 0 && emitted >= limit) {
+    // A fetch window truncates the buffer to its exact surviving rows, so the
+    // emitted-count check must not cut the WITH TIES peers short.
+    if (!fetchWindow && limit >= 0 && emitted >= limit) {
       return null;
     }
 
     // ORDER BY path: consume from sorted buffer
-    if (!orderBy.isEmpty() || hasPreStage || windowed) {
+    if (buffered) {
       if (sorted == null || idx >= sorted.size()) {
         return null;
       }

@@ -73,11 +73,18 @@ SQLState `42000`; use a derived table or CTE to expose their computed values as 
 - Standard `OFFSET ... FETCH FIRST/NEXT ... ROWS ONLY`
 - `LIMIT` and `OFFSET`, including the PostgreSQL shorthand `LIMIT n OFFSET m`
 - MySQL-style `LIMIT offset, count` is rejected with SQLState `0A000`; use `OFFSET` and `LIMIT`.
-- The `WITH TIES` and `PERCENT` options of the `FETCH` clause are not yet implemented and are
-  rejected with SQLState `0A000` instead of returning wrong rows
-  ([#378](https://github.com/Alipsa/JParq/issues/378)); only `{ROW | ROWS} ONLY` is supported.
+- `WITH TIES` retains the peers of the last retained row under the sort specifications (7.13 GR 7 d
+  i; peers are rows whose ORDER BY keys compare equal, 10.10 GR 1 i). `WITH TIES` requires an
+  `ORDER BY` clause in the same query (7.13 SR 32) and is rejected with SQLState `42000` without one.
+- `PERCENT` bounds the window by `CEILING(FFP * LOCT / 100)`, where LOCT is the cardinality before
+  the OFFSET removal (7.13 GR 7 b ii, NOTE 251). A percentage above the cardinality clamps to the
+  full result, and `FETCH FIRST n PERCENT ROWS WITH TIES` applies both rules.
+- `WITH TIES` and `PERCENT` on `VALUES` queries remain rejected with SQLState `0A000`; row limiting
+  on `VALUES` is tracked in [#754](https://github.com/Alipsa/JParq/issues/754).
 
-Row counts accept non-negative integer literals and bound JDBC parameters up to `2147483647`.
+Row counts accept non-negative integer literals and bound JDBC parameters up to `2147483647`. A
+row count of zero, literal or computed, yields an empty result; the 7.13 GR 7 c data exception for
+a count below one is not raised.
 
 | Row count | Result |
 | --- | --- |
@@ -88,6 +95,9 @@ Row counts accept non-negative integer literals and bound JDBC parameters up to 
 | Values above `2147483647` | `22003` |
 | Negative counts, and NULL, fractional, or non-finite numeric parameters | `SQLDataException`: `2201X` for `OFFSET`, `2201W` for `LIMIT`/`FETCH` |
 | Other expressions (bitwise NOT, arithmetic, subqueries, literal `NULL`) | `42000` |
+
+A `FETCH ... PERCENT` parameter accepts any non-negative numeric value, fractional included; the
+ceiling formula above rounds it. Invalid text is `22018`, and a negative or NULL value is `2201W`.
 
 ### Joins
 
@@ -574,7 +584,7 @@ Window aggregates with `OVER` retain their existing restrictions on `DISTINCT`.
 ### DISTINCT and row limits on grouped results
 
 - Grouped and global aggregate queries apply `DISTINCT` to their projected result tuples, and apply `OFFSET`,
-  `LIMIT`, and `FETCH ... ROWS ONLY` after grouping, `HAVING`, and ordering.
+  `LIMIT`, and `FETCH` row limits — including `WITH TIES` and `PERCENT` — after grouping, `HAVING`, and ordering.
 - Value-inferred decimal bounds and interval declarations use the full aggregate result after `DISTINCT` and before
   row limits, so metadata is consistent across pages. After inference, the result set keeps only the requested rows.
 
@@ -729,7 +739,8 @@ SELECT n FROM r ORDER BY n
 ## Set operations
 
 - Trailing `LIMIT`, `OFFSET`, and `FETCH` apply to the combined result, with or without `ORDER BY`.
-  Parenthesized branches keep their own row bounds.
+  A set-level `FETCH ... WITH TIES` requires `ORDER BY` (7.13 SR 32) and is rejected with SQLState
+  `42000` without one. Parenthesized branches keep their own row bounds.
 - Values are converted to the common type before set comparison. Metadata reports the common type and decimal
   bounds, including for empty results.
 
@@ -1255,7 +1266,7 @@ and after a result has been returned.
 
 | SQLState | Meaning in JParq |
 | --- | --- |
-| `0A000` | Feature not supported (some interval qualifiers, `LIMIT offset, count`, `FETCH ... WITH TIES`/`PERCENT`, LOB array elements) |
+| `0A000` | Feature not supported (some interval qualifiers, `LIMIT offset, count`, `FETCH ... WITH TIES`/`PERCENT` on `VALUES`, LOB array elements) |
 | `21000` | Scalar subquery returned more than one row |
 | `22001` | Cast result does not fit the character length |
 | `22003` | Numeric value out of range or overflow |
@@ -1303,4 +1314,3 @@ These are known gaps relative to the SQL standard or expected behavior. Each is 
 | Equivalent correlation names are not rejected throughout the FROM clause | [#482](https://github.com/Alipsa/JParq/issues/482) |
 | Recursive CTEs expose no numeric declaration, so they cannot combine in `CASE` and `DISTINCT` numeric branches | [#565](https://github.com/Alipsa/JParq/issues/565) |
 | Window `SUM`/`AVG` over `INTERVAL` values is unsupported (`0A000`) | [#676](https://github.com/Alipsa/JParq/issues/676) |
-| `FETCH ... WITH TIES` and `FETCH ... PERCENT` are rejected (`0A000`) until implemented | [#378](https://github.com/Alipsa/JParq/issues/378) |

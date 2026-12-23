@@ -29,6 +29,7 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import javax.sql.rowset.serial.SerialBlob;
 import net.sf.jsqlparser.expression.Expression;
@@ -45,6 +46,7 @@ import se.alipsa.jparq.engine.ColumnMappingUtil;
 import se.alipsa.jparq.engine.ColumnsUsed;
 import se.alipsa.jparq.engine.CorrelationContextBuilder;
 import se.alipsa.jparq.engine.CorrelationMappings;
+import se.alipsa.jparq.engine.FetchSlicer;
 import se.alipsa.jparq.engine.Identifier;
 import se.alipsa.jparq.engine.JSqlParserSupport;
 import se.alipsa.jparq.engine.JdbcConversions;
@@ -356,10 +358,10 @@ public class JParqResultSet extends ResultSetAdapter {
         AggregateFunctions.AggregateResult result = AggregateFunctions.evaluate(reader, aggregatePlan,
             effectiveResidual, select.having(), select.orderBy(), subqueryExecutor, queryQualifiers, qualifierMapping,
             enrichedUnqualifiedMapping, correlationContext);
-        List<List<Object>> distinctRows = distinctAggregateRows(result.rows(), select.distinct());
+        DistinctAggregateRows distinct = distinctAggregateRows(result.rows(), result.sortKeys(), select.distinct());
         this.aggregateInferredMetadata = new AggregateResultSetMetaData(labels, result.sqlTypes(), tableName,
-            tableSchema, tableCatalog, distinctRows);
-        this.aggregateRows = sliceAggregateRows(distinctRows, select);
+            tableSchema, tableCatalog, distinct.rows());
+        this.aggregateRows = sliceAggregateRows(distinct.rows(), distinct.keys(), select);
       } catch (Exception e) {
         // Aggregate plans of nested shapes may carry private bindings; the
         // diagnostics renderer keeps them out of the reported message.
@@ -410,7 +412,8 @@ public class JParqResultSet extends ResultSetAdapter {
         List<String> distinctProjection = resolveDistinctColumns(select);
         QueryProcessor.Options options = QueryProcessor.Options.builder().schema(reader.schema())
             .distinct(select.distinct()).distinctColumns(distinctProjection).distinctExpressions(select.expressions())
-            .orderBy(select.orderBy()).subqueryExecutor(subqueryExecutor).outerQualifiers(queryQualifiers)
+            .orderBy(select.orderBy()).fetchPercent(select.fetchPercent()).fetchWithTies(select.fetchWithTies())
+            .subqueryExecutor(subqueryExecutor).outerQualifiers(queryQualifiers)
             .qualifierColumnMapping(this.qualifierColumnMapping).unqualifiedColumnMapping(this.unqualifiedColumnMapping)
             .offset(select.offset()).windowPlan(windowPlan).orderByExpressions(orderByExpressions);
         List<String> projectionColumns = requestedColumns;
@@ -499,11 +502,15 @@ public class JParqResultSet extends ResultSetAdapter {
       final boolean match = effectiveResidual == null || evaluator.eval(effectiveResidual, first);
 
       var order = select.orderBy();
+      // A FETCH window needs the full buffer to compute its cardinality or its
+      // peers, so it always consumes the prefetched first row through the
+      // processor instead of emitting it directly.
+      boolean fetchWindow = select.fetchPercent() != null || select.fetchWithTies();
       // Window processing buffers the first row too, so consume it through the
       // processor exactly once.
       boolean usePrefetchedAsCurrent = match && select.limit() != 0 && select.offset() == 0
           && (windowPlan == null || windowPlan.isEmpty());
-      if (order == null || order.isEmpty()) {
+      if ((order == null || order.isEmpty()) && !fetchWindow) {
         int initialEmitted = usePrefetchedAsCurrent ? 1 : 0;
         List<String> distinctProjection = resolveDistinctColumns(select);
         QueryProcessor.Options options = QueryProcessor.Options.builder().schema(schema).initialEmitted(initialEmitted)
@@ -518,7 +525,8 @@ public class JParqResultSet extends ResultSetAdapter {
         List<String> distinctProjection = resolveDistinctColumns(select);
         QueryProcessor.Options options = QueryProcessor.Options.builder().schema(schema).distinct(select.distinct())
             .distinctColumns(distinctProjection).distinctExpressions(select.expressions()).orderBy(order)
-            .firstAlreadyRead(first).subqueryExecutor(subqueryExecutor).outerQualifiers(queryQualifiers)
+            .fetchPercent(select.fetchPercent()).fetchWithTies(select.fetchWithTies()).firstAlreadyRead(first)
+            .subqueryExecutor(subqueryExecutor).outerQualifiers(queryQualifiers)
             .qualifierColumnMapping(this.qualifierColumnMapping).unqualifiedColumnMapping(this.unqualifiedColumnMapping)
             .offset(select.offset()).windowPlan(windowPlan).orderByExpressions(orderByExpressions);
         this.qp = new QueryProcessor(reader, proj, effectiveResidual, select.limit(), options);
@@ -578,44 +586,72 @@ public class JParqResultSet extends ResultSetAdapter {
   }
 
   /**
-   * Applies DISTINCT to projected aggregate tuples while preserving their
-   * ordering. The full output remains available for metadata inference before row
-   * limits are applied.
+   * DISTINCT-filtered aggregate output with its ORDER BY key values.
    *
    * @param rows
-   *          ordered aggregate output
-   * @param distinct
-   *          whether to remove duplicate projected tuples
-   * @return the full distinct result, or the original rows without DISTINCT
+   *          the surviving projected tuples in order
+   * @param keys
+   *          the surviving rows' ORDER BY key values, aligned with the rows
    */
-  private static List<List<Object>> distinctAggregateRows(List<List<Object>> rows, boolean distinct) {
-    List<List<Object>> output = rows;
-    if (distinct) {
-      output = new ArrayList<>();
-      Set<List<Object>> seen = new LinkedHashSet<>();
-      for (List<Object> row : rows) {
-        if (seen.add(RelationalKeys.row(row))) {
-          output.add(row);
-        }
-      }
-    }
-    return output;
+  private record DistinctAggregateRows(List<List<Object>> rows, List<List<Object>> keys) {
   }
 
   /**
-   * Slices ordered distinct aggregate output using overflow-safe bounds.
+   * Applies DISTINCT to projected aggregate tuples and their ORDER BY key values
+   * while preserving their ordering. The full output remains available for
+   * metadata inference before row limits are applied.
+   *
+   * @param rows
+   *          ordered aggregate output
+   * @param keys
+   *          the rows' ORDER BY key values, aligned with the rows; may be empty
+   * @param distinct
+   *          whether to remove duplicate projected tuples
+   * @return the distinct rows and their aligned key values, or the original
+   *         inputs without DISTINCT
+   */
+  private static DistinctAggregateRows distinctAggregateRows(List<List<Object>> rows, List<List<Object>> keys,
+      boolean distinct) {
+    if (!distinct) {
+      return new DistinctAggregateRows(rows, keys);
+    }
+    List<List<Object>> output = new ArrayList<>();
+    List<List<Object>> outputKeys = new ArrayList<>();
+    Set<List<Object>> seen = new LinkedHashSet<>();
+    for (int index = 0; index < rows.size(); index++) {
+      if (seen.add(RelationalKeys.row(rows.get(index)))) {
+        output.add(rows.get(index));
+        outputKeys.add(index < keys.size() ? keys.get(index) : List.of());
+      }
+    }
+    return new DistinctAggregateRows(output, outputKeys);
+  }
+
+  /**
+   * Slices ordered distinct aggregate output using the 7.13 GR 6 and GR 7 row
+   * limiting rules: the OFFSET removal runs first, the FETCH count or PERCENT
+   * value bounds the window, and WITH TIES retains the peers of the last retained
+   * row under the sort specifications.
    *
    * @param rows
    *          full ordered result after DISTINCT
+   * @param sortKeys
+   *          the rows' ORDER BY key values, aligned with the rows
    * @param select
-   *          query supplying OFFSET and LIMIT
+   *          query supplying OFFSET, LIMIT, and the FETCH shape
    * @return a mutable list of the surviving rows
    */
-  private static List<List<Object>> sliceAggregateRows(List<List<Object>> rows, SqlParser.Select select) {
-    int start = Math.min(Math.max(0, select.offset()), rows.size());
-    int remaining = rows.size() - start;
-    int count = select.limit() < 0 ? remaining : Math.min(select.limit(), remaining);
-    return new ArrayList<>(rows.subList(start, start + count));
+  private static List<List<Object>> sliceAggregateRows(List<List<Object>> rows, List<List<Object>> sortKeys,
+      SqlParser.Select select) {
+    BiPredicate<List<Object>, List<Object>> peers = select.fetchWithTies() && !sortKeys.isEmpty()
+        ? AggregateFunctions.peersPredicate(select.orderBy())
+        : null;
+    // The peer relation reads the ORDER BY key values, so the window scans the
+    // aligned key list; the resulting bounds index the output rows.
+    List<List<Object>> window = sortKeys.isEmpty() ? rows : sortKeys;
+    FetchSlicer.Bounds bounds = FetchSlicer.bounds(window, select.offset(), select.limit(), select.fetchPercent(),
+        select.fetchWithTies(), peers);
+    return new ArrayList<>(rows.subList(bounds.start(), bounds.end()));
   }
 
   @Override
