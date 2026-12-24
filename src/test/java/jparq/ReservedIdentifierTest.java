@@ -81,6 +81,25 @@ class ReservedIdentifierTest {
   }
 
   /**
+   * Evaluates a single-row, single-column query and returns its first column as
+   * an int.
+   *
+   * @param sql
+   *          query to execute
+   * @return the integer value of the first column of the first row
+   * @throws SQLException
+   *           if preparation or execution fails
+   */
+  private int firstInt(String sql) throws SQLException {
+    try (Connection connection = connect();
+        PreparedStatement statement = connection.prepareStatement(sql);
+        ResultSet rows = statement.executeQuery()) {
+      assertTrue(rows.next(), sql);
+      return rows.getInt(1);
+    }
+  }
+
+  /**
    * Rejects CTE names the parser newly accepts but the standard reserves.
    *
    * @param name
@@ -261,9 +280,10 @@ class ReservedIdentifierTest {
   }
 
   /**
-   * Rejects reserved words as qualifiers of a qualified wildcard projection; the
-   * 5.2 SR 26 rule applies to every regular identifier, including the table
-   * qualifier of a {@code <table qualifier>.*} projection.
+   * Rejects reserved words as qualifiers of a qualified wildcard projection,
+   * including a wildcard nested inside a function, aggregate, or array
+   * constructor; the 5.2 SR 26 rule applies to every regular identifier,
+   * including the table qualifier of a {@code <table qualifier>.*} form.
    *
    * @throws SQLException
    *           if connection setup fails
@@ -275,6 +295,11 @@ class ReservedIdentifierTest {
           "SELECT only.* FROM mtcars AS \"only\"", "SELECT between.* FROM mtcars AS \"between\"",
           "SELECT * FROM (SELECT only.* FROM mtcars AS \"only\") d",
           "SELECT carb FROM mtcars UNION ALL SELECT between.* FROM mtcars AS \"between\"",
+          "SELECT COUNT(between.*) FROM mtcars AS \"between\"",
+          "SELECT COUNT(only.*) FROM mtcars AS \"only\" WHERE carb > 100",
+          "SELECT ARRAY[only.*] FROM mtcars AS \"only\" WHERE carb > 100",
+          "SELECT JSON_OBJECT(only.*) FROM mtcars AS \"only\" LIMIT 1",
+          "SELECT * FROM (SELECT SUM(only.*) AS n FROM mtcars AS \"only\") d",
       }) {
         var error = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
         assertEquals("42000", error.getSQLState(), sql);
@@ -323,8 +348,10 @@ class ReservedIdentifierTest {
   }
 
   /**
-   * Runs qualified wildcard projections with a plain and a quoted qualifier; the
-   * qualifier is a regular identifier, so only reserved words are rejected.
+   * Runs qualified wildcard projections with a plain and a quoted qualifier,
+   * including a wildcard nested inside an aggregate; the qualifier is a regular
+   * identifier, so only reserved words are rejected. The qualified asterisk
+   * inside expressions is itself non-standard and stays accepted for now (#767).
    *
    * @throws SQLException
    *           if execution fails
@@ -333,6 +360,8 @@ class ReservedIdentifierTest {
   void acceptsQualifiedWildcards() throws SQLException {
     assertEquals(32, countRows("SELECT m.* FROM mtcars m"));
     assertEquals(32, countRows("SELECT \"only\".* FROM mtcars AS \"only\""));
+    assertEquals(32, firstInt("SELECT COUNT(m.*) FROM mtcars m"));
+    assertEquals(32, firstInt("SELECT COUNT(\"only\".*) FROM mtcars AS \"only\""));
   }
 
   /**

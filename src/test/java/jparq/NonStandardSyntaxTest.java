@@ -211,7 +211,7 @@ class NonStandardSyntaxTest {
    * Rejects unparenthesized predicate operands of IS NULL tests; the 8.8 &lt;null
    * predicate&gt; applies {@code IS [ NOT ] NULL} to a &lt;row value
    * predicand&gt; (7.2), which a comparison, IN, BETWEEN, LIKE, DISTINCT,
-   * quantified comparison, or the dialect {@code ~} operator is not.
+   * OVERLAPS, quantified comparison, or the dialect {@code ~} operator is not.
    *
    * @throws SQLException
    *           if connection setup fails
@@ -228,6 +228,10 @@ class NonStandardSyntaxTest {
         "SELECT carb IS DISTINCT FROM 8 IS NULL FROM mtcars", "SELECT carb ~ '8' IS NULL FROM mtcars",
         "SELECT carb = ANY (SELECT carb FROM mtcars) IS NULL FROM mtcars",
         "SELECT carb > ALL (SELECT carb FROM mtcars) IS NULL FROM mtcars",
+        "SELECT carb FROM mtcars WHERE (DATE '2020-01-01', DATE '2020-02-01') OVERLAPS (DATE '2020-01-15', DATE '2020-03-01') IS NULL",
+        "SELECT carb FROM mtcars WHERE carb > 100 AND (DATE '2020-01-01', DATE '2020-02-01') OVERLAPS (DATE '2020-01-15', DATE '2020-03-01') IS NULL",
+        "SELECT carb FROM mtcars WHERE (DATE '2020-01-01', DATE '2020-02-01') OVERLAPS (DATE '2020-01-15', DATE '2020-03-01') IS NOT NULL",
+        "SELECT (SELECT carb FROM mtcars WHERE (DATE '2020-01-01', DATE '2020-02-01') OVERLAPS (DATE '2020-01-15', DATE '2020-03-01') IS NULL) AS n",
         "SELECT (SELECT carb = 8 IS NULL FROM mtcars) AS n",
         "WITH c AS (SELECT carb = 8 IS NULL AS n FROM mtcars) SELECT * FROM c",
         "SELECT carb FROM mtcars UNION ALL SELECT carb = 8 IS NULL FROM mtcars",

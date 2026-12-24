@@ -2,6 +2,7 @@ package se.alipsa.jparq.engine;
 
 import net.sf.jsqlparser.expression.AnyComparisonExpression;
 import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.expression.OverlapsCondition;
 import net.sf.jsqlparser.expression.SignedExpression;
 import net.sf.jsqlparser.expression.operators.relational.Between;
 import net.sf.jsqlparser.expression.operators.relational.ComparisonOperator;
@@ -39,8 +40,8 @@ import net.sf.jsqlparser.statement.select.Select;
  * parentheses</li>
  * <li>predicate operands of IS NULL tests: the 8.8 &lt;null predicate&gt;
  * applies {@code IS [ NOT ] NULL} to a &lt;row value predicand&gt; (7.2), which
- * an unparenthesized comparison, IN, BETWEEN, LIKE, or similar predicate is
- * not</li>
+ * an unparenthesized comparison, IN, BETWEEN, LIKE, OVERLAPS, or similar
+ * predicate is not</li>
  * </ul>
  *
  * <p>
@@ -122,9 +123,9 @@ final class NonStandardSyntaxValidation extends QueryScopeWalker {
    * <p>
    * The operand of an IS NULL test is a &lt;row value predicand&gt; (7.2, 8.8):
    * no IS test form is one, so a chain needs parentheses, and no predicate is one
-   * either — comparisons, IN, BETWEEN, LIKE, DISTINCT, quantified comparisons,
-   * EXISTS, and the dialect {@code ~} operator are all predicates, so an
-   * unparenthesized predicate operand is rejected as well.
+   * either — comparisons, IN, BETWEEN, LIKE, DISTINCT, OVERLAPS, quantified
+   * comparisons, EXISTS, and the dialect {@code ~} operator are all predicates,
+   * so an unparenthesized predicate operand is rejected as well.
    */
   @Override
   protected void checkIsNullExpression(IsNullExpression expression) {
@@ -170,6 +171,7 @@ final class NonStandardSyntaxValidation extends QueryScopeWalker {
     return expression instanceof ComparisonOperator || expression instanceof AnyComparisonExpression
         || expression instanceof InExpression || expression instanceof Between || expression instanceof LikeExpression
         || expression instanceof SimilarToExpression || expression instanceof IsDistinctExpression
-        || expression instanceof ExistsExpression || expression instanceof RegExpMatchOperator;
+        || expression instanceof ExistsExpression || expression instanceof RegExpMatchOperator
+        || expression instanceof OverlapsCondition;
   }
 }

@@ -243,8 +243,8 @@ abstract class QueryScopeWalker {
 
   /**
    * Reports each part of a table qualifier (the table and schema names of a
-   * qualified column reference or of a qualified wildcard projection) as a column
-   * qualifier.
+   * qualified column reference, of a qualified wildcard projection, or of a
+   * qualified wildcard nested inside an expression) as a column qualifier.
    *
    * @param table
    *          qualified table reference, or null when the position carries no
@@ -351,6 +351,17 @@ abstract class QueryScopeWalker {
     public <S> Void visit(Column column, S context) {
       checkColumnReference(column);
       return super.visit(column, context);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public <S> Void visit(AllTableColumns wildcard, S context) {
+      // A wildcard nested in an expression (COUNT(t.*), ARRAY[t.*]) reaches
+      // the qualifier check through the expression walk; the qualified
+      // asterisk inside expressions is itself non-standard and stays
+      // accepted for now (#767).
+      checkTableQualifier(wildcard.getTable());
+      return super.visit(wildcard, context);
     }
 
     /** {@inheritDoc} */
