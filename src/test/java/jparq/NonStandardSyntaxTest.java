@@ -16,9 +16,10 @@ import org.junit.jupiter.api.Test;
 /**
  * Verifies that JParq rejects the query syntax shapes ISO/IEC 9075-2 forbids
  * but the relaxed JSqlParser 5.4.334 grammar accepts — FROM-first query
- * specifications, doubled unary signs, the {@code ==} comparison operator, and
- * chained IS tests — in every query scope, including VALUES rows in FROM
- * position, and that the legal neighbors of those shapes still run.
+ * specifications, doubled unary signs, the {@code ==} comparison operator,
+ * chained IS tests, and unparenthesized predicate operands of IS NULL tests —
+ * in every query scope, including VALUES rows in FROM position, and that the
+ * legal neighbors of those shapes still run.
  */
 class NonStandardSyntaxTest {
 
@@ -207,9 +208,39 @@ class NonStandardSyntaxTest {
   }
 
   /**
+   * Rejects unparenthesized predicate operands of IS NULL tests; the 8.8 &lt;null
+   * predicate&gt; applies {@code IS [ NOT ] NULL} to a &lt;row value
+   * predicand&gt; (7.2), which a comparison, IN, BETWEEN, LIKE, DISTINCT,
+   * quantified comparison, or the dialect {@code ~} operator is not.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void rejectsPredicateOperandsOfIsNull() throws SQLException {
+    for (String sql : new String[]{
+        "SELECT carb = 8 IS NULL FROM mtcars", "SELECT carb FROM mtcars WHERE carb = 8 IS NULL",
+        "SELECT NOT carb = 8 IS NULL FROM mtcars", "SELECT carb <> 8 IS NULL FROM mtcars",
+        "SELECT carb < 8 IS NULL FROM mtcars", "SELECT carb > 8 IS NULL FROM mtcars",
+        "SELECT carb IN (8) IS NULL FROM mtcars", "SELECT carb NOT IN (8) IS NULL FROM mtcars",
+        "SELECT carb BETWEEN 1 AND 2 IS NULL FROM mtcars", "SELECT carb LIKE '8' IS NULL FROM mtcars",
+        "SELECT carb NOT LIKE '8' IS NULL FROM mtcars", "SELECT carb SIMILAR TO '8' IS NULL FROM mtcars",
+        "SELECT carb IS DISTINCT FROM 8 IS NULL FROM mtcars", "SELECT carb ~ '8' IS NULL FROM mtcars",
+        "SELECT carb = ANY (SELECT carb FROM mtcars) IS NULL FROM mtcars",
+        "SELECT carb > ALL (SELECT carb FROM mtcars) IS NULL FROM mtcars",
+        "SELECT (SELECT carb = 8 IS NULL FROM mtcars) AS n",
+        "WITH c AS (SELECT carb = 8 IS NULL AS n FROM mtcars) SELECT * FROM c",
+        "SELECT carb FROM mtcars UNION ALL SELECT carb = 8 IS NULL FROM mtcars",
+    }) {
+      assertRejected(sql);
+    }
+  }
+
+  /**
    * Runs the legal IS test forms: an IS NULL test is a &lt;predicate&gt; and
-   * stays a legal operand of an IS truth-value test, a parenthesized boolean test
-   * is a &lt;boolean predicand&gt;, and a single IS test still runs.
+   * stays a legal operand of an IS truth-value test, a parenthesized predicate is
+   * a legal operand of an IS NULL test, a parenthesized boolean test is a
+   * &lt;boolean predicand&gt;, and a single IS test still runs.
    *
    * @throws SQLException
    *           if connection setup fails
@@ -220,6 +251,7 @@ class NonStandardSyntaxTest {
     assertEquals(1, countRows("SELECT carb FROM mtcars WHERE carb = 8 IS NOT FALSE LIMIT 1"));
     assertEquals(25, countRows("SELECT carb FROM mtcars WHERE carb > ALL (SELECT 1) IS TRUE"));
     assertEquals(1, countRows("SELECT carb IS NULL IS UNKNOWN FROM mtcars LIMIT 1"));
+    assertEvaluatesTo("SELECT (carb = 8) IS NULL FROM mtcars WHERE carb = 8 LIMIT 1", false);
     assertEvaluatesTo("SELECT (TRUE IS TRUE) IS TRUE", true);
     assertEvaluatesTo("SELECT TRUE IS TRUE", true);
     assertEvaluatesTo("SELECT TRUE IS UNKNOWN", false);

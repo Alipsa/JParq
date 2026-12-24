@@ -1,11 +1,20 @@
 package se.alipsa.jparq.engine;
 
+import net.sf.jsqlparser.expression.AnyComparisonExpression;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.SignedExpression;
+import net.sf.jsqlparser.expression.operators.relational.Between;
+import net.sf.jsqlparser.expression.operators.relational.ComparisonOperator;
 import net.sf.jsqlparser.expression.operators.relational.EqualsTo;
+import net.sf.jsqlparser.expression.operators.relational.ExistsExpression;
+import net.sf.jsqlparser.expression.operators.relational.InExpression;
 import net.sf.jsqlparser.expression.operators.relational.IsBooleanExpression;
+import net.sf.jsqlparser.expression.operators.relational.IsDistinctExpression;
 import net.sf.jsqlparser.expression.operators.relational.IsNullExpression;
 import net.sf.jsqlparser.expression.operators.relational.IsUnknownExpression;
+import net.sf.jsqlparser.expression.operators.relational.LikeExpression;
+import net.sf.jsqlparser.expression.operators.relational.RegExpMatchOperator;
+import net.sf.jsqlparser.expression.operators.relational.SimilarToExpression;
 import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.Select;
 
@@ -28,6 +37,10 @@ import net.sf.jsqlparser.statement.select.Select;
  * &lt;null predicate&gt; applies {@code IS [ NOT ] NULL} to a &lt;row value
  * predicand&gt;, so an IS test nested directly in another one needs
  * parentheses</li>
+ * <li>predicate operands of IS NULL tests: the 8.8 &lt;null predicate&gt;
+ * applies {@code IS [ NOT ] NULL} to a &lt;row value predicand&gt; (7.2), which
+ * an unparenthesized comparison, IN, BETWEEN, LIKE, or similar predicate is
+ * not</li>
  * </ul>
  *
  * <p>
@@ -107,8 +120,11 @@ final class NonStandardSyntaxValidation extends QueryScopeWalker {
    * {@inheritDoc}
    *
    * <p>
-   * The operand of an IS NULL test is a &lt;row value predicand&gt; (8.8); no IS
-   * test form is one, so a chain needs parentheses.
+   * The operand of an IS NULL test is a &lt;row value predicand&gt; (7.2, 8.8):
+   * no IS test form is one, so a chain needs parentheses, and no predicate is one
+   * either — comparisons, IN, BETWEEN, LIKE, DISTINCT, quantified comparisons,
+   * EXISTS, and the dialect {@code ~} operator are all predicates, so an
+   * unparenthesized predicate operand is rejected as well.
    */
   @Override
   protected void checkIsNullExpression(IsNullExpression expression) {
@@ -117,6 +133,9 @@ final class NonStandardSyntaxValidation extends QueryScopeWalker {
         || left instanceof IsUnknownExpression) {
       throw SqlExceptions
           .syntaxFailure("An IS NULL test cannot be applied to the result of another IS test; add parentheses");
+    }
+    if (isPredicateForm(left)) {
+      throw SqlExceptions.syntaxFailure("An IS NULL test cannot be applied to a predicate; add parentheses");
     }
   }
 
@@ -135,5 +154,22 @@ final class NonStandardSyntaxValidation extends QueryScopeWalker {
     if (left instanceof IsBooleanExpression || left instanceof IsUnknownExpression) {
       throw SqlExceptions.syntaxFailure("A boolean test cannot be the operand of an IS UNKNOWN test; add parentheses");
     }
+  }
+
+  /**
+   * Reports whether an expression is one of the predicate forms the relaxed
+   * grammar accepts as the operand of an IS NULL test.
+   *
+   * @param expression
+   *          the left operand of an IS NULL test, or null when the position is
+   *          unoccupied
+   * @return whether the operand is a predicate rather than a &lt;row value
+   *         predicand&gt;
+   */
+  private static boolean isPredicateForm(Expression expression) {
+    return expression instanceof ComparisonOperator || expression instanceof AnyComparisonExpression
+        || expression instanceof InExpression || expression instanceof Between || expression instanceof LikeExpression
+        || expression instanceof SimilarToExpression || expression instanceof IsDistinctExpression
+        || expression instanceof ExistsExpression || expression instanceof RegExpMatchOperator;
   }
 }

@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.sql.DriverManager;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLSyntaxErrorException;
 import java.util.List;
 import java.util.Map;
@@ -200,9 +201,8 @@ class UnsupportedFunctionTest {
    */
   @ParameterizedTest
   @CsvSource(delimiter = '|', value = {
-      "SELECT JSON_ARRAYAGG(model) FROM mtcars LIMIT 1|Unsupported expression:",
-      "SELECT TIMESTAMP '2024-01-01 00:00:00' AT TIME ZONE 'UTC'|Unsupported expression:",
-      "SELECT -TRUE|Unary sign requires", "SELECT +TRUE|Unary sign requires", "SELECT 7 DIV 2|Unsupported expression:",
+      "SELECT JSON_ARRAYAGG(model) FROM mtcars LIMIT 1|Unsupported expression:", "SELECT -TRUE|Unary sign requires",
+      "SELECT +TRUE|Unary sign requires", "SELECT 7 DIV 2|Unsupported expression:",
       "SELECT 6 & 3|Unsupported expression:", "SELECT (ARRAY[1,2])[1]|Unsupported expression:",
       "SELECT JSON_EXISTS('{}', '$.a')|Unsupported JSON function:", "SELECT TRUE + 1|BOOLEAN is not a numeric operand",
       "SELECT SUM(cyl > 3) FROM mtcars|BOOLEAN is not a numeric operand",
@@ -220,6 +220,52 @@ class UnsupportedFunctionTest {
         }
       }, sql);
       assertEquals("42000", failure.getSQLState());
+      assertTrue(failure.getMessage().contains(diagnostic), failure::getMessage);
+    }
+  }
+
+  /**
+   * Rejects IS JSON predicates and datetime time zone specifications at
+   * preparation, before any row is evaluated, so the failure never depends on the
+   * query's data; both features are unimplemented (#721, #529).
+   *
+   * @param sql
+   *          the query using an unimplemented JSON predicate or time zone
+   *          specification
+   * @param diagnostic
+   *          expected error detail
+   * @throws Exception
+   *           if fixture lookup or connection setup fails
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "SELECT model IS JSON FROM mtcars WHERE carb > 100|IS JSON predicates",
+      "SELECT model IS JSON FROM mtcars WHERE carb > 100 AND carb < 4|IS JSON predicates",
+      "SELECT model FROM mtcars WHERE model IS JSON AND carb > 100|IS JSON predicates",
+      "SELECT model IS NOT JSON FROM mtcars|IS JSON predicates",
+      "SELECT model IS JSON VALUE FROM mtcars|IS JSON predicates",
+      "SELECT model IS JSON OBJECT FROM mtcars|IS JSON predicates",
+      "SELECT model IS JSON ARRAY WITH UNIQUE KEYS FROM mtcars|IS JSON predicates",
+      "SELECT (SELECT model IS JSON FROM mtcars) AS x|IS JSON predicates",
+      "WITH c AS (SELECT model IS JSON AS x FROM mtcars) SELECT * FROM c|IS JSON predicates",
+      "SELECT model FROM mtcars UNION ALL SELECT model IS JSON FROM mtcars|IS JSON predicates",
+      "SELECT TIMESTAMP '2024-01-01 00:00:00' AT LOCAL FROM mtcars|Datetime time zone",
+      "SELECT TIMESTAMP '2024-01-01 00:00:00' AT TIME ZONE 'UTC' FROM mtcars|Datetime time zone",
+      "SELECT CURRENT_DATE AT LOCAL FROM mtcars|Datetime time zone",
+      "SELECT (SELECT TIMESTAMP '2024-01-01 00:00:00' AT LOCAL) AS x|Datetime time zone",
+  })
+  void rejectsUnimplementedJsonAndTimeZonePredicatesAtPreparation(String sql, String diagnostic) throws Exception {
+    Path directory = Path.of(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      var failure = assertThrows(SQLFeatureNotSupportedException.class, () -> {
+        try (var result = statement.executeQuery(sql)) {
+          while (result.next()) {
+            result.getObject(1);
+          }
+        }
+      }, sql);
+      assertEquals("0A000", failure.getSQLState(), sql);
       assertTrue(failure.getMessage().contains(diagnostic), failure::getMessage);
     }
   }

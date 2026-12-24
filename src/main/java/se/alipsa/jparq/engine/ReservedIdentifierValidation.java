@@ -1,10 +1,8 @@
 package se.alipsa.jparq.engine;
 
-import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import net.sf.jsqlparser.schema.Column;
-import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.select.Select;
 
 /**
@@ -17,18 +15,18 @@ import net.sf.jsqlparser.statement.select.Select;
  * regular identifier from equaling any reserved word of the
  * {@code <reserved word>} production; delimited identifiers are exempt. The
  * rule applies to every regular identifier, not only to definitions: column
- * references, their table qualifiers, and join USING columns are checked as
- * well as CTE names, table names, and aliases. JSqlParser 5.4.334 accepts
- * several of those words in name positions, so this validation checks the
- * identifier positions in the parsed AST. The checked words are the
- * intersection of the standard production with the keywords JSqlParser 5.4
- * rejected in at least one identifier position, applied uniformly to every
- * checked position; this also rejects words such as ON that the old lexer
- * accepted in some positions (#415). Type and function designators the old
- * lexer treated as plain identifiers stay usable, and non-reserved dialect
- * keywords the old lexer over-rejected are newly accepted. Boolean and null
- * literals are not column references, so {@code SELECT TRUE} and
- * {@code SELECT NULL} stay unaffected.
+ * references, their table qualifiers, qualified wildcard qualifiers, and join
+ * USING columns are checked as well as CTE names, table names, and aliases.
+ * JSqlParser 5.4.334 accepts several of those words in name positions, so this
+ * validation checks the identifier positions in the parsed AST. The checked
+ * words are the intersection of the standard production with the keywords
+ * JSqlParser 5.4 rejected in at least one identifier position, applied
+ * uniformly to every checked position; this also rejects words such as ON that
+ * the old lexer accepted in some positions (#415). Type and function
+ * designators the old lexer treated as plain identifiers stay usable, and
+ * non-reserved dialect keywords the old lexer over-rejected are newly accepted.
+ * Boolean and null literals are not column references, so {@code SELECT TRUE}
+ * and {@code SELECT NULL} stay unaffected.
  *
  * <p>
  * This is a partial check: it covers those 49 words, not the full 324-word
@@ -87,17 +85,6 @@ final class ReservedIdentifierValidation extends QueryScopeWalker {
   @Override
   protected void checkColumnReference(Column column) {
     checkDefinition(column.getColumnName(), "column name");
-    Table table = column.getTable();
-    if (table != null) {
-      List<String> parts = table.getNameParts();
-      if (parts != null && !parts.isEmpty()) {
-        for (String part : parts) {
-          checkDefinition(part, "column qualifier");
-        }
-      } else {
-        checkDefinition(table.getName(), "column qualifier");
-        checkDefinition(table.getSchemaName(), "column qualifier");
-      }
-    }
+    checkTableQualifier(column.getTable());
   }
 }

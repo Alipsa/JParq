@@ -1,5 +1,6 @@
 package se.alipsa.jparq.engine;
 
+import java.util.List;
 import net.sf.jsqlparser.expression.Alias;
 import net.sf.jsqlparser.expression.AnalyticExpression;
 import net.sf.jsqlparser.expression.AnyComparisonExpression;
@@ -106,7 +107,10 @@ abstract class QueryScopeWalker {
     if (query.getSelectItems() != null) {
       query.getSelectItems().forEach(item -> {
         checkDefinition(item.getAliasName(), "output column alias");
-        if (!(item.getExpression() instanceof AllTableColumns)) {
+        if (item.getExpression() instanceof AllTableColumns wildcard) {
+          // A qualified wildcard carries no expression; report its qualifier.
+          checkTableQualifier(wildcard.getTable());
+        } else {
           visitExpression(item.getExpression());
         }
       });
@@ -235,6 +239,28 @@ abstract class QueryScopeWalker {
    */
   protected void checkColumnReference(Column column) {
     // Subclasses may inspect column references.
+  }
+
+  /**
+   * Reports each part of a table qualifier (the table and schema names of a
+   * qualified column reference or of a qualified wildcard projection) as a column
+   * qualifier.
+   *
+   * @param table
+   *          qualified table reference, or null when the position carries no
+   *          qualifier
+   */
+  protected void checkTableQualifier(Table table) {
+    if (table == null) {
+      return;
+    }
+    List<String> parts = table.getNameParts();
+    if (parts != null && !parts.isEmpty()) {
+      parts.forEach(part -> checkDefinition(part, "column qualifier"));
+    } else {
+      checkDefinition(table.getName(), "column qualifier");
+      checkDefinition(table.getSchemaName(), "column qualifier");
+    }
   }
 
   /**

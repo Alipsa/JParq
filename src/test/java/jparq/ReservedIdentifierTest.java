@@ -261,6 +261,28 @@ class ReservedIdentifierTest {
   }
 
   /**
+   * Rejects reserved words as qualifiers of a qualified wildcard projection; the
+   * 5.2 SR 26 rule applies to every regular identifier, including the table
+   * qualifier of a {@code <table qualifier>.*} projection.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void rejectsReservedWildcardQualifiers() throws SQLException {
+    try (Connection connection = connect()) {
+      for (String sql : new String[]{
+          "SELECT only.* FROM mtcars AS \"only\"", "SELECT between.* FROM mtcars AS \"between\"",
+          "SELECT * FROM (SELECT only.* FROM mtcars AS \"only\") d",
+          "SELECT carb FROM mtcars UNION ALL SELECT between.* FROM mtcars AS \"between\"",
+      }) {
+        var error = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
+        assertEquals("42000", error.getSQLState(), sql);
+      }
+    }
+  }
+
+  /**
    * Rejects reserved words used as column references in nested query scopes that
    * execution might skip.
    *
@@ -298,6 +320,19 @@ class ReservedIdentifierTest {
       assertDoesNotThrow(
           () -> connection.prepareStatement("SELECT 1 FROM mtcars m JOIN mtcars n USING (\"only\") LIMIT 1"));
     }
+  }
+
+  /**
+   * Runs qualified wildcard projections with a plain and a quoted qualifier; the
+   * qualifier is a regular identifier, so only reserved words are rejected.
+   *
+   * @throws SQLException
+   *           if execution fails
+   */
+  @Test
+  void acceptsQualifiedWildcards() throws SQLException {
+    assertEquals(32, countRows("SELECT m.* FROM mtcars m"));
+    assertEquals(32, countRows("SELECT \"only\".* FROM mtcars AS \"only\""));
   }
 
   /**
