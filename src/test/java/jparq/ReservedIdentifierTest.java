@@ -1,5 +1,6 @@
 package jparq;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -18,8 +19,9 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * Verifies that JParq rejects SQL reserved words in unquoted identifier
- * definition positions regardless of which keywords the parser accepts, and
- * that quoted identifiers and non-reserved dialect words stay usable.
+ * definition and reference positions regardless of which keywords the parser
+ * accepts, and that quoted identifiers and non-reserved dialect words stay
+ * usable.
  */
 class ReservedIdentifierTest {
 
@@ -230,6 +232,99 @@ class ReservedIdentifierTest {
         assertEquals("42000", error.getSQLState(), sql);
       }
     }
+  }
+
+  /**
+   * Rejects reserved words used as unquoted column references and table
+   * qualifiers; the 5.2 SR 26 rule applies to every regular identifier, not only
+   * to definitions.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void rejectsReservedColumnReferences() throws SQLException {
+    try (Connection connection = connect()) {
+      for (String sql : new String[]{
+          "SELECT between FROM (SELECT carb AS \"between\" FROM mtcars) t LIMIT 1",
+          "SELECT t.full FROM (SELECT carb AS \"full\" FROM mtcars) t LIMIT 1",
+          "SELECT t.exists FROM (SELECT carb AS \"exists\" FROM mtcars) t LIMIT 1",
+          "SELECT unknown FROM (SELECT carb AS \"unknown\" FROM mtcars) t LIMIT 1",
+          "SELECT returns FROM (SELECT carb AS \"returns\" FROM mtcars) t LIMIT 1",
+          "SELECT only.carb FROM mtcars AS \"only\" LIMIT 1",
+          "SELECT 1 FROM mtcars m JOIN mtcars n USING (only) LIMIT 1",
+      }) {
+        var error = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
+        assertEquals("42000", error.getSQLState(), sql);
+      }
+    }
+  }
+
+  /**
+   * Rejects reserved words used as column references in nested query scopes that
+   * execution might skip.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void rejectsReservedColumnReferencesInNestedQueries() throws SQLException {
+    try (Connection connection = connect()) {
+      for (String sql : new String[]{
+          "SELECT (SELECT exists FROM (SELECT carb AS \"exists\" FROM mtcars) t) AS n",
+          "SELECT model FROM mtcars UNION ALL SELECT returns FROM (SELECT carb AS \"returns\" FROM mtcars) t",
+          "WITH c AS (SELECT only FROM (SELECT carb AS \"only\" FROM mtcars) t) SELECT * FROM c",
+      }) {
+        var error = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
+        assertEquals("42000", error.getSQLState(), sql);
+      }
+    }
+  }
+
+  /**
+   * Allows the same words as delimited column references, table qualifiers, and
+   * join USING columns.
+   *
+   * @throws SQLException
+   *           if execution fails
+   */
+  @Test
+  void acceptsQuotedReservedColumnReferences() throws SQLException {
+    assertEquals(1, countRows("SELECT \"between\" FROM (SELECT carb AS \"between\" FROM mtcars) t LIMIT 1"));
+    assertEquals(1, countRows("SELECT t.\"full\" FROM (SELECT carb AS \"full\" FROM mtcars) t LIMIT 1"));
+    assertEquals(1, countRows("SELECT \"only\".carb FROM mtcars AS \"only\" LIMIT 1"));
+    try (Connection connection = connect()) {
+      // Preparation succeeds; the missing column only fails at execution.
+      assertDoesNotThrow(
+          () -> connection.prepareStatement("SELECT 1 FROM mtcars m JOIN mtcars n USING (\"only\") LIMIT 1"));
+    }
+  }
+
+  /**
+   * Keeps boolean and null literals out of the column-reference check: TRUE,
+   * FALSE, and NULL parse as literals, not column references, even though they
+   * are reserved words.
+   *
+   * @throws SQLException
+   *           if execution fails
+   */
+  @Test
+  void acceptsBooleanAndNullLiterals() throws SQLException {
+    assertEquals(1, countRows("SELECT TRUE AS flag LIMIT 1"));
+    assertEquals(1, countRows("SELECT FALSE AS flag LIMIT 1"));
+    assertEquals(1, countRows("SELECT NULL AS nothing FROM mtcars LIMIT 1"));
+  }
+
+  /**
+   * Keeps unqualified time keywords usable; the parser resolves them to value
+   * keywords rather than column references.
+   *
+   * @throws SQLException
+   *           if execution fails
+   */
+  @Test
+  void acceptsTimeKeywords() throws SQLException {
+    assertEquals(1, countRows("SELECT CURRENT_DATE FROM mtcars LIMIT 1"));
   }
 
   /**

@@ -16,8 +16,9 @@ import org.junit.jupiter.api.Test;
 /**
  * Verifies that JParq rejects the query syntax shapes ISO/IEC 9075-2 forbids
  * but the relaxed JSqlParser 5.4.334 grammar accepts — FROM-first query
- * specifications, doubled unary signs, and the {@code ==} comparison operator —
- * in every query scope, and that the legal neighbors of those shapes still run.
+ * specifications, doubled unary signs, the {@code ==} comparison operator, and
+ * chained IS tests — in every query scope, including VALUES rows in FROM
+ * position, and that the legal neighbors of those shapes still run.
  */
 class NonStandardSyntaxTest {
 
@@ -65,6 +66,26 @@ class NonStandardSyntaxTest {
         count++;
       }
       return count;
+    }
+  }
+
+  /**
+   * Asserts that a single-row query evaluates its first column to the expected
+   * boolean.
+   *
+   * @param sql
+   *          query to execute
+   * @param expected
+   *          the boolean value the first column must carry
+   * @throws SQLException
+   *           if preparation or execution fails
+   */
+  private void assertEvaluatesTo(String sql, boolean expected) throws SQLException {
+    try (Connection connection = connect();
+        PreparedStatement statement = connection.prepareStatement(sql);
+        ResultSet rows = statement.executeQuery()) {
+      assertTrue(rows.next(), sql);
+      assertEquals(expected, rows.getBoolean(1), sql);
     }
   }
 
@@ -143,6 +164,82 @@ class NonStandardSyntaxTest {
   }
 
   /**
+   * Rejects non-standard syntax inside VALUES rows in FROM position, which the
+   * parser wraps in a ParenthesedFromItem around a Values node.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void rejectsNonStandardSyntaxInValuesFromItems() throws SQLException {
+    for (String sql : new String[]{
+        "SELECT * FROM (VALUES (- - 1)) v(x)", "SELECT * FROM mtcars m JOIN (VALUES (- - 1)) AS v(x) ON true LIMIT 1",
+        "SELECT * FROM ((VALUES (- - 1)) AS v(x) JOIN mtcars m ON true) LIMIT 1",
+        "WITH c AS (SELECT * FROM (VALUES (- - 1)) v(x)) SELECT * FROM c",
+        "SELECT (SELECT x FROM (VALUES (- - 1)) v(x))", "SELECT * FROM (VALUES (1 == 1)) v(x)",
+    }) {
+      assertRejected(sql);
+    }
+  }
+
+  /**
+   * Rejects chained IS tests; the 6.35 &lt;boolean test&gt; Format applies
+   * {@code IS [ NOT ] <truth value>} to a &lt;boolean primary&gt;, and the 8.8
+   * &lt;null predicate&gt; applies {@code IS NULL} to a &lt;row value
+   * predicand&gt;, so a chain needs parentheses.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void rejectsChainedIsTests() throws SQLException {
+    for (String sql : new String[]{
+        "SELECT TRUE IS TRUE IS TRUE", "SELECT TRUE IS NOT TRUE IS TRUE",
+        "SELECT carb FROM mtcars WHERE carb IS NULL IS NULL LIMIT 1",
+        "SELECT carb FROM mtcars WHERE (carb = 8) IS TRUE IS NOT FALSE LIMIT 1",
+        "SELECT 1 FROM mtcars HAVING TRUE IS TRUE IS TRUE", "SELECT 1 IS TRUE IS TRUE",
+        "SELECT TRUE IS TRUE IS UNKNOWN", "SELECT carb FROM mtcars WHERE carb IS UNKNOWN IS TRUE LIMIT 1",
+        "SELECT (SELECT carb FROM mtcars WHERE carb IS NULL IS NULL) AS n",
+        "WITH c AS (SELECT carb FROM mtcars WHERE carb IS NULL IS NULL) SELECT * FROM c",
+    }) {
+      assertRejected(sql);
+    }
+  }
+
+  /**
+   * Runs the legal IS test forms: an IS NULL test is a &lt;predicate&gt; and
+   * stays a legal operand of an IS truth-value test, a parenthesized boolean test
+   * is a &lt;boolean predicand&gt;, and a single IS test still runs.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void acceptsLegalIsTestForms() throws SQLException {
+    assertEquals(32, countRows("SELECT carb FROM mtcars WHERE carb IS NOT NULL IS TRUE"));
+    assertEquals(1, countRows("SELECT carb FROM mtcars WHERE carb = 8 IS NOT FALSE LIMIT 1"));
+    assertEquals(25, countRows("SELECT carb FROM mtcars WHERE carb > ALL (SELECT 1) IS TRUE"));
+    assertEquals(1, countRows("SELECT carb IS NULL IS UNKNOWN FROM mtcars LIMIT 1"));
+    assertEvaluatesTo("SELECT (TRUE IS TRUE) IS TRUE", true);
+    assertEvaluatesTo("SELECT TRUE IS TRUE", true);
+    assertEvaluatesTo("SELECT TRUE IS UNKNOWN", false);
+  }
+
+  /**
+   * Runs standard VALUES rows in FROM position, including a single sign and a
+   * VALUES input joined to a table.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void acceptsStandardValuesFromItems() throws SQLException {
+    assertEquals(1, countRows("SELECT x FROM (VALUES (1)) v(x)"));
+    assertEquals(1, countRows("SELECT x FROM (VALUES (-1)) v(x)"));
+    assertEquals(1, countRows("SELECT v.x FROM mtcars m JOIN (VALUES (8)) AS v(x) ON true LIMIT 1"));
+  }
+
+  /**
    * Runs the legal neighbors of the rejected shapes: single signs, parenthesized
    * signs, a binary minus followed by a negative operand, the standard not-equals
    * operators, and the 6.35 boolean test
@@ -156,6 +253,8 @@ class NonStandardSyntaxTest {
     assertEquals(1, countRows("SELECT -1 AS n"));
     assertEquals(1, countRows("SELECT - (-1) AS n"));
     assertEquals(1, countRows("SELECT 1 - -1 AS n"));
+    // != is not the 8.2 <not equals operator> <>, a known deviation tracked in
+    // #764; the assertion pins the behavior JParq currently has.
     assertEquals(1, countRows("SELECT 1 AS n FROM mtcars WHERE 1 != 2 LIMIT 1"));
     assertEquals(1, countRows("SELECT 1 AS n FROM mtcars WHERE 1 <> 2 LIMIT 1"));
     try (Connection connection = connect();

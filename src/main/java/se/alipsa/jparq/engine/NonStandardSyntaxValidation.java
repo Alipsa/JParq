@@ -1,18 +1,13 @@
 package se.alipsa.jparq.engine;
 
-import net.sf.jsqlparser.expression.AnyComparisonExpression;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.SignedExpression;
 import net.sf.jsqlparser.expression.operators.relational.EqualsTo;
-import net.sf.jsqlparser.statement.select.AllTableColumns;
-import net.sf.jsqlparser.statement.select.FromItem;
-import net.sf.jsqlparser.statement.select.ParenthesedFromItem;
-import net.sf.jsqlparser.statement.select.ParenthesedSelect;
+import net.sf.jsqlparser.expression.operators.relational.IsBooleanExpression;
+import net.sf.jsqlparser.expression.operators.relational.IsNullExpression;
+import net.sf.jsqlparser.expression.operators.relational.IsUnknownExpression;
 import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.Select;
-import net.sf.jsqlparser.statement.select.SetOperationList;
-import net.sf.jsqlparser.statement.select.TableFunction;
-import net.sf.jsqlparser.statement.select.Values;
 
 /**
  * Rejects query syntax that ISO/IEC 9075-2 forbids and that the JSqlParser 5.4
@@ -28,6 +23,11 @@ import net.sf.jsqlparser.statement.select.Values;
  * Format defines &lt;comp op&gt; as the equals, not-equals, less-than,
  * greater-than, less-than-or-equals, and greater-than-or-equals operators
  * only</li>
+ * <li>chained IS tests: the 6.35 &lt;boolean test&gt; Format applies
+ * {@code IS [ NOT ] <truth value>} to a &lt;boolean primary&gt;, and the 8.8
+ * &lt;null predicate&gt; applies {@code IS [ NOT ] NULL} to a &lt;row value
+ * predicand&gt;, so an IS test nested directly in another one needs
+ * parentheses</li>
  * </ul>
  *
  * <p>
@@ -39,9 +39,9 @@ import net.sf.jsqlparser.statement.select.Values;
  * Trailing commas in select lists are not checked: the relaxed parser discards
  * them during parsing, leaving no AST trace (#762).
  */
-final class NonStandardSyntaxValidation {
+final class NonStandardSyntaxValidation extends QueryScopeWalker {
 
-  /** Prevents utility class instantiation. */
+  /** Prevents instantiation outside the validate entry point. */
   private NonStandardSyntaxValidation() {
   }
 
@@ -56,159 +56,84 @@ final class NonStandardSyntaxValidation {
    *           non-standard forms
    */
   static void validate(Select query) {
-    visitSelect(query);
+    new NonStandardSyntaxValidation().walk(query);
   }
 
-  /**
-   * Checks the query's own clauses, then descends into CTE bodies, set-operation
-   * branches, and values rows.
-   *
-   * @param query
-   *          query to inspect
-   */
-  private static void visitSelect(Select query) {
-    if (query.getWithItemsList() != null) {
-      for (var item : query.getWithItemsList()) {
-        visitSelect(item.getSelect());
-      }
-    }
-    if (query instanceof ParenthesedSelect nested) {
-      visitSelect(nested.getSelect());
-    } else if (query instanceof SetOperationList set) {
-      set.getSelects().forEach(NonStandardSyntaxValidation::visitSelect);
-      if (set.getOrderByElements() != null) {
-        set.getOrderByElements().forEach(key -> visitExpression(key.getExpression()));
-      }
-    } else if (query instanceof Values values) {
-      visitExpression(values.getExpressions());
-    } else if (query instanceof PlainSelect plain) {
-      visitPlainSelect(plain);
-    }
-  }
-
-  /**
-   * Rejects a FROM-first query specification, then checks the projection, inputs,
-   * and clause expressions of a SELECT body.
-   *
-   * @param query
-   *          SELECT body to inspect
-   * @throws IllegalArgumentException
-   *           carrying SQLState 42000 when the body starts with FROM
-   */
-  private static void visitPlainSelect(PlainSelect query) {
+  /** {@inheritDoc} */
+  @Override
+  protected void checkQuerySpecification(PlainSelect query) {
     if (query.isFromFirst() || query.getSelectItems() == null) {
       throw SqlExceptions
           .syntaxFailure("A query specification must start with SELECT; the FROM-first form is not supported");
     }
-    visitInput(query.getFromItem());
-    if (query.getJoins() != null) {
-      for (var join : query.getJoins()) {
-        visitInput(join.getFromItem());
-        join.getOnExpressions().forEach(NonStandardSyntaxValidation::visitExpression);
-      }
+  }
+
+  /** {@inheritDoc} */
+  @Override
+  protected void checkSignedExpression(SignedExpression signed) {
+    if (signed.getExpression() instanceof SignedExpression) {
+      throw SqlExceptions.syntaxFailure("At most one sign may precede a numeric value; nest signs with parentheses");
     }
-    query.getSelectItems().forEach(item -> {
-      if (!(item.getExpression() instanceof AllTableColumns)) {
-        visitExpression(item.getExpression());
-      }
-    });
-    visitExpression(query.getWhere());
-    visitExpression(query.getPreWhere());
-    visitExpression(query.getHaving());
-    visitExpression(query.getQualify());
-    if (query.getGroupBy() != null) {
-      visitExpression(query.getGroupBy().getGroupByExpressionList());
-      if (query.getGroupBy().getGroupingSets() != null) {
-        query.getGroupBy().getGroupingSets().forEach(NonStandardSyntaxValidation::visitExpression);
-      }
-    }
-    if (query.getOrderByElements() != null) {
-      query.getOrderByElements().forEach(key -> visitExpression(key.getExpression()));
-    }
-    if (query.getDistinct() != null && query.getDistinct().getOnSelectItems() != null) {
-      query.getDistinct().getOnSelectItems().forEach(item -> visitExpression(item.getExpression()));
-    }
-    if (query.getWindowDefinitions() != null) {
-      query.getWindowDefinitions()
-          .forEach(window -> window.getAllExpressions().forEach(NonStandardSyntaxValidation::visitExpression));
+  }
+
+  /** {@inheritDoc} */
+  @Override
+  protected void checkEqualsTo(EqualsTo comparison) {
+    if ("==".equals(comparison.getStringExpression())) {
+      throw SqlExceptions.syntaxFailure("The == operator is not a valid comparison operator; use =");
     }
   }
 
   /**
-   * Checks a FROM input: nested queries and the joins of grouped inputs.
+   * {@inheritDoc}
    *
-   * @param input
-   *          FROM input, or null for a table-free query
+   * <p>
+   * The operand of an IS TRUE or IS FALSE test is a &lt;boolean primary&gt;
+   * (6.35); another boolean test is neither a &lt;predicate&gt; nor a &lt;boolean
+   * predicand&gt;, so the chain needs parentheses. An IS NULL test is a
+   * &lt;predicate&gt; (8.8) and stays a legal operand, as in
+   * {@code carb IS NOT NULL IS TRUE}.
    */
-  private static void visitInput(FromItem input) {
-    if (input == null) {
-      return;
-    }
-    if (input instanceof ParenthesedSelect nested) {
-      visitSelect(nested);
-    } else if (input instanceof ParenthesedFromItem group) {
-      visitInput(group.getFromItem());
-      if (group.getJoins() != null) {
-        for (var join : group.getJoins()) {
-          visitInput(join.getFromItem());
-          join.getOnExpressions().forEach(NonStandardSyntaxValidation::visitExpression);
-        }
-      }
-    } else if (input instanceof TableFunction function) {
-      visitExpression(function.getFunction());
+  @Override
+  protected void checkIsBooleanExpression(IsBooleanExpression expression) {
+    Expression left = expression.getLeftExpression();
+    if (left instanceof IsBooleanExpression || left instanceof IsUnknownExpression) {
+      throw SqlExceptions
+          .syntaxFailure("A boolean test cannot be the operand of another IS TRUE or IS FALSE test; add parentheses");
     }
   }
 
   /**
-   * Visits an expression with nested query scope boundaries, rejecting doubled
-   * unary signs and the {@code ==} operator anywhere in the expression tree.
+   * {@inheritDoc}
    *
-   * @param expression
-   *          expression to inspect, or null
+   * <p>
+   * The operand of an IS NULL test is a &lt;row value predicand&gt; (8.8); no IS
+   * test form is one, so a chain needs parentheses.
    */
-  private static void visitExpression(Expression expression) {
-    if (expression == null) {
-      return;
+  @Override
+  protected void checkIsNullExpression(IsNullExpression expression) {
+    Expression left = expression.getLeftExpression();
+    if (left instanceof IsBooleanExpression || left instanceof IsNullExpression
+        || left instanceof IsUnknownExpression) {
+      throw SqlExceptions
+          .syntaxFailure("An IS NULL test cannot be applied to the result of another IS test; add parentheses");
     }
-    expression.accept(new JSqlParserSupport.NamedArgumentVisitor() {
-      /** {@inheritDoc} */
-      @Override
-      public <S> Void visit(Select nested, S context) {
-        visitSelect(nested);
-        return null;
-      }
+  }
 
-      /** {@inheritDoc} */
-      @Override
-      public <S> Void visit(ParenthesedSelect nested, S context) {
-        return visit((Select) nested, context);
-      }
-
-      /** {@inheritDoc} */
-      @Override
-      public <S> Void visit(AnyComparisonExpression comparison, S context) {
-        visitSelect(comparison.getSelect());
-        return null;
-      }
-
-      /** {@inheritDoc} */
-      @Override
-      public <S> Void visit(SignedExpression signed, S context) {
-        if (signed.getExpression() instanceof SignedExpression) {
-          throw SqlExceptions
-              .syntaxFailure("At most one sign may precede a numeric value; nest signs with parentheses");
-        }
-        return super.visit(signed, context);
-      }
-
-      /** {@inheritDoc} */
-      @Override
-      public <S> Void visit(EqualsTo comparison, S context) {
-        if ("==".equals(comparison.getStringExpression())) {
-          throw SqlExceptions.syntaxFailure("The == operator is not a valid comparison operator; use =");
-        }
-        return super.visit(comparison, context);
-      }
-    }, null);
+  /**
+   * {@inheritDoc}
+   *
+   * <p>
+   * IS UNKNOWN is a &lt;boolean test&gt; like IS TRUE and IS FALSE, because the
+   * 6.35 &lt;truth value&gt; production includes UNKNOWN, so its operand must be
+   * a &lt;boolean primary&gt; too; an IS NULL test is a &lt;predicate&gt; (8.8)
+   * and stays a legal operand.
+   */
+  @Override
+  protected void checkIsUnknownExpression(IsUnknownExpression expression) {
+    Expression left = expression.getLeftExpression();
+    if (left instanceof IsBooleanExpression || left instanceof IsUnknownExpression) {
+      throw SqlExceptions.syntaxFailure("A boolean test cannot be the operand of an IS UNKNOWN test; add parentheses");
+    }
   }
 }

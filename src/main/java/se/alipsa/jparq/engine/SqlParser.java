@@ -856,7 +856,9 @@ public final class SqlParser {
   /**
    * Parses and normalizes a query using JSqlParser's simple-first strategy.
    * Complex retries use a fresh identifier-aware parser and the default nesting
-   * limit, and execution failures are propagated without retrying.
+   * limit, and execution failures are propagated without retrying. The
+   * non-standard syntax and reserved identifier checks run before normalization
+   * so they inspect the original identifier quoting.
    *
    * @param sql
    *          statement text
@@ -878,11 +880,11 @@ public final class SqlParser {
       boolean skipIntervalOperands) throws JSQLParserException {
     var stmt = (net.sf.jsqlparser.statement.select.Select) JSqlParserSupport.parseStatement(sql);
     NonStandardSyntaxValidation.validate(stmt);
+    ReservedIdentifierValidation.validate(stmt);
     validateExpressions(stmt, preparation);
     SqlExpressionNormalizer.normalize(stmt);
     RelationQualifierValidation.validate(stmt);
     ArrayQueryValidation.validate(stmt, table -> null, skipIntervalOperands);
-    ReservedIdentifierValidation.validate(stmt);
     if (preparation != null) {
       preparation.statement = stmt;
     }
