@@ -13,7 +13,9 @@ import net.sf.jsqlparser.expression.operators.relational.IsBooleanExpression;
 import net.sf.jsqlparser.expression.operators.relational.IsDistinctExpression;
 import net.sf.jsqlparser.expression.operators.relational.IsNullExpression;
 import net.sf.jsqlparser.expression.operators.relational.IsUnknownExpression;
+import net.sf.jsqlparser.expression.operators.relational.JsonOperator;
 import net.sf.jsqlparser.expression.operators.relational.LikeExpression;
+import net.sf.jsqlparser.expression.operators.relational.Matches;
 import net.sf.jsqlparser.expression.operators.relational.RegExpMatchOperator;
 import net.sf.jsqlparser.expression.operators.relational.SimilarToExpression;
 import net.sf.jsqlparser.statement.select.PlainSelect;
@@ -41,7 +43,8 @@ import net.sf.jsqlparser.statement.select.Select;
  * <li>predicate operands of IS NULL tests: the 8.8 &lt;null predicate&gt;
  * applies {@code IS [ NOT ] NULL} to a &lt;row value predicand&gt; (7.2), which
  * an unparenthesized comparison, IN, BETWEEN, LIKE, OVERLAPS, or similar
- * predicate is not</li>
+ * predicate — including the dialect {@code ~}, {@code @@}, {@code @>}, and
+ * {@code <@} operators — is not</li>
  * </ul>
  *
  * <p>
@@ -124,8 +127,9 @@ final class NonStandardSyntaxValidation extends QueryScopeWalker {
    * The operand of an IS NULL test is a &lt;row value predicand&gt; (7.2, 8.8):
    * no IS test form is one, so a chain needs parentheses, and no predicate is one
    * either — comparisons, IN, BETWEEN, LIKE, DISTINCT, OVERLAPS, quantified
-   * comparisons, EXISTS, and the dialect {@code ~} operator are all predicates,
-   * so an unparenthesized predicate operand is rejected as well.
+   * comparisons, EXISTS, and the dialect {@code ~}, {@code @@}, {@code @>}, and
+   * {@code <@} operators are all predicates, so an unparenthesized predicate
+   * operand is rejected as well.
    */
   @Override
   protected void checkIsNullExpression(IsNullExpression expression) {
@@ -172,6 +176,7 @@ final class NonStandardSyntaxValidation extends QueryScopeWalker {
         || expression instanceof InExpression || expression instanceof Between || expression instanceof LikeExpression
         || expression instanceof SimilarToExpression || expression instanceof IsDistinctExpression
         || expression instanceof ExistsExpression || expression instanceof RegExpMatchOperator
-        || expression instanceof OverlapsCondition;
+        || expression instanceof OverlapsCondition || expression instanceof Matches
+        || expression instanceof JsonOperator;
   }
 }
