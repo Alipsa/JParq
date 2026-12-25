@@ -25,6 +25,7 @@ import net.sf.jsqlparser.expression.operators.conditional.AndExpression;
 import net.sf.jsqlparser.expression.operators.relational.EqualsTo;
 import net.sf.jsqlparser.expression.operators.relational.ExpressionList;
 import net.sf.jsqlparser.expression.operators.relational.IsJsonExpression;
+import net.sf.jsqlparser.expression.operators.relational.IsNormalizedExpression;
 import net.sf.jsqlparser.parser.Node;
 import net.sf.jsqlparser.parser.Token;
 import net.sf.jsqlparser.schema.Column;
@@ -894,10 +895,10 @@ public final class SqlParser {
 
   /**
    * Validates decimal bounds and binary lengths and rejects aggregate FILTER
-   * clauses, structurally invalid FETCH clauses, and unimplemented IS JSON
-   * predicates and datetime time zone specifications in one pass before query
-   * planning, optionally collecting row-count parameters and datetime
-   * dependencies.
+   * clauses, structurally invalid FETCH clauses, and unimplemented IS JSON and IS
+   * NORMALIZED predicates and datetime time zone specifications in one pass
+   * before query planning, optionally collecting row-count parameters and
+   * datetime dependencies.
    *
    * @param statement
    *          parsed SELECT, including nested scopes
@@ -907,9 +908,9 @@ public final class SqlParser {
    *           if bounds are invalid or FILTER is present; a FETCH clause violates
    *           7.13 SR 32 (WITH TIES without ORDER BY, SQLState 42000), or uses
    *           WITH TIES or PERCENT on VALUES (SQLState 0A000); an IS JSON
-   *           predicate or a 6.31 &lt;time zone&gt; specification (AT LOCAL, AT
-   *           TIME ZONE) is present (SQLState 0A000 until #721 and #529 are
-   *           resolved)
+   *           predicate, an 8.12 IS NORMALIZED predicate, or a 6.31 &lt;time
+   *           zone&gt; specification (AT LOCAL, AT TIME ZONE) is present
+   *           (SQLState 0A000 until #721, #768, and #529 are resolved)
    */
   private static void validateExpressions(net.sf.jsqlparser.statement.select.Select statement,
       PreparationContext preparation) {
@@ -979,6 +980,13 @@ public final class SqlParser {
         // evaluator yet (#529).
         throw SqlExceptions
             .unsupportedFeature("Datetime time zone specifications (AT LOCAL, AT TIME ZONE) are not supported");
+      }
+
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(IsNormalizedExpression normalized, S context) {
+        // The 8.12 IS NORMALIZED predicate has no evaluator yet (#768).
+        throw SqlExceptions.unsupportedFeature("IS NORMALIZED predicates are not supported");
       }
 
       /** {@inheritDoc} */

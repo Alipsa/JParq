@@ -271,6 +271,45 @@ class UnsupportedFunctionTest {
   }
 
   /**
+   * Rejects the 8.12 IS NORMALIZED predicate at preparation, before any row is
+   * evaluated, so the failure never depends on the query's data; the predicate is
+   * unimplemented (#768).
+   *
+   * @param sql
+   *          the query using an unimplemented IS NORMALIZED predicate
+   * @param diagnostic
+   *          expected error detail
+   * @throws Exception
+   *           if fixture lookup or connection setup fails
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "SELECT COUNT(*) FROM mtcars WHERE carb > 100 AND model IS NORMALIZED|IS NORMALIZED predicates",
+      "SELECT model IS NORMALIZED FROM mtcars LIMIT 1|IS NORMALIZED predicates",
+      "SELECT carb FROM mtcars WHERE model IS NOT NORMALIZED|IS NORMALIZED predicates",
+      "SELECT carb FROM mtcars WHERE model IS NOT NFC NORMALIZED|IS NORMALIZED predicates",
+      "SELECT carb FROM mtcars WHERE model IS NOT NFD NORMALIZED|IS NORMALIZED predicates",
+      "SELECT carb FROM mtcars WHERE model IS NORMALIZED IS TRUE|IS NORMALIZED predicates",
+      "SELECT (SELECT model IS NORMALIZED FROM mtcars) AS x|IS NORMALIZED predicates",
+      "WITH c AS (SELECT model IS NORMALIZED AS x FROM mtcars) SELECT * FROM c|IS NORMALIZED predicates",
+  })
+  void rejectsUnimplementedNormalizedPredicatesAtPreparation(String sql, String diagnostic) throws Exception {
+    Path directory = Path.of(getClass().getResource("/mtcars.parquet").toURI()).getParent();
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      var failure = assertThrows(SQLFeatureNotSupportedException.class, () -> {
+        try (var result = statement.executeQuery(sql)) {
+          while (result.next()) {
+            result.getObject(1);
+          }
+        }
+      }, sql);
+      assertEquals("0A000", failure.getSQLState(), sql);
+      assertTrue(failure.getMessage().contains(diagnostic), failure::getMessage);
+    }
+  }
+
+  /**
    * Explains why window-only function names cannot be evaluated without OVER.
    *
    * @param expression

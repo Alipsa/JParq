@@ -17,9 +17,9 @@ import org.junit.jupiter.api.Test;
  * Verifies that JParq rejects the query syntax shapes ISO/IEC 9075-2 forbids
  * but the relaxed JSqlParser 5.4.334 grammar accepts — FROM-first query
  * specifications, doubled unary signs, the {@code ==} comparison operator,
- * chained IS tests, and unparenthesized predicate operands of IS NULL tests —
- * in every query scope, including VALUES rows in FROM position, and that the
- * legal neighbors of those shapes still run.
+ * chained IS tests, and non-value operands of IS NULL tests — in every query
+ * scope, including VALUES rows in FROM position, and that the legal neighbors
+ * of those shapes still run.
  */
 class NonStandardSyntaxTest {
 
@@ -247,6 +247,43 @@ class NonStandardSyntaxTest {
   }
 
   /**
+   * Rejects operands of IS NULL tests that are neither a value expression nor one
+   * of the two dialect predicates main already accepts (#764). The value-form
+   * check is deny-by-default, so the 8.12 IS NORMALIZED predicate, the INCLUDES
+   * and EXCLUDES operators, the dialect bitwise, shift, {@code DIV}, {@code #},
+   * and {@code **} operators, array element access, JSON aggregates, user
+   * variables, sequence values, STRUCT constructors, and bare wildcards are
+   * rejected at prepare time instead of failing at evaluation or succeeding
+   * silently on zero-row queries.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void rejectsUnsupportedOperandFormsOfIsNull() throws SQLException {
+    for (String sql : new String[]{
+        "SELECT carb FROM mtcars WHERE model IS NORMALIZED IS NULL",
+        "SELECT carb FROM mtcars WHERE carb > 100 AND model IS NORMALIZED IS NULL",
+        "SELECT carb FROM mtcars WHERE model IS NOT NORMALIZED IS NULL",
+        "SELECT carb FROM mtcars WHERE carb INCLUDES (1,2) IS NULL",
+        "SELECT carb FROM mtcars WHERE carb > 100 AND carb INCLUDES (1,2) IS NULL",
+        "SELECT carb FROM mtcars WHERE carb > 100 AND carb EXCLUDES (1,2) IS NULL",
+        "SELECT carb FROM mtcars WHERE carb > 100 AND carb INCLUDES (1,2) IS NOT NULL",
+        "SELECT carb FROM mtcars WHERE carb INCLUDES (1,2) IS NULL LIMIT 1",
+        "SELECT 7 DIV 2 IS NULL FROM mtcars LIMIT 1", "SELECT 6 & 3 IS NULL FROM mtcars LIMIT 1",
+        "SELECT 6 | 3 IS NULL FROM mtcars LIMIT 1", "SELECT 2 ^ 3 IS NULL FROM mtcars LIMIT 1",
+        "SELECT 6 << 1 IS NULL FROM mtcars LIMIT 1", "SELECT 6 >> 1 IS NULL FROM mtcars LIMIT 1",
+        "SELECT 6 # 3 IS NULL FROM mtcars LIMIT 1", "SELECT 2 ** 3 IS NULL FROM mtcars LIMIT 1",
+        "SELECT (ARRAY[1,2])[1] IS NULL FROM mtcars LIMIT 1", "SELECT JSON_ARRAYAGG(carb) IS NULL FROM mtcars",
+        "SELECT @x IS NULL FROM mtcars LIMIT 1", "SELECT NEXT VALUE FOR seq IS NULL FROM mtcars LIMIT 1",
+        "SELECT STRUCT(1,2) IS NULL FROM mtcars LIMIT 1", "SELECT * IS NULL FROM mtcars LIMIT 1",
+        "SELECT t.* IS NULL FROM mtcars LIMIT 1",
+    }) {
+      assertRejected(sql);
+    }
+  }
+
+  /**
    * Runs the legal IS test forms: an IS NULL test is a &lt;predicate&gt; and
    * stays a legal operand of an IS truth-value test, a parenthesized predicate is
    * a legal operand of an IS NULL test, a parenthesized boolean test is a
@@ -265,6 +302,48 @@ class NonStandardSyntaxTest {
     assertEvaluatesTo("SELECT (TRUE IS TRUE) IS TRUE", true);
     assertEvaluatesTo("SELECT TRUE IS TRUE", true);
     assertEvaluatesTo("SELECT TRUE IS UNKNOWN", false);
+  }
+
+  /**
+   * Runs the value expression forms an IS NULL test may apply to: the
+   * deny-by-default check accepts the forms JParq evaluates — literals (including
+   * ODBC escape literals), the numeric and concatenation operators, function
+   * calls, window functions, TRIM, EXTRACT, CONVERT, SQL/JSON value functions,
+   * parenthesized expressions, row tuples, scalar subqueries, CASE, CAST, array
+   * constructors, COLLATE, and dynamic parameters.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void acceptsValueOperandFormsOfIsNull() throws SQLException {
+    assertEvaluatesTo("SELECT 7 % 2 IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT 'a' || 'b' IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT model COLLATE \"C\" IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT CONVERT(INT, carb) IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT ROW_NUMBER() OVER () IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT EXTRACT(YEAR FROM CURRENT_DATE) IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT TRIM(BOTH FROM ' x ') IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT INTERVAL '1' DAY IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT CURRENT_DATE IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT DATE '2020-01-01' IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT X'FF' IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT {d '2020-01-01'} IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT {ts '2020-01-01 00:00:00'} IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT (SELECT 1) IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT (1,2) IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT ARRAY[1,2] IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT JSON_ARRAY(1) IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT CASE WHEN 1 > 2 THEN 1 ELSE 2 END IS NULL FROM mtcars LIMIT 1", false);
+    assertEvaluatesTo("SELECT CAST(1 AS INT) IS NULL FROM mtcars LIMIT 1", false);
+    try (Connection connection = connect();
+        PreparedStatement statement = connection.prepareStatement("SELECT ? IS NULL FROM mtcars LIMIT 1")) {
+      statement.setObject(1, 5);
+      try (ResultSet rows = statement.executeQuery()) {
+        assertTrue(rows.next());
+        assertEquals(false, rows.getObject(1));
+      }
+    }
   }
 
   /**
