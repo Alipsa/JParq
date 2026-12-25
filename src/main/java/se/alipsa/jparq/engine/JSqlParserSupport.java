@@ -28,7 +28,6 @@ import net.sf.jsqlparser.statement.select.Join;
 import net.sf.jsqlparser.statement.select.LateralSubSelect;
 import net.sf.jsqlparser.statement.select.MySqlProcedureAnalyse;
 import net.sf.jsqlparser.statement.select.MySqlSelectIntoClause;
-import net.sf.jsqlparser.statement.select.ParenthesedFromItem;
 import net.sf.jsqlparser.statement.select.ParenthesedSelect;
 import net.sf.jsqlparser.statement.select.PivotVisitorAdapter;
 import net.sf.jsqlparser.statement.select.PlainSelect;
@@ -129,13 +128,6 @@ public final class JSqlParserSupport {
       @Override
       public <S> Void visit(Values values, S context) {
         return values.accept(getSelectVisitor(), context);
-      }
-
-      /** {@inheritDoc} */
-      @Override
-      public <S> Void visit(ParenthesedFromItem source, S context) {
-        super.visit(source, context);
-        return visitJoins(source.getJoins(), context);
       }
 
       /** {@inheritDoc} */
@@ -256,7 +248,12 @@ public final class JSqlParserSupport {
         expressions.visitQuery(set, () -> {
           inspectRowCounts(set, expressions);
           visitWithItems(set.getWithItemsList(), context);
-          super.visit(set, context);
+          // Walk the operand selects directly: the adapter's default
+          // traversal also walks the WITH items, ORDER BY, and row-limiting
+          // clauses, which the named passes above already cover.
+          for (Select select : set.getSelects()) {
+            select.accept(this, context);
+          }
           expressions.visitClause(StatementExpressionVisitor.Clause.ORDER_BY,
               () -> expressions.visitOrderBy(set.getOrderByElements(), context));
           if (set.getOffset() != null) {
@@ -442,26 +439,16 @@ public final class JSqlParserSupport {
   }
 
   /**
-   * Expression visitor that includes named function arguments such as POSITION's
-   * IN operands and TRIM's FROM expression, which JSqlParser's default adapter
-   * does not traverse. Subclasses retain control over nested query scope
-   * boundaries. TRIM operands are visited in source order, skipping omitted trim
-   * characters.
+   * Expression visitor that adds the TRIM-specific traversal JSqlParser's default
+   * adapter does not provide: TRIM operands are visited in source order, skipping
+   * omitted trim characters. Named function arguments such as POSITION's IN
+   * operands and SUBSTRING's FROM and FOR operands are traversed by the adapter's
+   * default function traversal. Subclasses retain control over nested query scope
+   * boundaries.
    */
   public abstract static class NamedArgumentVisitor extends ExpressionVisitorAdapter<Void> {
     /** Creates a visitor that traverses named and positional function arguments. */
     protected NamedArgumentVisitor() {
-    }
-
-    /** {@inheritDoc} */
-    @Override
-    public <S> Void visit(Function function, S context) {
-      if (function.getNamedParameters() != null) {
-        for (Expression argument : function.getNamedParameters()) {
-          argument.accept(this, context);
-        }
-      }
-      return super.visit(function, context);
     }
 
     /** {@inheritDoc} */
