@@ -6,6 +6,7 @@ import net.sf.jsqlparser.expression.AnalyticExpression;
 import net.sf.jsqlparser.expression.AnyComparisonExpression;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.SignedExpression;
+import net.sf.jsqlparser.expression.operators.arithmetic.Exponentiation;
 import net.sf.jsqlparser.expression.operators.relational.EqualsTo;
 import net.sf.jsqlparser.expression.operators.relational.IsBooleanExpression;
 import net.sf.jsqlparser.expression.operators.relational.IsNullExpression;
@@ -284,6 +285,16 @@ abstract class QueryScopeWalker {
   }
 
   /**
+   * Reports an exponentiation expression.
+   *
+   * @param exponentiation
+   *          exponentiation expression to inspect
+   */
+  protected void checkExponentiation(Exponentiation exponentiation) {
+    // Subclasses may reject non-standard exponentiation operators.
+  }
+
+  /**
    * Reports an IS [ NOT ] truth-value test.
    *
    * @param expression
@@ -376,6 +387,13 @@ abstract class QueryScopeWalker {
     public <S> Void visit(EqualsTo comparison, S context) {
       checkEqualsTo(comparison);
       return super.visit(comparison, context);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public <S> Void visit(Exponentiation exponentiation, S context) {
+      checkExponentiation(exponentiation);
+      return super.visit(exponentiation, context);
     }
 
     /** {@inheritDoc} */

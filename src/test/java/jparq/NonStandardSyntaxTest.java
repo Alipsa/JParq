@@ -165,6 +165,28 @@ class NonStandardSyntaxTest {
   }
 
   /**
+   * Rejects the {@code **} exponentiation operator at prepare time; the 6.27
+   * &lt;numeric value expression&gt; Format has no exponentiation operator —
+   * exponentiation is the POWER function — and the 5.4 grammar rejects every
+   * {@code **} form at parse time while the Manticore grammar parses it into an
+   * Exponentiation node the evaluator does not support.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void rejectsNonStandardExponentiationOperator() throws SQLException {
+    for (String sql : new String[]{
+        "SELECT 2 ** 3 FROM mtcars", "SELECT carb FROM mtcars WHERE carb ** 2 > 4",
+        "SELECT 2 ** 3 FROM mtcars WHERE carb > 100", "SELECT carb FROM mtcars PREWHERE carb ** 2 > 4",
+        "SELECT (SELECT 2 ** 3 FROM mtcars) AS n", "WITH c AS (SELECT 2 ** 3 AS n FROM mtcars) SELECT * FROM c",
+        "SELECT 2 ** 3 FROM mtcars UNION ALL SELECT 1 ** 2 FROM mtcars",
+    }) {
+      assertRejected(sql);
+    }
+  }
+
+  /**
    * Rejects non-standard syntax inside VALUES rows in FROM position, which the
    * parser wraps in a ParenthesedFromItem around a Values node.
    *
@@ -363,7 +385,8 @@ class NonStandardSyntaxTest {
   /**
    * Runs the legal neighbors of the rejected shapes: single signs, parenthesized
    * signs, a binary minus followed by a negative operand, the standard not-equals
-   * operators, and the 6.35 boolean test
+   * operators, the POWER function replacement for the rejected {@code **}
+   * operator, and the 6.35 boolean test
    * {@code <boolean primary> [ IS [ NOT ] <truth value> ]}.
    *
    * @throws SQLException
@@ -378,6 +401,7 @@ class NonStandardSyntaxTest {
     // #764; the assertion pins the behavior JParq currently has.
     assertEquals(1, countRows("SELECT 1 AS n FROM mtcars WHERE 1 != 2 LIMIT 1"));
     assertEquals(1, countRows("SELECT 1 AS n FROM mtcars WHERE 1 <> 2 LIMIT 1"));
+    assertEquals(1, countRows("SELECT POWER(2, 3) AS n FROM mtcars LIMIT 1"));
     try (Connection connection = connect();
         PreparedStatement statement = connection.prepareStatement("SELECT 1 = 1 IS TRUE");
         ResultSet rows = statement.executeQuery()) {

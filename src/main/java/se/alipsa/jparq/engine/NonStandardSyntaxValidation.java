@@ -29,6 +29,7 @@ import net.sf.jsqlparser.expression.TrimFunction;
 import net.sf.jsqlparser.expression.operators.arithmetic.Addition;
 import net.sf.jsqlparser.expression.operators.arithmetic.Concat;
 import net.sf.jsqlparser.expression.operators.arithmetic.Division;
+import net.sf.jsqlparser.expression.operators.arithmetic.Exponentiation;
 import net.sf.jsqlparser.expression.operators.arithmetic.Modulo;
 import net.sf.jsqlparser.expression.operators.arithmetic.Multiplication;
 import net.sf.jsqlparser.expression.operators.arithmetic.Subtraction;
@@ -58,6 +59,10 @@ import net.sf.jsqlparser.statement.select.Select;
  * Format defines &lt;comp op&gt; as the equals, not-equals, less-than,
  * greater-than, less-than-or-equals, and greater-than-or-equals operators
  * only</li>
+ * <li>the {@code **} exponentiation operator: the 6.27 &lt;numeric value
+ * expression&gt; Format has no exponentiation operator — exponentiation is the
+ * POWER function — but the Manticore grammar parses {@code **} into an
+ * Exponentiation node the evaluator does not support</li>
  * <li>chained IS tests: the 6.35 &lt;boolean test&gt; Format applies
  * {@code IS [ NOT ] <truth value>} to a &lt;boolean primary&gt;, and the 8.8
  * &lt;null predicate&gt; applies {@code IS [ NOT ] NULL} to a &lt;row value
@@ -125,6 +130,20 @@ final class NonStandardSyntaxValidation extends QueryScopeWalker {
     if ("==".equals(comparison.getStringExpression())) {
       throw SqlExceptions.syntaxFailure("The == operator is not a valid comparison operator; use =");
     }
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>
+   * The 6.27 &lt;numeric value expression&gt; Format defines only the {@code +},
+   * {@code -}, {@code *}, and {@code /} operators; exponentiation is the POWER
+   * function, so the dialect {@code **} operator is rejected with 42000 at
+   * prepare time like the other non-standard shapes.
+   */
+  @Override
+  protected void checkExponentiation(Exponentiation exponentiation) {
+    throw SqlExceptions.syntaxFailure("The ** exponentiation operator is not standard; use the POWER function");
   }
 
   /**
