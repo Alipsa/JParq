@@ -4,10 +4,12 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.sql.SQLDataException;
 import java.sql.SQLSyntaxErrorException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -912,20 +914,24 @@ public final class SqlParser {
    *           zone&gt; specification (AT LOCAL, AT TIME ZONE) is present
    *           (SQLState 0A000 until #721, #768, and #529 are resolved); an inline
    *           window specification references a named window (SQLState 0A000 when
-   *           the query's WINDOW clause defines it, until #638 is resolved, and
-   *           SQLState 42000 when no window is in scope, 7.11 SR 10 a); a WINDOW
-   *           clause definition references a named window (SQLState 0A000 when an
-   *           earlier definition in the same clause names it, until #638 is
-   *           resolved, and SQLState 42000 when no window is in scope, 7.11 SR 10
-   *           a and SR 12)
+   *           the query's own WINDOW clause defines it, or an enclosing query's
+   *           WINDOW clause defines it within the 7.11 SR 12 scope region, until
+   *           #638 is resolved, and SQLState 42000 when no window is in scope,
+   *           7.11 SR 10 a); a WINDOW clause definition references a named window
+   *           (SQLState 0A000 when an earlier definition in the same clause names
+   *           it, until #638 is resolved, and SQLState 42000 when no window is in
+   *           scope, 7.11 SR 10 a and SR 12)
    */
   private static void validateExpressions(net.sf.jsqlparser.statement.select.Select statement,
       PreparationContext preparation) {
     JSqlParserSupport.visitExpressions(statement, new JSqlParserSupport.StatementExpressionVisitor() {
-      // The query whose expressions are currently visited, so an inline window
-      // specification can resolve a referenced window name against the WINDOW
-      // clause of the query that owns the specification.
-      private net.sf.jsqlparser.statement.select.Select currentQuery;
+      // The query scopes whose expressions are currently visited, innermost
+      // first, so an inline window specification can resolve a referenced
+      // window name against the WINDOW clause of the query that owns the
+      // specification and, failing that, against an enclosing query whose
+      // select list simply contains a window function (7.11 GR 1) and whose
+      // select list textually contains the nested query (7.11 SR 12).
+      private final ArrayDeque<net.sf.jsqlparser.statement.select.Select> queryScopes = new ArrayDeque<>();
 
       /** {@inheritDoc} */
       @Override
@@ -933,12 +939,11 @@ public final class SqlParser {
         // The definition check runs before the walk so a WINDOW clause defect
         // fails preparation even when no window function uses the definition.
         rejectWindowDefinitionsReferencingNamedWindows(select);
-        net.sf.jsqlparser.statement.select.Select previous = currentQuery;
-        currentQuery = select;
+        queryScopes.push(select);
         try {
           traversal.run();
         } finally {
-          currentQuery = previous;
+          queryScopes.pop();
         }
       }
 
@@ -990,7 +995,7 @@ public final class SqlParser {
           String message = "Aggregate FILTER (WHERE ...) clauses are not supported";
           throw new IllegalArgumentException(message, new SQLSyntaxErrorException(message, "42000"));
         }
-        rejectInlineWindowReference(analytic, currentQuery);
+        rejectInlineWindowReference(analytic, queryScopes);
         return super.visit(analytic, context);
       }
 
@@ -1047,19 +1052,27 @@ public final class SqlParser {
    * scope, and 7.11 GR 1 i) 4) B and 5) B give the new window the named window's
    * partitioning and ordering. Resolving named windows is unimplemented work
    * (#638), and evaluating the reference while ignoring it would silently return
-   * wrong results, so a reference to a window the query's WINDOW clause defines
-   * rejects with SQLState 0A000 and a reference to no in-scope window rejects
-   * with the SQLState 42000 the SR 10 a violation carries.
+   * wrong results, so a reference to a window in scope rejects with SQLState
+   * 0A000 and a reference to no in-scope window rejects with the SQLState 42000
+   * the SR 10 a violation carries. A name is in scope when the query's own WINDOW
+   * clause defines it, or when an enclosing query's WINDOW clause defines it, the
+   * nested query sits inside the enclosing select list (7.11 SR 12), and the
+   * enclosing select list simply contains a window function (7.11 GR 1 b); GR 1
+   * a) disregards the clause otherwise, creating no window structure descriptor
+   * for the rewritten definition to resolve against.
    *
    * @param analytic
    *          the analytic expression whose window specification to inspect
-   * @param scope
-   *          the query whose WINDOW clause the reference resolves in
+   * @param queryScopes
+   *          the query scopes being visited, innermost first; the first scope is
+   *          the query whose WINDOW clause the reference resolves in first, and
+   *          the remaining scopes are the enclosing queries a 7.11 SR 12 scope
+   *          region can reach
    * @throws IllegalArgumentException
    *           if the specification references a window by name
    */
   private static void rejectInlineWindowReference(AnalyticExpression analytic,
-      net.sf.jsqlparser.statement.select.Select scope) {
+      ArrayDeque<net.sf.jsqlparser.statement.select.Select> queryScopes) {
     WindowDefinition definition = analytic.getWindowDefinition();
     if (definition == null) {
       return;
@@ -1068,12 +1081,150 @@ public final class SqlParser {
     if (name == null || name.isBlank()) {
       return;
     }
-    if (definesWindow(scope, name)) {
+    Iterator<net.sf.jsqlparser.statement.select.Select> scopes = queryScopes.iterator();
+    boolean inScope = scopes.hasNext() && definesWindow(scopes.next(), name);
+    if (!inScope) {
+      inScope = windowNameInScopeOfEnclosingQuery(analytic, scopes, name);
+    }
+    if (inScope) {
       throw SqlExceptions
           .unsupportedFeature("Inline window specifications referencing a named window are not supported: " + name);
     }
     throw SqlExceptions
         .syntaxFailure("Window name " + name + " does not refer to a window defined in the WINDOW clause");
+  }
+
+  /**
+   * Reports whether an inline window specification inside a nested query
+   * references a window an enclosing query's WINDOW clause defines in a scope the
+   * nested query can reach. The 6.10 SR 11 transformation rewrites the
+   * specification into a window definition inside the nested query, and 7.11 SR
+   * 10 a requires that definition to be within the scope of an equivalent window
+   * name. 7.11 SR 12 scopes a window name to the select list of the query
+   * specification containing the WINDOW clause, so the nested query must sit
+   * inside that select list; 7.11 GR 1 a) disregards the WINDOW clause when the
+   * select list does not simply contain a window function, creating no window
+   * structure descriptor for the rewritten definition to resolve against, and GR
+   * 1 b) with i) creates the descriptors only otherwise.
+   *
+   * @param failingReference
+   *          the analytic expression whose inline window specification the nested
+   *          query's own WINDOW clause does not define
+   * @param enclosingQueries
+   *          the enclosing query scopes, innermost first
+   * @param reference
+   *          the referenced window name, quotes preserved
+   * @return true when an enclosing query defines the name within a scope region
+   *         that contains the nested query
+   */
+  private static boolean windowNameInScopeOfEnclosingQuery(Expression failingReference,
+      Iterator<net.sf.jsqlparser.statement.select.Select> enclosingQueries, String reference) {
+    while (enclosingQueries.hasNext()) {
+      net.sf.jsqlparser.statement.select.Select enclosing = enclosingQueries.next();
+      if (!(enclosing instanceof PlainSelect plain) || plain.getSelectItems() == null) {
+        continue;
+      }
+      List<SelectItem<?>> items = plain.getSelectItems();
+      if (!definesWindow(plain, reference) || !simplyContainsWindowFunction(items)) {
+        continue;
+      }
+      if (selectListContainsExpression(items, failingReference)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Reports whether a select list simply contains a window function, the 7.11 GR
+   * 1 a) condition for its WINDOW clause to be in effect. The scan descends
+   * through ordinary expression structure but stops at a nested query, whose
+   * window functions belong to that query's own scope.
+   *
+   * @param items
+   *          the select list items to scan
+   * @return true when the select list simply contains a window function
+   */
+  private static boolean simplyContainsWindowFunction(List<SelectItem<?>> items) {
+    for (SelectItem<?> item : items) {
+      if (item != null && selectListExpressionContainsWindowFunction(item.getExpression())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Scans one select list expression for a window function without crossing a
+   * nested query boundary.
+   *
+   * @param expression
+   *          the select list expression to scan
+   * @return true when the expression simply contains a window function
+   */
+  private static boolean selectListExpressionContainsWindowFunction(Expression expression) {
+    final boolean[] found = new boolean[1];
+    expression.accept(new JSqlParserSupport.NamedArgumentVisitor() {
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(AnalyticExpression analytic, S context) {
+        found[0] = true;
+        return null;
+      }
+
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(net.sf.jsqlparser.statement.select.Select select, S context) {
+        return null;
+      }
+
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(ParenthesedSelect select, S context) {
+        return null;
+      }
+    }, null);
+    return found[0];
+  }
+
+  /**
+   * Reports whether a select list textually contains an expression, the 7.11 SR
+   * 12 scope region of a window name an enclosing query's WINDOW clause defines.
+   * The scan descends through nested queries, so a window specification inside a
+   * subquery of the select list is within the region while one inside a FROM
+   * clause subquery is not.
+   *
+   * @param items
+   *          the select list items to scan
+   * @param target
+   *          the expression whose presence in the select list to detect
+   * @return true when the select list contains the expression
+   */
+  private static boolean selectListContainsExpression(List<SelectItem<?>> items, Expression target) {
+    final boolean[] found = new boolean[1];
+    JSqlParserSupport.NamedArgumentVisitor scanner = new JSqlParserSupport.NamedArgumentVisitor() {
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(AnalyticExpression analytic, S context) {
+        found[0] = found[0] || analytic == target;
+        return super.visit(analytic, context);
+      }
+    };
+    FromItemVisitorAdapter<Void> sources = new FromItemVisitorAdapter<>();
+    SelectVisitorAdapter<Void> selects = new SelectVisitorAdapter<>(scanner, new PivotVisitorAdapter<>(scanner),
+        new SelectItemVisitorAdapter<>(scanner), sources);
+    sources.setSelectVisitor(selects);
+    sources.setExpressionVisitor(scanner);
+    scanner.setSelectVisitor(selects);
+    for (SelectItem<?> item : items) {
+      if (item != null) {
+        item.getExpression().accept(scanner, null);
+      }
+      if (found[0]) {
+        break;
+      }
+    }
+    return found[0];
   }
 
   /**

@@ -30,9 +30,13 @@ import org.junit.jupiter.params.provider.ValueSource;
  * must be supported by planning their expressions together with the SELECT
  * list. Named windows in ORDER BY, directly or in an ordering key the planner
  * binds to a SELECT-list named window, are rejected during preparation while
- * WINDOW clause definitions are not resolved; a positional key after a wildcard
- * select item is resolved by planning instead, because the wildcard's width is
- * only known once the input schema is bound.
+ * WINDOW clause definitions are not resolved; an inline window specification in
+ * a nested query that references an enclosing query's window rejects as
+ * unimplemented when the nested query sits inside the enclosing select list and
+ * that list simply contains a window function (7.11 SR 12 and GR 1), and as a
+ * syntax error otherwise; a positional key after a wildcard select item is
+ * resolved by planning instead, because the wildcard's width is only known once
+ * the input schema is bound.
  */
 class WindowFunctionScopeTest {
 
@@ -307,12 +311,20 @@ class WindowFunctionScopeTest {
   }
 
   /**
-   * Rejects a window reference whose name is out of scope. The 7.11 SR 12 scope
-   * of a new window name covers the window definitions that follow it and the
-   * select list of the query specification that contains the WINDOW clause, not a
-   * nested query specification, so a name the outer query defines is undefined
-   * for the inner specification and rejects with 42000. A window definition
-   * referencing another window is rejected by the definition check itself
+   * Rejects a window reference whose name is out of scope. The 6.10 SR 11
+   * transformation rewrites an inline window specification into a window
+   * definition inside the nested query, and 7.11 SR 10 a requires that definition
+   * to be within the scope of an equivalent window name. The 7.11 SR 12 scope of
+   * a window name covers the select list of the query specification containing
+   * the WINDOW clause, so a nested query resolves an enclosing name only when it
+   * sits inside that select list and 7.11 GR 1 a) leaves the enclosing WINDOW
+   * clause in effect, which happens only when that select list simply contains a
+   * window function; a reference outside the scope region, or one the GR 1 a)
+   * disregard leaves without a window structure descriptor, rejects with 42000.
+   * The in-scope shape rejects as unimplemented instead
+   * ({@link #rejectsInlineWindowReferencesToEnclosingWindowClauses(boolean)}). A
+   * window definition referencing another window is rejected by the definition
+   * check itself
    * ({@link #rejectsWindowDefinitionsThatReferenceNamedWindows(boolean)}), and a
    * CTE body scopes its own query specification.
    *
@@ -335,6 +347,24 @@ class WindowFunctionScopeTest {
         "SELECT (SELECT SUM(carb) OVER (w ORDER BY carb) FROM mtcars) AS n FROM mtcars"
             + " WINDOW w AS (PARTITION BY gear) LIMIT 1",
         "Window name w does not refer to a window defined in the WINDOW clause");
+    // A FROM clause subquery sits outside the select list the SR 12 scope
+    // covers, so even an enclosing select list with a window function does
+    // not bring the name into scope for it.
+    assertRejectedAtPreparation(pushdown,
+        "SELECT COUNT(*) OVER w FROM (SELECT SUM(carb) OVER (w) FROM mtcars) x" + " WINDOW w AS (PARTITION BY cyl)",
+        "Window name w does not refer to a window defined in the WINDOW clause");
+    // A CTE body sits in the WITH clause, not in the select list the SR 12
+    // scope covers.
+    assertRejectedAtPreparation(pushdown,
+        "WITH c AS (SELECT SUM(carb) OVER (w) FROM mtcars)"
+            + " SELECT cyl, COUNT(*) OVER w FROM mtcars WINDOW w AS (PARTITION BY cyl)",
+        "Window name w does not refer to a window defined in the WINDOW clause");
+    // 5.2 SR 28: the case-normal form of w does not match the delimited body
+    // "w", so the enclosing clause defines no equivalent name either.
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER w, (SELECT SUM(carb) OVER (\"w\") FROM mtcars LIMIT 1)"
+            + " FROM mtcars WINDOW w AS (PARTITION BY cyl)",
+        "Window name \"w\" does not refer to a window defined in the WINDOW clause");
     // The definition check rejects the WINDOW clause before the walk reaches
     // the inline specification that uses the referencing window.
     assertUnsupportedAtPreparation(pushdown,
@@ -345,6 +375,65 @@ class WindowFunctionScopeTest {
     assertUnsupportedAtPreparation(pushdown,
         "WITH c AS (SELECT cyl, COUNT(*) OVER (w ORDER BY carb) AS n FROM mtcars"
             + " WINDOW w AS (PARTITION BY gear)) SELECT * FROM c",
+        "Inline window specifications referencing a named window are not supported: w");
+  }
+
+  /**
+   * Rejects an inline window specification in a nested query that references a
+   * window an enclosing query's WINDOW clause defines as unimplemented, with
+   * SQLState 0A000. The 6.10 SR 11 transformation rewrites the specification into
+   * a window definition inside the nested query; the 7.11 SR 12 scope of the
+   * enclosing name covers the select list of the query specification containing
+   * the WINDOW clause, which textually contains a scalar subquery written there,
+   * and 7.11 GR 1 b) with i) keeps the clause in effect because that select list
+   * simply contains a window function. Resolving the reference to the enclosing
+   * window's partitioning and ordering is unimplemented work (#638).
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsInlineWindowReferencesToEnclosingWindowClauses(boolean pushdown) throws Exception {
+    // The reported shape: the outer select list directly contains a window
+    // function, so GR 1 b) keeps the WINDOW clause in effect, and the scalar
+    // subquery sits inside the select list SR 12 scopes the name to.
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER w, (SELECT SUM(carb) OVER (w) FROM mtcars LIMIT 1)"
+            + " FROM mtcars WINDOW w AS (PARTITION BY cyl)",
+        "Inline window specifications referencing a named window are not supported: w");
+    // The scope region descends through nested queries, so a scalar subquery
+    // nested another level inside the select list stays in scope.
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT COUNT(*) OVER w, (SELECT (SELECT SUM(carb) OVER (w) FROM mtcars) FROM mtcars)"
+            + " FROM mtcars WINDOW w AS (PARTITION BY cyl)",
+        "Inline window specifications referencing a named window are not supported: w");
+    // The GR 1 a) scan descends through ordinary expression structure, so a
+    // window function inside an arithmetic operand keeps the clause in effect.
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT (SELECT SUM(carb) OVER (w) FROM mtcars) + COUNT(*) OVER w AS n FROM mtcars"
+            + " WINDOW w AS (PARTITION BY cyl)",
+        "Inline window specifications referencing a named window are not supported: w");
+    // 5.2 SR 28: the case-normal form of w matches the delimited body "W",
+    // so the enclosing clause defines an equivalent name.
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER w, (SELECT SUM(carb) OVER (\"W\") FROM mtcars LIMIT 1)"
+            + " FROM mtcars WINDOW w AS (PARTITION BY cyl)",
+        "Inline window specifications referencing a named window are not supported: \"W\"");
+    // The parameterized form rejects at prepareStatement like the plain form.
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER w, (SELECT SUM(carb) OVER (w) FROM mtcars WHERE cyl > ? LIMIT 1)"
+            + " FROM mtcars WINDOW w AS (PARTITION BY cyl)",
+        "Inline window specifications referencing a named window are not supported: w");
+    // A nested query's own unrelated WINDOW clause does not shadow the
+    // enclosing name; the reference still resolves to the enclosing clause.
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER w, (SELECT SUM(carb) OVER (w) FROM mtcars"
+            + " WINDOW w2 AS (PARTITION BY gear) LIMIT 1) FROM mtcars WINDOW w AS (PARTITION BY cyl)",
         "Inline window specifications referencing a named window are not supported: w");
   }
 
