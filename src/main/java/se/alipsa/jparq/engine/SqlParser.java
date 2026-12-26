@@ -4,10 +4,12 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.sql.SQLDataException;
 import java.sql.SQLSyntaxErrorException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -24,6 +26,8 @@ import net.sf.jsqlparser.expression.*;
 import net.sf.jsqlparser.expression.operators.conditional.AndExpression;
 import net.sf.jsqlparser.expression.operators.relational.EqualsTo;
 import net.sf.jsqlparser.expression.operators.relational.ExpressionList;
+import net.sf.jsqlparser.expression.operators.relational.IsJsonExpression;
+import net.sf.jsqlparser.expression.operators.relational.IsNormalizedExpression;
 import net.sf.jsqlparser.parser.Node;
 import net.sf.jsqlparser.parser.Token;
 import net.sf.jsqlparser.schema.Column;
@@ -856,7 +860,9 @@ public final class SqlParser {
   /**
    * Parses and normalizes a query using JSqlParser's simple-first strategy.
    * Complex retries use a fresh identifier-aware parser and the default nesting
-   * limit, and execution failures are propagated without retrying.
+   * limit, and execution failures are propagated without retrying. The
+   * non-standard syntax and reserved identifier checks run before normalization
+   * so they inspect the original identifier quoting.
    *
    * @param sql
    *          statement text
@@ -870,10 +876,15 @@ public final class SqlParser {
    * @return the normalized query
    * @throws JSQLParserException
    *           if parsing fails
+   * @throws IllegalArgumentException
+   *           if a pre-execution check rejects the query, carrying the classified
+   *           SQLState in its cause
    */
   private static Query parseWithJsqlParser(String sql, boolean allowQualifiedWildcards, PreparationContext preparation,
       boolean skipIntervalOperands) throws JSQLParserException {
     var stmt = (net.sf.jsqlparser.statement.select.Select) JSqlParserSupport.parseStatement(sql);
+    NonStandardSyntaxValidation.validate(stmt);
+    ReservedIdentifierValidation.validate(stmt);
     validateExpressions(stmt, preparation);
     SqlExpressionNormalizer.normalize(stmt);
     RelationQualifierValidation.validate(stmt);
@@ -886,9 +897,10 @@ public final class SqlParser {
 
   /**
    * Validates decimal bounds and binary lengths and rejects aggregate FILTER
-   * clauses and structurally invalid FETCH clauses in one pass before query
-   * planning, optionally collecting row-count parameters and datetime
-   * dependencies.
+   * clauses, structurally invalid FETCH clauses, unimplemented IS JSON and IS
+   * NORMALIZED predicates, datetime time zone specifications, and inline window
+   * specifications referencing a named window in one pass before query planning,
+   * optionally collecting row-count parameters and datetime dependencies.
    *
    * @param statement
    *          parsed SELECT, including nested scopes
@@ -897,11 +909,44 @@ public final class SqlParser {
    * @throws IllegalArgumentException
    *           if bounds are invalid or FILTER is present; a FETCH clause violates
    *           7.13 SR 32 (WITH TIES without ORDER BY, SQLState 42000), or uses
-   *           WITH TIES or PERCENT on VALUES (SQLState 0A000)
+   *           WITH TIES or PERCENT on VALUES (SQLState 0A000); an IS JSON
+   *           predicate, an 8.12 IS NORMALIZED predicate, or a 6.31 &lt;time
+   *           zone&gt; specification (AT LOCAL, AT TIME ZONE) is present
+   *           (SQLState 0A000 until #721, #768, and #529 are resolved); an inline
+   *           window specification references a named window (SQLState 0A000 when
+   *           the query's own WINDOW clause defines it, or an enclosing query's
+   *           WINDOW clause defines it within the 7.11 SR 12 scope region, until
+   *           #638 is resolved, and SQLState 42000 when no window is in scope,
+   *           7.11 SR 10 a); a WINDOW clause definition references a named window
+   *           (SQLState 0A000 when an earlier definition in the same clause names
+   *           it, until #638 is resolved, and SQLState 42000 when no window is in
+   *           scope, 7.11 SR 10 a and SR 12)
    */
   private static void validateExpressions(net.sf.jsqlparser.statement.select.Select statement,
       PreparationContext preparation) {
     JSqlParserSupport.visitExpressions(statement, new JSqlParserSupport.StatementExpressionVisitor() {
+      // The query scopes whose expressions are currently visited, innermost
+      // first, so an inline window specification can resolve a referenced
+      // window name against the WINDOW clause of the query that owns the
+      // specification and, failing that, against an enclosing query whose
+      // select list simply contains a window function (7.11 GR 1) and whose
+      // select list textually contains the nested query (7.11 SR 12).
+      private final ArrayDeque<net.sf.jsqlparser.statement.select.Select> queryScopes = new ArrayDeque<>();
+
+      /** {@inheritDoc} */
+      @Override
+      protected void visitQuery(net.sf.jsqlparser.statement.select.Select select, Runnable traversal) {
+        // The definition check runs before the walk so a WINDOW clause defect
+        // fails preparation even when no window function uses the definition.
+        rejectWindowDefinitionsReferencingNamedWindows(select);
+        queryScopes.push(select);
+        try {
+          traversal.run();
+        } finally {
+          queryScopes.pop();
+        }
+      }
+
       /** {@inheritDoc} */
       @Override
       protected void inspectRowCount(Expression expression, String clause) {
@@ -950,7 +995,31 @@ public final class SqlParser {
           String message = "Aggregate FILTER (WHERE ...) clauses are not supported";
           throw new IllegalArgumentException(message, new SQLSyntaxErrorException(message, "42000"));
         }
+        rejectInlineWindowReference(analytic, queryScopes);
         return super.visit(analytic, context);
+      }
+
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(IsJsonExpression json, S context) {
+        // The SQL/JSON IS JSON predicate has no evaluator yet (#721).
+        throw SqlExceptions.unsupportedFeature("IS JSON predicates are not supported");
+      }
+
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(TimezoneExpression timezone, S context) {
+        // The 6.31 <time zone> specifier (AT LOCAL, AT TIME ZONE) has no
+        // evaluator yet (#529).
+        throw SqlExceptions
+            .unsupportedFeature("Datetime time zone specifications (AT LOCAL, AT TIME ZONE) are not supported");
+      }
+
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(IsNormalizedExpression normalized, S context) {
+        // The 8.12 IS NORMALIZED predicate has no evaluator yet (#768).
+        throw SqlExceptions.unsupportedFeature("IS NORMALIZED predicates are not supported");
       }
 
       /** {@inheritDoc} */
@@ -974,6 +1043,351 @@ public final class SqlParser {
         return super.visit(cast, context);
       }
     });
+  }
+
+  /**
+   * Rejects an inline window specification that references an existing window by
+   * name. The 6.10 SR 11 transformation rewrites the specification into a WINDOW
+   * clause definition, so 7.11 SR 10 a requires the referenced name to be in
+   * scope, and 7.11 GR 1 i) 4) B and 5) B give the new window the named window's
+   * partitioning and ordering. Resolving named windows is unimplemented work
+   * (#638), and evaluating the reference while ignoring it would silently return
+   * wrong results, so a reference to a window in scope rejects with SQLState
+   * 0A000 and a reference to no in-scope window rejects with the SQLState 42000
+   * the SR 10 a violation carries. A name is in scope when the query's own WINDOW
+   * clause defines it, or when an enclosing query's WINDOW clause defines it, the
+   * nested query sits inside the enclosing select list (7.11 SR 12), and that
+   * select list simply contains a window function (7.11 GR 1 b; 6.10 SR 4 a
+   * counts a window function written in the ORDER BY, which the 7.13
+   * transformation moves into the select list); GR 1 a) disregards the clause
+   * otherwise, creating no window structure descriptor for the rewritten
+   * definition to resolve against. A nested query written in an ORDER BY clause
+   * is not standard SQL, because 7.13 SR 28 b forbids a query expression in a
+   * sort key, but JParq accepts and executes it as an extension, and within that
+   * extension the region includes the ORDER BY, so a reference there resolves
+   * like a select-list one.
+   *
+   * @param analytic
+   *          the analytic expression whose window specification to inspect
+   * @param queryScopes
+   *          the query scopes being visited, innermost first; the first scope is
+   *          the query whose WINDOW clause the reference resolves in first, and
+   *          the remaining scopes are the enclosing queries a 7.11 SR 12 scope
+   *          region can reach
+   * @throws IllegalArgumentException
+   *           if the specification references a window by name
+   */
+  private static void rejectInlineWindowReference(AnalyticExpression analytic,
+      ArrayDeque<net.sf.jsqlparser.statement.select.Select> queryScopes) {
+    WindowDefinition definition = analytic.getWindowDefinition();
+    if (definition == null) {
+      return;
+    }
+    String name = definition.getBaseWindowName();
+    if (name == null || name.isBlank()) {
+      return;
+    }
+    Iterator<net.sf.jsqlparser.statement.select.Select> scopes = queryScopes.iterator();
+    boolean inScope = scopes.hasNext() && definesWindow(scopes.next(), name);
+    if (!inScope) {
+      inScope = windowNameInScopeOfEnclosingQuery(analytic, scopes, name);
+    }
+    if (inScope) {
+      throw SqlExceptions
+          .unsupportedFeature("Inline window specifications referencing a named window are not supported: " + name);
+    }
+    throw SqlExceptions
+        .syntaxFailure("Window name " + name + " does not refer to a window defined in the WINDOW clause");
+  }
+
+  /**
+   * Reports whether an inline window specification inside a nested query
+   * references a window an enclosing query's WINDOW clause defines in a scope the
+   * nested query can reach. The 6.10 SR 11 transformation rewrites the
+   * specification into a window definition inside the nested query, and 7.11 SR
+   * 10 a requires that definition to be within the scope of an equivalent window
+   * name. 7.11 SR 12 scopes a window name to the select list of the query
+   * specification containing the WINDOW clause, so the nested query must sit
+   * inside that select list. 7.11 GR 1 a) disregards the WINDOW clause when the
+   * select list does not simply contain a window function, creating no window
+   * structure descriptor for the rewritten definition to resolve against, and GR
+   * 1 b) with i) creates the descriptors only otherwise; a window function
+   * written in the ORDER BY also counts toward the GR 1 condition, because 6.10
+   * SR 4 a counts it and the 7.13 transformation moves it into the select list
+   * before GR 1 applies. SR 12's own ORDER BY extension never contains a nested
+   * query in standard SQL, because 7.13 SR 28 b forbids a query expression in a
+   * sort key, but JParq accepts scalar subqueries written in an ORDER BY clause
+   * as an extension and executes them; within that extension a PlainSelect scope
+   * entry contributes its ORDER BY to the region, so a reference written there
+   * resolves like a select-list one. A set operation is not a simple table query,
+   * so the walk skips it and a reference in a set-operation ORDER BY rejects with
+   * 42000 (#640 tracks that form's unclassified execution failure).
+   *
+   * @param failingReference
+   *          the analytic expression whose inline window specification the nested
+   *          query's own WINDOW clause does not define
+   * @param enclosingQueries
+   *          the enclosing query scopes, innermost first
+   * @param reference
+   *          the referenced window name, quotes preserved
+   * @return true when an enclosing query defines the name within a scope region
+   *         that contains the nested query
+   */
+  private static boolean windowNameInScopeOfEnclosingQuery(Expression failingReference,
+      Iterator<net.sf.jsqlparser.statement.select.Select> enclosingQueries, String reference) {
+    while (enclosingQueries.hasNext()) {
+      net.sf.jsqlparser.statement.select.Select enclosing = enclosingQueries.next();
+      if (!(enclosing instanceof PlainSelect plain) || plain.getSelectItems() == null) {
+        continue;
+      }
+      List<SelectItem<?>> items = plain.getSelectItems();
+      List<OrderByElement> orderBy = plain.getOrderByElements();
+      if (!definesWindow(plain, reference) || !scopeRegionSimplyContainsWindowFunction(items, orderBy)) {
+        continue;
+      }
+      if (scopeRegionContainsExpression(items, orderBy, failingReference)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Reports whether the scope region of an enclosing query — its select list,
+   * plus a window function written in its ORDER BY clause, which 6.10 SR 4 a
+   * counts and the 7.13 transformation moves into the select list before 7.11 GR
+   * 1 applies — simply contains a window function, the 7.11 GR 1 a) condition for
+   * its WINDOW clause to be in effect. The scan descends through ordinary
+   * expression structure but stops at a nested query, whose window functions
+   * belong to that query's own scope.
+   *
+   * @param items
+   *          the select list items to scan
+   * @param orderBy
+   *          the ORDER BY elements to scan, possibly null
+   * @return true when the scope region simply contains a window function
+   */
+  private static boolean scopeRegionSimplyContainsWindowFunction(List<SelectItem<?>> items,
+      List<OrderByElement> orderBy) {
+    for (SelectItem<?> item : items) {
+      if (item != null && regionExpressionContainsWindowFunction(item.getExpression())) {
+        return true;
+      }
+    }
+    if (orderBy != null) {
+      for (OrderByElement element : orderBy) {
+        if (element != null && regionExpressionContainsWindowFunction(element.getExpression())) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Scans one scope region expression for a window function without crossing a
+   * nested query boundary.
+   *
+   * @param expression
+   *          the expression to scan
+   * @return true when the expression simply contains a window function
+   */
+  private static boolean regionExpressionContainsWindowFunction(Expression expression) {
+    final boolean[] found = new boolean[1];
+    expression.accept(new JSqlParserSupport.NamedArgumentVisitor() {
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(AnalyticExpression analytic, S context) {
+        found[0] = true;
+        return null;
+      }
+
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(net.sf.jsqlparser.statement.select.Select select, S context) {
+        return null;
+      }
+
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(ParenthesedSelect select, S context) {
+        return null;
+      }
+    }, null);
+    return found[0];
+  }
+
+  /**
+   * Reports whether the scope region of an enclosing query — its select list,
+   * plus its ORDER BY clause within JParq's extension for scalar subqueries
+   * written there, which 7.13 SR 28 b forbids in standard SQL — textually
+   * contains an expression. The scan descends through nested queries, so a window
+   * specification inside a subquery of the select list or of an ORDER BY clause
+   * accepted as that extension is within the region, while one inside a FROM
+   * clause subquery or a set operation is not.
+   *
+   * @param items
+   *          the select list items to scan
+   * @param orderBy
+   *          the ORDER BY elements to scan, possibly null
+   * @param target
+   *          the expression whose presence in the scope region to detect
+   * @return true when the scope region contains the expression
+   */
+  private static boolean scopeRegionContainsExpression(List<SelectItem<?>> items, List<OrderByElement> orderBy,
+      Expression target) {
+    final boolean[] found = new boolean[1];
+    JSqlParserSupport.NamedArgumentVisitor scanner = new JSqlParserSupport.NamedArgumentVisitor() {
+      /** {@inheritDoc} */
+      @Override
+      public <S> Void visit(AnalyticExpression analytic, S context) {
+        found[0] = found[0] || analytic == target;
+        return super.visit(analytic, context);
+      }
+    };
+    FromItemVisitorAdapter<Void> sources = new FromItemVisitorAdapter<>();
+    SelectVisitorAdapter<Void> selects = new SelectVisitorAdapter<>(scanner, new PivotVisitorAdapter<>(scanner),
+        new SelectItemVisitorAdapter<>(scanner), sources);
+    sources.setSelectVisitor(selects);
+    sources.setExpressionVisitor(scanner);
+    scanner.setSelectVisitor(selects);
+    for (SelectItem<?> item : items) {
+      if (item != null) {
+        item.getExpression().accept(scanner, null);
+      }
+      if (found[0]) {
+        break;
+      }
+    }
+    if (!found[0] && orderBy != null) {
+      for (OrderByElement element : orderBy) {
+        if (element != null) {
+          element.getExpression().accept(scanner, null);
+        }
+        if (found[0]) {
+          break;
+        }
+      }
+    }
+    return found[0];
+  }
+
+  /**
+   * Rejects a WINDOW clause definition that references another window by name.
+   * The 7.11 SR 12 scope of a new window name covers the window definitions that
+   * follow it and the select list of the query specification that contains the
+   * WINDOW clause, so a definition may reference only a window an earlier
+   * definition in the same clause names; 7.11 SR 10 a requires that name to be in
+   * scope, and 7.11 GR 1 i) 4) B and 5) B give the new window the named window's
+   * partitioning and ordering. Resolving named windows is unimplemented work
+   * (#638), and evaluating the definition while ignoring the reference would
+   * silently return the values of an unnamed specification, so a reference to a
+   * window an earlier definition names rejects with SQLState 0A000 and a
+   * reference to no in-scope window — including a self-reference and a forward
+   * reference — rejects with the SQLState 42000 the SR 10 a violation carries.
+   * The check runs for every query scope whether or not a window function uses
+   * the definition.
+   *
+   * @param scope
+   *          the query whose WINDOW clause definitions to inspect
+   * @throws IllegalArgumentException
+   *           if a definition references a window by name
+   */
+  private static void rejectWindowDefinitionsReferencingNamedWindows(net.sf.jsqlparser.statement.select.Select scope) {
+    if (!(scope instanceof PlainSelect plain) || plain.getWindowDefinitions() == null) {
+      return;
+    }
+    List<WindowDefinition> definitions = plain.getWindowDefinitions();
+    for (int index = 0; index < definitions.size(); index++) {
+      WindowDefinition definition = definitions.get(index);
+      String name = definition.getBaseWindowName();
+      if (name == null || name.isBlank()) {
+        continue;
+      }
+      if (definesWindowIn(definitions.subList(0, index), name)) {
+        throw SqlExceptions
+            .unsupportedFeature("Window definitions referencing a named window are not supported: " + name);
+      }
+      throw SqlExceptions
+          .syntaxFailure("Window name " + name + " does not refer to a window defined in the WINDOW clause");
+    }
+  }
+
+  /**
+   * Reports whether the query's WINDOW clause defines the referenced window name.
+   * 7.11 SR 12 scopes a new window name to the select list of the query
+   * specification that contains the WINDOW clause, so every definition of the
+   * clause is in scope for a specification written there; name equivalence
+   * follows the 5.2 identifier rules ({@link #equivalentWindowName}).
+   *
+   * @param scope
+   *          the query whose WINDOW clause definitions to inspect
+   * @param reference
+   *          the referenced window name, quotes preserved
+   * @return true when the WINDOW clause defines an equivalent name
+   */
+  private static boolean definesWindow(net.sf.jsqlparser.statement.select.Select scope, String reference) {
+    if (!(scope instanceof PlainSelect plain) || plain.getWindowDefinitions() == null) {
+      return false;
+    }
+    return definesWindowIn(plain.getWindowDefinitions(), reference);
+  }
+
+  /**
+   * Reports whether the supplied window definitions name the referenced window.
+   * The 7.11 SR 12 scope of a WINDOW clause definition covers only the
+   * definitions that precede it, while a select-list specification is scoped by
+   * every definition of the clause.
+   *
+   * @param definitions
+   *          the window definitions whose names to inspect
+   * @param reference
+   *          the referenced window name, quotes preserved
+   * @return true when one of the definitions names an equivalent window
+   */
+  private static boolean definesWindowIn(List<WindowDefinition> definitions, String reference) {
+    for (WindowDefinition window : definitions) {
+      String defined = window.getWindowName();
+      if (defined != null && !defined.isBlank() && equivalentWindowName(defined, reference)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Reports whether two window names are equivalent under the 5.2 identifier
+   * equivalence rules. Two regular identifiers are equivalent when their
+   * case-normal forms are equal (5.2 SR 27); a regular identifier and a delimited
+   * identifier are equivalent when the case-normal form of the regular identifier
+   * equals the delimited identifier body (5.2 SR 28); two delimited identifiers
+   * are equivalent when their bodies are equal (5.2 SR 29). The case-normal form
+   * transliterates each lower-case or title-case character to its Unicode
+   * upper-case equivalent (5.2 SR 24), so quoted and unquoted names are not
+   * categorically disjoint: {@code w} is equivalent to {@code "W"} but not to
+   * {@code "w"}.
+   *
+   * @param left
+   *          one window name, quotes preserved
+   * @param right
+   *          the other window name, quotes preserved
+   * @return true when the two names are equivalent
+   */
+  private static boolean equivalentWindowName(String left, String right) {
+    Identifier first = Identifier.of(left);
+    Identifier second = Identifier.of(right);
+    if (first == null || second == null) {
+      return false;
+    }
+    if (!first.quoted() && !second.quoted()) {
+      return first.text().toUpperCase(Locale.ROOT).equals(second.text().toUpperCase(Locale.ROOT));
+    }
+    if (first.quoted() && second.quoted()) {
+      return first.text().equals(second.text());
+    }
+    Identifier regular = first.quoted() ? second : first;
+    Identifier delimited = first.quoted() ? first : second;
+    return regular.text().toUpperCase(Locale.ROOT).equals(delimited.text());
   }
 
   /**

@@ -60,8 +60,10 @@ public final class JoinPredicatePlanner {
     boolean[] hasColumn = {
         false
     };
-    // Named-operand functions stay residual because ParquetFilterBuilder.isLiteral
-    // excludes them.
+    // Named-operand functions stay residual: ParquetFilterBuilder pits only a
+    // column against a literal and its isLiteral excludes function operands,
+    // so the columns the adapter visits inside named operands never reach a
+    // pushed-down predicate.
     copy.accept(new ExpressionVisitorAdapter<Void>() {
       @Override
       public <S> Void visit(Column column, S context) {
