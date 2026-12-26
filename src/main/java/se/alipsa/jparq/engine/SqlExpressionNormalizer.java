@@ -396,9 +396,17 @@ public final class SqlExpressionNormalizer {
 
     @Override
     public <S> Void visit(Function function, S context) {
+      // The Manticore adapter re-walks the positional and named argument
+      // lists, so delegating to it after normalizing them here would
+      // normalize every nested argument twice per nesting level and double
+      // the prepare time at each level. The chained list joins the direct
+      // normalization; the adapter's remaining function children are not
+      // evaluated by JParq — an ORDER BY inside an aggregate call is
+      // rejected at planning time — so they need no normalization.
       list(function.getParameters());
       list(function.getNamedParameters());
-      return super.visit(function, context);
+      list(function.getChainedParameters());
+      return null;
     }
 
     @Override

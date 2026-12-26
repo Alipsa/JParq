@@ -235,6 +235,59 @@ class ReservedIdentifierTest {
   }
 
   /**
+   * Rejects reserved words as the base window name an inline window specification
+   * references, which the 5.4 lexer rejected in that position like the OVER w
+   * form; the quoted reference, a plain name, and a specification without a base
+   * name stay usable.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void rejectsReservedWordsAsInlineWindowBaseNames() throws SQLException {
+    try (Connection connection = connect()) {
+      for (String sql : new String[]{
+          "SELECT SUM(carb) OVER (only ORDER BY carb) FROM mtcars WINDOW \"only\" AS (PARTITION BY gear)",
+          "SELECT SUM(carb) OVER (unknown ORDER BY carb) FROM mtcars WINDOW \"unknown\" AS (PARTITION BY gear)",
+          "SELECT SUM(carb) OVER (between ORDER BY carb) FROM mtcars",
+      }) {
+        var error = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
+        assertEquals("42000", error.getSQLState(), sql);
+      }
+    }
+    assertEquals(32, countRows("SELECT SUM(carb) OVER (w ORDER BY carb) FROM mtcars WINDOW w AS (PARTITION BY gear)"));
+    assertEquals(32,
+        countRows("SELECT SUM(carb) OVER (\"only\" ORDER BY carb) FROM mtcars WINDOW \"only\" AS (PARTITION BY gear)"));
+    assertEquals(32, countRows("SELECT SUM(carb) OVER (PARTITION BY gear) FROM mtcars"));
+  }
+
+  /**
+   * Rejects reserved words used as function names, including each part of a
+   * qualified name, in every clause the walker inspects; the 5.2 SR 26 rule
+   * applies to the &lt;routine name&gt; identifiers of a function call, and the
+   * 5.4 lexer rejected these words in function-name position.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void rejectsReservedWordsAsFunctionNames() throws SQLException {
+    try (Connection connection = connect()) {
+      for (String sql : new String[]{
+          "SELECT between(carb) FROM mtcars WHERE carb > 100", "SELECT only(carb) FROM mtcars WHERE carb > 100",
+          "SELECT unknown(carb) FROM mtcars WHERE carb > 100", "SELECT returns(carb) FROM mtcars WHERE carb > 100",
+          "SELECT carb FROM mtcars ORDER BY full(carb)", "SELECT carb FROM mtcars GROUP BY only(carb)",
+          "SELECT m.only(carb) FROM mtcars m", "SELECT carb FROM mtcars GROUP BY carb HAVING between(carb)",
+          "SELECT (SELECT between(carb) FROM mtcars) AS n FROM mtcars LIMIT 1",
+          "SELECT carb FROM mtcars UNION ALL SELECT only(carb) FROM mtcars",
+      }) {
+        var error = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
+        assertEquals("42000", error.getSQLState(), sql);
+      }
+    }
+  }
+
+  /**
    * Rejects reserved words in nested query scopes that execution might skip.
    *
    * @throws SQLException
@@ -405,6 +458,11 @@ class ReservedIdentifierTest {
     assertEquals(1, countRows("SELECT COUNT(*) FROM (SELECT model, cyl FROM mtcars WHERE cyl = 4) t(x, \"full\")"));
     assertEquals(32, countRows("WITH c(\"exists\") AS (SELECT model FROM mtcars) SELECT * FROM c"));
     assertEquals(1, countRows("SELECT COUNT(carb) FROM mtcars WINDOW \"full\" AS (ORDER BY carb)"));
+    try (Connection connection = connect()) {
+      // The quoted function name passes the reserved-word check; the missing
+      // function only fails at execution.
+      assertDoesNotThrow(() -> connection.prepareStatement("SELECT \"only\"(carb) FROM mtcars"));
+    }
   }
 
   /**

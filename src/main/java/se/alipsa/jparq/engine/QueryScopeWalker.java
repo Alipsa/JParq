@@ -5,6 +5,7 @@ import net.sf.jsqlparser.expression.Alias;
 import net.sf.jsqlparser.expression.AnalyticExpression;
 import net.sf.jsqlparser.expression.AnyComparisonExpression;
 import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.expression.Function;
 import net.sf.jsqlparser.expression.SignedExpression;
 import net.sf.jsqlparser.expression.operators.arithmetic.Exponentiation;
 import net.sf.jsqlparser.expression.operators.relational.EqualsTo;
@@ -59,7 +60,9 @@ abstract class QueryScopeWalker {
 
   /**
    * Checks the query's own clauses, then descends into CTE bodies, set-operation
-   * branches, and values rows.
+   * branches, and values rows. The ORDER BY, LIMIT, OFFSET, and FETCH clauses are
+   * walked for every query shape, including the parenthesed selects and top-level
+   * VALUES queries whose clauses execution might skip.
    *
    * @param query
    *          query to inspect
@@ -82,13 +85,36 @@ abstract class QueryScopeWalker {
       visitSelect(nested.getSelect());
     } else if (query instanceof SetOperationList set) {
       set.getSelects().forEach(this::visitSelect);
-      if (set.getOrderByElements() != null) {
-        set.getOrderByElements().forEach(key -> visitExpression(key.getExpression()));
-      }
     } else if (query instanceof Values values) {
       visitExpression(values.getExpressions());
     } else if (query instanceof PlainSelect plain) {
       visitPlainSelect(plain);
+    }
+    visitQueryClauses(query);
+  }
+
+  /**
+   * Walks the ORDER BY, LIMIT, OFFSET, and FETCH expressions a query carries on
+   * the {@link Select} base class, so a nested scope's own clauses reach the
+   * hooks like the clauses of a plain SELECT body.
+   *
+   * @param query
+   *          query whose ORDER BY, LIMIT, OFFSET, and FETCH clauses to inspect
+   */
+  private void visitQueryClauses(Select query) {
+    if (query.getOrderByElements() != null) {
+      query.getOrderByElements().forEach(key -> visitExpression(key.getExpression()));
+    }
+    var limit = query.getLimit();
+    if (limit != null) {
+      visitExpression(limit.getRowCount());
+      visitExpression(limit.getOffset());
+    }
+    if (query.getOffset() != null) {
+      visitExpression(query.getOffset().getOffset());
+    }
+    if (query.getFetch() != null) {
+      visitExpression(query.getFetch().getExpression());
     }
   }
 
@@ -125,9 +151,6 @@ abstract class QueryScopeWalker {
       if (query.getGroupBy().getGroupingSets() != null) {
         query.getGroupBy().getGroupingSets().forEach(this::visitExpression);
       }
-    }
-    if (query.getOrderByElements() != null) {
-      query.getOrderByElements().forEach(key -> visitExpression(key.getExpression()));
     }
     if (query.getDistinct() != null && query.getDistinct().getOnSelectItems() != null) {
       query.getDistinct().getOnSelectItems().forEach(item -> visitExpression(item.getExpression()));
@@ -354,7 +377,27 @@ abstract class QueryScopeWalker {
     @Override
     public <S> Void visit(AnalyticExpression analytic, S context) {
       checkDefinition(analytic.getWindowName(), "window name");
+      // An inline window specification references an existing window through
+      // its base window name, which the OVER w form carries on the analytic
+      // expression itself.
+      var definition = analytic.getWindowDefinition();
+      if (definition != null) {
+        checkDefinition(definition.getWindowName(), "window name");
+        checkDefinition(definition.getBaseWindowName(), "window name");
+      }
       return super.visit(analytic, context);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public <S> Void visit(Function function, S context) {
+      // The 5.2 SR 26 rule applies to the <routine name> identifiers of a
+      // function call, each part of a qualified or schema-qualified name.
+      List<String> parts = function.getMultipartName();
+      if (parts != null) {
+        parts.forEach(part -> checkDefinition(part, "function name"));
+      }
+      return super.visit(function, context);
     }
 
     /** {@inheritDoc} */

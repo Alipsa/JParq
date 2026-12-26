@@ -1,5 +1,6 @@
 package jparq;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -206,6 +207,34 @@ class NonStandardSyntaxTest {
   }
 
   /**
+   * Rejects non-standard syntax in the ORDER BY, LIMIT, OFFSET, and FETCH clauses
+   * of the query shapes whose own clauses execution might skip — the parenthesed
+   * selects and the top-level VALUES queries — and in the row-count clauses of
+   * every query shape. The 5.4 grammar rejected these shapes with the same
+   * SQLState everywhere they appear.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void rejectsNonStandardSyntaxInClauseExpressionsOfEveryQueryShape() throws SQLException {
+    for (String sql : new String[]{
+        "(SELECT carb FROM mtcars) ORDER BY - - carb", "(SELECT carb FROM mtcars) ORDER BY carb ** 2",
+        "(SELECT carb FROM mtcars) ORDER BY carb == 1", "(SELECT carb FROM mtcars) ORDER BY carb = 8 IS NULL",
+        "(SELECT carb FROM mtcars) ORDER BY carb IS NULL IS NULL",
+        "WITH c AS ((SELECT carb FROM mtcars) ORDER BY - - carb) SELECT * FROM c",
+        "(SELECT carb FROM mtcars) ORDER BY 1 LIMIT 2 ** 3", "(SELECT carb FROM mtcars) ORDER BY 1 OFFSET - - 1",
+        "(SELECT carb FROM mtcars) FETCH FIRST 2 ** 3 ROWS ONLY", "VALUES (1), (2) ORDER BY - - 1",
+        "VALUES (1), (2) ORDER BY 1 LIMIT 2 ** 3", "VALUES (1) ORDER BY 1 OFFSET - - 1",
+        "SELECT carb FROM mtcars LIMIT carb ** 2", "SELECT carb FROM mtcars ORDER BY 1 OFFSET - - 1",
+        "SELECT carb FROM mtcars FETCH FIRST 2 ** 3 ROWS ONLY",
+        "SELECT (SELECT carb FROM mtcars ORDER BY - - 1) AS n FROM mtcars LIMIT 1",
+    }) {
+      assertRejected(sql);
+    }
+  }
+
+  /**
    * Rejects chained IS tests; the 6.35 &lt;boolean test&gt; Format applies
    * {@code IS [ NOT ] <truth value>} to a &lt;boolean primary&gt;, and the 8.8
    * &lt;null predicate&gt; applies {@code IS NULL} to a &lt;row value
@@ -251,10 +280,14 @@ class NonStandardSyntaxTest {
         "SELECT carb IS DISTINCT FROM 8 IS NULL FROM mtcars", "SELECT carb ~ '8' IS NULL FROM mtcars",
         "SELECT carb = ANY (SELECT carb FROM mtcars) IS NULL FROM mtcars",
         "SELECT carb > ALL (SELECT carb FROM mtcars) IS NULL FROM mtcars",
-        "SELECT carb FROM mtcars WHERE (DATE '2020-01-01', DATE '2020-02-01') OVERLAPS (DATE '2020-01-15', DATE '2020-03-01') IS NULL",
-        "SELECT carb FROM mtcars WHERE carb > 100 AND (DATE '2020-01-01', DATE '2020-02-01') OVERLAPS (DATE '2020-01-15', DATE '2020-03-01') IS NULL",
-        "SELECT carb FROM mtcars WHERE (DATE '2020-01-01', DATE '2020-02-01') OVERLAPS (DATE '2020-01-15', DATE '2020-03-01') IS NOT NULL",
-        "SELECT (SELECT carb FROM mtcars WHERE (DATE '2020-01-01', DATE '2020-02-01') OVERLAPS (DATE '2020-01-15', DATE '2020-03-01') IS NULL) AS n",
+        "SELECT carb FROM mtcars WHERE (DATE '2020-01-01', DATE '2020-02-01') OVERLAPS"
+            + " (DATE '2020-01-15', DATE '2020-03-01') IS NULL",
+        "SELECT carb FROM mtcars WHERE carb > 100 AND (DATE '2020-01-01', DATE '2020-02-01') OVERLAPS"
+            + " (DATE '2020-01-15', DATE '2020-03-01') IS NULL",
+        "SELECT carb FROM mtcars WHERE (DATE '2020-01-01', DATE '2020-02-01') OVERLAPS"
+            + " (DATE '2020-01-15', DATE '2020-03-01') IS NOT NULL",
+        "SELECT (SELECT carb FROM mtcars WHERE (DATE '2020-01-01', DATE '2020-02-01') OVERLAPS"
+            + " (DATE '2020-01-15', DATE '2020-03-01') IS NULL) AS n",
         "SELECT carb FROM mtcars WHERE model @@ 'M' IS NULL LIMIT 1",
         "SELECT carb FROM mtcars WHERE carb > 100 AND model @@ 'M' IS NULL", "SELECT model @@ 'M' IS NULL FROM mtcars",
         "SELECT (SELECT carb FROM mtcars WHERE model @@ 'M' IS NULL) AS n",
@@ -380,6 +413,29 @@ class NonStandardSyntaxTest {
     assertEquals(1, countRows("SELECT x FROM (VALUES (1)) v(x)"));
     assertEquals(1, countRows("SELECT x FROM (VALUES (-1)) v(x)"));
     assertEquals(1, countRows("SELECT v.x FROM mtcars m JOIN (VALUES (8)) AS v(x) ON true LIMIT 1"));
+  }
+
+  /**
+   * Runs the standard ORDER BY, LIMIT, OFFSET, and FETCH forms on the query
+   * shapes whose clauses the walker now inspects. A top-level parenthesized
+   * select's or VALUES query's own clauses prepare without error; how their
+   * execution applies them stays as #412 and #754 track.
+   *
+   * @throws SQLException
+   *           if execution fails
+   */
+  @Test
+  void acceptsStandardClauseFormsOfParenthesedSelectsAndValues() throws SQLException {
+    try (Connection connection = connect()) {
+      assertDoesNotThrow(() -> connection.prepareStatement("(SELECT carb FROM mtcars) ORDER BY carb LIMIT 5"));
+      assertDoesNotThrow(() -> connection
+          .prepareStatement("(SELECT carb FROM mtcars) ORDER BY carb OFFSET 2 FETCH FIRST 3 ROWS ONLY"));
+      assertDoesNotThrow(() -> connection.prepareStatement("VALUES (1), (2) ORDER BY 1"));
+      assertDoesNotThrow(() -> connection.prepareStatement("VALUES (1), (2), (3) ORDER BY 1 LIMIT 2"));
+      assertDoesNotThrow(() -> connection.prepareStatement("SELECT carb FROM mtcars LIMIT ?"));
+    }
+    assertEquals(5, countRows("SELECT carb FROM mtcars LIMIT 5 OFFSET 2"));
+    assertEquals(5, countRows("SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 5 ROWS ONLY"));
   }
 
   /**

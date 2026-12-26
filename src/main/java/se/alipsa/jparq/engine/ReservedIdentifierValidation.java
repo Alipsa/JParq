@@ -15,12 +15,13 @@ import net.sf.jsqlparser.statement.select.Select;
  * regular identifier from equaling any reserved word of the
  * {@code <reserved word>} production; delimited identifiers are exempt. The
  * rule applies to every regular identifier, not only to definitions: column
- * references, their table qualifiers, qualified wildcard qualifiers, and join
- * USING columns are checked as well as CTE names, table names, and aliases.
- * JSqlParser 5.4.334 accepts several of those words in name positions, so this
- * validation checks the identifier positions in the parsed AST. The checked
- * words are the intersection of the standard production with the keywords
- * JSqlParser 5.4 rejected in at least one identifier position, applied
+ * references, their table qualifiers, qualified wildcard qualifiers, join USING
+ * columns, function names, and the window names an OVER clause references are
+ * checked as well as CTE names, table names, aliases, and window definition
+ * names. JSqlParser 5.4.334 accepts several of those words in name positions,
+ * so this validation checks the identifier positions in the parsed AST. The
+ * checked words are the intersection of the standard production with the
+ * keywords JSqlParser 5.4 rejected in at least one identifier position, applied
  * uniformly to every checked position; this also rejects words such as ON that
  * the old lexer accepted in some positions (#415). Type and function
  * designators the old lexer treated as plain identifiers stay usable, and
