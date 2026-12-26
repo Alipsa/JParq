@@ -913,7 +913,11 @@ public final class SqlParser {
    *           (SQLState 0A000 until #721, #768, and #529 are resolved); an inline
    *           window specification references a named window (SQLState 0A000 when
    *           the query's WINDOW clause defines it, until #638 is resolved, and
-   *           SQLState 42000 when no window is in scope, 7.11 SR 10 a)
+   *           SQLState 42000 when no window is in scope, 7.11 SR 10 a); a WINDOW
+   *           clause definition references a named window (SQLState 0A000 when an
+   *           earlier definition in the same clause names it, until #638 is
+   *           resolved, and SQLState 42000 when no window is in scope, 7.11 SR 10
+   *           a and SR 12)
    */
   private static void validateExpressions(net.sf.jsqlparser.statement.select.Select statement,
       PreparationContext preparation) {
@@ -926,6 +930,9 @@ public final class SqlParser {
       /** {@inheritDoc} */
       @Override
       protected void visitQuery(net.sf.jsqlparser.statement.select.Select select, Runnable traversal) {
+        // The definition check runs before the walk so a WINDOW clause defect
+        // fails preparation even when no window function uses the definition.
+        rejectWindowDefinitionsReferencingNamedWindows(select);
         net.sf.jsqlparser.statement.select.Select previous = currentQuery;
         currentQuery = select;
         try {
@@ -1070,9 +1077,52 @@ public final class SqlParser {
   }
 
   /**
+   * Rejects a WINDOW clause definition that references another window by name.
+   * The 7.11 SR 12 scope of a new window name covers the window definitions that
+   * follow it and the select list of the query specification that contains the
+   * WINDOW clause, so a definition may reference only a window an earlier
+   * definition in the same clause names; 7.11 SR 10 a requires that name to be in
+   * scope, and 7.11 GR 1 i) 4) B and 5) B give the new window the named window's
+   * partitioning and ordering. Resolving named windows is unimplemented work
+   * (#638), and evaluating the definition while ignoring the reference would
+   * silently return the values of an unnamed specification, so a reference to a
+   * window an earlier definition names rejects with SQLState 0A000 and a
+   * reference to no in-scope window — including a self-reference and a forward
+   * reference — rejects with the SQLState 42000 the SR 10 a violation carries.
+   * The check runs for every query scope whether or not a window function uses
+   * the definition.
+   *
+   * @param scope
+   *          the query whose WINDOW clause definitions to inspect
+   * @throws IllegalArgumentException
+   *           if a definition references a window by name
+   */
+  private static void rejectWindowDefinitionsReferencingNamedWindows(net.sf.jsqlparser.statement.select.Select scope) {
+    if (!(scope instanceof PlainSelect plain) || plain.getWindowDefinitions() == null) {
+      return;
+    }
+    List<WindowDefinition> definitions = plain.getWindowDefinitions();
+    for (int index = 0; index < definitions.size(); index++) {
+      WindowDefinition definition = definitions.get(index);
+      String name = definition.getBaseWindowName();
+      if (name == null || name.isBlank()) {
+        continue;
+      }
+      if (definesWindowIn(definitions.subList(0, index), name)) {
+        throw SqlExceptions
+            .unsupportedFeature("Window definitions referencing a named window are not supported: " + name);
+      }
+      throw SqlExceptions
+          .syntaxFailure("Window name " + name + " does not refer to a window defined in the WINDOW clause");
+    }
+  }
+
+  /**
    * Reports whether the query's WINDOW clause defines the referenced window name.
-   * Unquoted names match case-insensitively, quoted names match exactly, and the
-   * two forms never match each other.
+   * 7.11 SR 12 scopes a new window name to the select list of the query
+   * specification that contains the WINDOW clause, so every definition of the
+   * clause is in scope for a specification written there; name equivalence
+   * follows the 5.2 identifier rules ({@link #equivalentWindowName}).
    *
    * @param scope
    *          the query whose WINDOW clause definitions to inspect
@@ -1084,20 +1134,64 @@ public final class SqlParser {
     if (!(scope instanceof PlainSelect plain) || plain.getWindowDefinitions() == null) {
       return false;
     }
-    for (WindowDefinition window : plain.getWindowDefinitions()) {
+    return definesWindowIn(plain.getWindowDefinitions(), reference);
+  }
+
+  /**
+   * Reports whether the supplied window definitions name the referenced window.
+   * The 7.11 SR 12 scope of a WINDOW clause definition covers only the
+   * definitions that precede it, while a select-list specification is scoped by
+   * every definition of the clause.
+   *
+   * @param definitions
+   *          the window definitions whose names to inspect
+   * @param reference
+   *          the referenced window name, quotes preserved
+   * @return true when one of the definitions names an equivalent window
+   */
+  private static boolean definesWindowIn(List<WindowDefinition> definitions, String reference) {
+    for (WindowDefinition window : definitions) {
       String defined = window.getWindowName();
-      if (defined == null || defined.isBlank()) {
-        continue;
-      }
-      if (defined.equals(reference)) {
-        return true;
-      }
-      if (!Identifier.of(defined).quoted() && !Identifier.of(reference).quoted()
-          && defined.equalsIgnoreCase(reference)) {
+      if (defined != null && !defined.isBlank() && equivalentWindowName(defined, reference)) {
         return true;
       }
     }
     return false;
+  }
+
+  /**
+   * Reports whether two window names are equivalent under the 5.2 identifier
+   * equivalence rules. Two regular identifiers are equivalent when their
+   * case-normal forms are equal (5.2 SR 27); a regular identifier and a delimited
+   * identifier are equivalent when the case-normal form of the regular identifier
+   * equals the delimited identifier body (5.2 SR 28); two delimited identifiers
+   * are equivalent when their bodies are equal (5.2 SR 29). The case-normal form
+   * transliterates each lower-case or title-case character to its Unicode
+   * upper-case equivalent (5.2 SR 24), so quoted and unquoted names are not
+   * categorically disjoint: {@code w} is equivalent to {@code "W"} but not to
+   * {@code "w"}.
+   *
+   * @param left
+   *          one window name, quotes preserved
+   * @param right
+   *          the other window name, quotes preserved
+   * @return true when the two names are equivalent
+   */
+  private static boolean equivalentWindowName(String left, String right) {
+    Identifier first = Identifier.of(left);
+    Identifier second = Identifier.of(right);
+    if (first == null || second == null) {
+      return false;
+    }
+    if (!first.quoted() && !second.quoted()) {
+      return first.text().toUpperCase(Locale.ROOT).equals(second.text().toUpperCase(Locale.ROOT));
+    }
+    if (first.quoted() && second.quoted()) {
+      return first.text().equals(second.text());
+    }
+    Identifier regular = first.quoted() ? second : first;
+    Identifier delimited = first.quoted() ? first : second;
+    return regular.text().toUpperCase(Locale.ROOT).equals(delimited.text());
   }
 
   /**

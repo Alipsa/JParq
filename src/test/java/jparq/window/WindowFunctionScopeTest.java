@@ -239,9 +239,12 @@ class WindowFunctionScopeTest {
    * (#638), and evaluating the reference while ignoring it would silently return
    * the values of the unnamed specification, so a reference to a window the
    * query's WINDOW clause defines rejects with SQLState 0A000, and a reference to
-   * no in-scope window rejects with the 42000 the SR 10 a violation carries. The
-   * rejection runs during preparation for plain, parameterized, and
-   * time-dependent statements alike.
+   * no in-scope window rejects with the 42000 the SR 10 a violation carries. Name
+   * equivalence follows the 5.2 identifier rules: unquoted names match
+   * case-insensitively (SR 27), an unquoted name matches a quoted name whose body
+   * equals its case-normal form (SR 28), and two delimited identifiers match only
+   * when their bodies are equal (SR 29). The rejection runs during preparation
+   * for plain, parameterized, and time-dependent statements alike.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -268,16 +271,27 @@ class WindowFunctionScopeTest {
     // An undefined name has no window to resolve to; 7.11 SR 10 a rejects it.
     assertRejectedAtPreparation(pushdown, "SELECT cyl, COUNT(*) OVER (undefined_w ORDER BY mpg) FROM mtcars",
         "Window name undefined_w does not refer to a window defined in the WINDOW clause");
-    // Unquoted names match case-insensitively in both directions.
+    // 5.2 SR 27: unquoted names match case-insensitively in both directions.
     assertUnsupportedAtPreparation(pushdown,
         "SELECT cyl, COUNT(*) OVER (w ORDER BY carb) FROM mtcars WINDOW W AS (PARTITION BY cyl)",
         "Inline window specifications referencing a named window are not supported: w");
-    // A quoted reference matches only an identically quoted definition.
+    // 5.2 SR 29: identically quoted names match.
     assertUnsupportedAtPreparation(pushdown,
         "SELECT cyl, COUNT(*) OVER (\"w\" ORDER BY carb) FROM mtcars WINDOW \"w\" AS (PARTITION BY cyl)",
         "Inline window specifications referencing a named window are not supported: \"w\"");
+    // 5.2 SR 28: a regular name matches a quoted name whose body equals its
+    // case-normal form, so w matches "W" but not "w".
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER (W) FROM mtcars WINDOW \"W\" AS (PARTITION BY cyl)",
+        "Inline window specifications referencing a named window are not supported: W");
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER (\"W\") FROM mtcars WINDOW w AS (PARTITION BY cyl)",
+        "Inline window specifications referencing a named window are not supported: \"W\"");
     assertRejectedAtPreparation(pushdown,
         "SELECT cyl, COUNT(*) OVER (\"w\" ORDER BY carb) FROM mtcars WINDOW w AS (PARTITION BY cyl)",
+        "Window name \"w\" does not refer to a window defined in the WINDOW clause");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER (\"w\" ORDER BY carb) FROM mtcars WINDOW \"W\" AS (PARTITION BY cyl)",
         "Window name \"w\" does not refer to a window defined in the WINDOW clause");
     // The parameterized and time-dependent forms reject at prepareStatement
     // like the plain form; planning never runs for them.
@@ -298,8 +312,9 @@ class WindowFunctionScopeTest {
    * select list of the query specification that contains the WINDOW clause, not a
    * nested query specification, so a name the outer query defines is undefined
    * for the inner specification and rejects with 42000. A window definition
-   * referencing another window is the same unimplemented reference the inline
-   * form carries, and a CTE body scopes its own query specification.
+   * referencing another window is rejected by the definition check itself
+   * ({@link #rejectsWindowDefinitionsThatReferenceNamedWindows(boolean)}), and a
+   * CTE body scopes its own query specification.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -312,22 +327,96 @@ class WindowFunctionScopeTest {
   })
   void rejectsInlineWindowReferencesOutsideTheScopeOfTheirDefinition(boolean pushdown) throws Exception {
     // The outer WINDOW clause does not scope the scalar subquery's
-    // specification; the name is undefined for it (7.11 SR 12).
+    // specification; the name is undefined for it (7.11 SR 12). GR 1 a)
+    // disregards a WINDOW clause the select list does not simply contain a
+    // window function for, so no window structure descriptor exists for the
+    // subquery to reference.
     assertRejectedAtPreparation(pushdown,
         "SELECT (SELECT SUM(carb) OVER (w ORDER BY carb) FROM mtcars) AS n FROM mtcars"
             + " WINDOW w AS (PARTITION BY gear) LIMIT 1",
         "Window name w does not refer to a window defined in the WINDOW clause");
-    // A window definition referencing another window is the same unimplemented
-    // reference; the specification using it rejects with 0A000.
+    // The definition check rejects the WINDOW clause before the walk reaches
+    // the inline specification that uses the referencing window.
     assertUnsupportedAtPreparation(pushdown,
         "SELECT cyl, COUNT(*) OVER (w2 ORDER BY carb) FROM mtcars"
             + " WINDOW w AS (PARTITION BY gear), w2 AS (w ORDER BY gear)",
-        "Inline window specifications referencing a named window are not supported: w2");
+        "Window definitions referencing a named window are not supported: w");
     // The WINDOW clause of a CTE body scopes its own query specification.
     assertUnsupportedAtPreparation(pushdown,
         "WITH c AS (SELECT cyl, COUNT(*) OVER (w ORDER BY carb) AS n FROM mtcars"
             + " WINDOW w AS (PARTITION BY gear)) SELECT * FROM c",
         "Inline window specifications referencing a named window are not supported: w");
+  }
+
+  /**
+   * Rejects a WINDOW clause definition that references another window by name,
+   * whether or not a window function uses the definition. The 7.11 SR 12 scope of
+   * a new window name covers the window definitions that follow it and the select
+   * list of the query specification that contains the WINDOW clause, so a
+   * definition may reference only a window an earlier definition in the same
+   * clause names; 7.11 SR 10 a requires that name to be in scope, and 7.11 GR 1
+   * i) 4) B and 5) B give the new window the named window's partitioning and
+   * ordering. Resolving named windows is unimplemented work (#638), and
+   * evaluating the definition while ignoring the reference would silently return
+   * the values of an unnamed specification, so a reference to a window an earlier
+   * definition names rejects with SQLState 0A000, and a reference to no in-scope
+   * window — including a self-reference and a forward reference — rejects with
+   * the 42000 the SR 10 a violation carries. Name equivalence follows the 5.2
+   * identifier rules.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsWindowDefinitionsThatReferenceNamedWindows(boolean pushdown) throws Exception {
+    // The reported shapes: a plain OVER reference to a window whose own
+    // definition references an earlier window, without and with a frame
+    // inherited over the named window's partitioning and ordering.
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER w2 FROM mtcars WINDOW w1 AS (PARTITION BY cyl), w2 AS (w1 ORDER BY mpg)",
+        "Window definitions referencing a named window are not supported: w1");
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, SUM(carb) OVER w2 FROM mtcars WINDOW w1 AS (PARTITION BY cyl ORDER BY mpg),"
+            + " w2 AS (w1 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) LIMIT 3",
+        "Window definitions referencing a named window are not supported: w1");
+    // An undefined name has no window to resolve to; 7.11 SR 10 a rejects it
+    // whether or not a window function references the definition.
+    assertRejectedAtPreparation(pushdown, "SELECT cyl, COUNT(*) OVER w2 FROM mtcars WINDOW w2 AS (nope ORDER BY mpg)",
+        "Window name nope does not refer to a window defined in the WINDOW clause");
+    assertRejectedAtPreparation(pushdown, "SELECT cyl FROM mtcars WINDOW w2 AS (nope ORDER BY mpg) LIMIT 2",
+        "Window name nope does not refer to a window defined in the WINDOW clause");
+    // 7.11 SR 12 scopes a name to the definitions that follow it, so neither a
+    // self-reference nor a forward reference is in scope.
+    assertRejectedAtPreparation(pushdown, "SELECT cyl, COUNT(*) OVER w1 FROM mtcars WINDOW w1 AS (w1 ORDER BY mpg)",
+        "Window name w1 does not refer to a window defined in the WINDOW clause");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER w1 FROM mtcars WINDOW w1 AS (w2 ORDER BY mpg), w2 AS (PARTITION BY cyl)",
+        "Window name w2 does not refer to a window defined in the WINDOW clause");
+    // 5.2 SR 28 equivalence applies to the definition reference too: the
+    // case-normal form of W matches the delimited body "W".
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER w2 FROM mtcars WINDOW \"W\" AS (PARTITION BY cyl), w2 AS (W ORDER BY mpg)",
+        "Window definitions referencing a named window are not supported: W");
+    // A set operation member's WINDOW clause scopes its own definitions.
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER w2 FROM mtcars WINDOW w1 AS (PARTITION BY cyl), w2 AS (w1 ORDER BY mpg)"
+            + " UNION ALL SELECT cyl, 1",
+        "Window definitions referencing a named window are not supported: w1");
+    // The parameterized and time-dependent forms reject at prepareStatement
+    // like the plain form; planning never runs for them.
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER w2 FROM mtcars WHERE cyl > ?"
+            + " WINDOW w1 AS (PARTITION BY cyl), w2 AS (w1 ORDER BY mpg)",
+        "Window definitions referencing a named window are not supported: w1");
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER w2 FROM mtcars WHERE CURRENT_DATE IS NOT NULL"
+            + " WINDOW w1 AS (PARTITION BY cyl), w2 AS (w1 ORDER BY mpg)",
+        "Window definitions referencing a named window are not supported: w1");
   }
 
   /**
