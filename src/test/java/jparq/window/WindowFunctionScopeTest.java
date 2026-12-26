@@ -10,6 +10,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLSyntaxErrorException;
 import java.util.ArrayList;
 import java.util.List;
@@ -227,6 +228,147 @@ class WindowFunctionScopeTest {
         "SELECT cyl FROM mtcars WHERE CURRENT_DATE IS NOT NULL WINDOW w AS (ORDER BY mpg) ORDER BY ROW_NUMBER() OVER w"
             + " LIMIT 3",
         "Named windows are not supported: w");
+  }
+
+  /**
+   * Rejects an inline window specification that references an existing window by
+   * name. The 6.10 SR 11 transformation rewrites the specification into a WINDOW
+   * clause definition, so 7.11 SR 10 a requires the referenced name to be in
+   * scope, and 7.11 GR 1 i) 4) B and 5) B give the new window the named window's
+   * partitioning and ordering. Resolving named windows is unimplemented work
+   * (#638), and evaluating the reference while ignoring it would silently return
+   * the values of the unnamed specification, so a reference to a window the
+   * query's WINDOW clause defines rejects with SQLState 0A000, and a reference to
+   * no in-scope window rejects with the 42000 the SR 10 a violation carries. The
+   * rejection runs during preparation for plain, parameterized, and
+   * time-dependent statements alike.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsInlineWindowSpecificationsThatReferenceNamedWindows(boolean pushdown) throws Exception {
+    // The reported shapes: a partitioned window referenced with an ordering, an
+    // empty specification, and a specification adding a frame to the named
+    // window's partitioning and ordering.
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, SUM(carb) OVER (w ORDER BY carb) FROM mtcars WINDOW w AS (PARTITION BY gear)",
+        "Inline window specifications referencing a named window are not supported: w");
+    assertUnsupportedAtPreparation(pushdown, "SELECT cyl, COUNT(*) OVER (w) FROM mtcars WINDOW w AS (PARTITION BY cyl)",
+        "Inline window specifications referencing a named window are not supported: w");
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM mtcars"
+            + " WINDOW w AS (PARTITION BY cyl ORDER BY mpg)",
+        "Inline window specifications referencing a named window are not supported: w");
+    // An undefined name has no window to resolve to; 7.11 SR 10 a rejects it.
+    assertRejectedAtPreparation(pushdown, "SELECT cyl, COUNT(*) OVER (undefined_w ORDER BY mpg) FROM mtcars",
+        "Window name undefined_w does not refer to a window defined in the WINDOW clause");
+    // Unquoted names match case-insensitively in both directions.
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER (w ORDER BY carb) FROM mtcars WINDOW W AS (PARTITION BY cyl)",
+        "Inline window specifications referencing a named window are not supported: w");
+    // A quoted reference matches only an identically quoted definition.
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER (\"w\" ORDER BY carb) FROM mtcars WINDOW \"w\" AS (PARTITION BY cyl)",
+        "Inline window specifications referencing a named window are not supported: \"w\"");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER (\"w\" ORDER BY carb) FROM mtcars WINDOW w AS (PARTITION BY cyl)",
+        "Window name \"w\" does not refer to a window defined in the WINDOW clause");
+    // The parameterized and time-dependent forms reject at prepareStatement
+    // like the plain form; planning never runs for them.
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER (w) FROM mtcars WHERE cyl > ? WINDOW w AS (PARTITION BY cyl)",
+        "Inline window specifications referencing a named window are not supported: w");
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER (w) FROM mtcars WHERE CURRENT_DATE IS NOT NULL WINDOW w AS (PARTITION BY cyl)",
+        "Inline window specifications referencing a named window are not supported: w");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER (undefined_w) FROM mtcars WHERE cyl > ? WINDOW w AS (PARTITION BY cyl)",
+        "Window name undefined_w does not refer to a window defined in the WINDOW clause");
+  }
+
+  /**
+   * Rejects a window reference whose name is out of scope. The 7.11 SR 12 scope
+   * of a new window name covers the window definitions that follow it and the
+   * select list of the query specification that contains the WINDOW clause, not a
+   * nested query specification, so a name the outer query defines is undefined
+   * for the inner specification and rejects with 42000. A window definition
+   * referencing another window is the same unimplemented reference the inline
+   * form carries, and a CTE body scopes its own query specification.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsInlineWindowReferencesOutsideTheScopeOfTheirDefinition(boolean pushdown) throws Exception {
+    // The outer WINDOW clause does not scope the scalar subquery's
+    // specification; the name is undefined for it (7.11 SR 12).
+    assertRejectedAtPreparation(pushdown,
+        "SELECT (SELECT SUM(carb) OVER (w ORDER BY carb) FROM mtcars) AS n FROM mtcars"
+            + " WINDOW w AS (PARTITION BY gear) LIMIT 1",
+        "Window name w does not refer to a window defined in the WINDOW clause");
+    // A window definition referencing another window is the same unimplemented
+    // reference; the specification using it rejects with 0A000.
+    assertUnsupportedAtPreparation(pushdown,
+        "SELECT cyl, COUNT(*) OVER (w2 ORDER BY carb) FROM mtcars"
+            + " WINDOW w AS (PARTITION BY gear), w2 AS (w ORDER BY gear)",
+        "Inline window specifications referencing a named window are not supported: w2");
+    // The WINDOW clause of a CTE body scopes its own query specification.
+    assertUnsupportedAtPreparation(pushdown,
+        "WITH c AS (SELECT cyl, COUNT(*) OVER (w ORDER BY carb) AS n FROM mtcars"
+            + " WINDOW w AS (PARTITION BY gear)) SELECT * FROM c",
+        "Inline window specifications referencing a named window are not supported: w");
+  }
+
+  /**
+   * Pins the values of unnamed inline window specifications, the form the
+   * named-reference rejection must not affect. A row-count assertion cannot
+   * detect an ignored window, so the partition totals are asserted exactly:
+   * mtcars has eleven cyl=4 rows, seven cyl=6 rows, and fourteen cyl=8 rows, and
+   * a frame spanning the partition returns the same totals.
+   *
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @Test
+  void keepsUnnamedInlineWindowSpecificationsCorrect() throws Exception {
+    try (Connection connection = connection(true)) {
+      List<Integer> expected = new ArrayList<>();
+      for (int i = 0; i < 11; i++) {
+        expected.add(11);
+      }
+      for (int i = 0; i < 7; i++) {
+        expected.add(7);
+      }
+      for (int i = 0; i < 14; i++) {
+        expected.add(14);
+      }
+      assertEquals(expected,
+          columns(connection, "SELECT cyl, COUNT(*) OVER (PARTITION BY cyl) FROM mtcars ORDER BY cyl", 2),
+          "the window counts must follow the partitioning");
+      assertEquals(expected,
+          columns(connection,
+              "SELECT cyl, COUNT(*) OVER (PARTITION BY cyl ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+                  + " FROM mtcars ORDER BY cyl",
+              2),
+          "a frame spanning the partition must keep the partition totals");
+      assertEquals(List.of(4, 4, 4),
+          columns(connection, "SELECT cyl, COUNT(*) OVER (PARTITION BY cyl ORDER BY mpg ROWS BETWEEN"
+              + " UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM mtcars ORDER BY cyl LIMIT 3"));
+      assertEquals(List.of(11, 11, 11),
+          columns(connection, "SELECT cyl, COUNT(*) OVER (PARTITION BY cyl ORDER BY mpg ROWS BETWEEN"
+              + " UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM mtcars ORDER BY cyl LIMIT 3", 2));
+    }
   }
 
   /**
@@ -700,6 +842,31 @@ class WindowFunctionScopeTest {
     try (Connection connection = connection(pushdown)) {
       SQLException failure = assertThrowsSyntax(() -> connection.prepareStatement(sql));
       assertEquals("42000", failure.getSQLState(), sql);
+      assertTrue(rootMessage(failure).contains(messageFragment),
+          "expected '" + messageFragment + "' in: " + rootMessage(failure));
+    }
+  }
+
+  /**
+   * Assert that a statement is rejected while it is being prepared, before any
+   * execution, as an unimplemented feature with SQLState 0A000 and the expected
+   * diagnostic fragment.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @param sql
+   *          query to prepare
+   * @param messageFragment
+   *          diagnostic fragment that must be reported
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  private static void assertUnsupportedAtPreparation(boolean pushdown, String sql, String messageFragment)
+      throws Exception {
+    try (Connection connection = connection(pushdown)) {
+      SQLFeatureNotSupportedException failure = assertThrows(SQLFeatureNotSupportedException.class,
+          () -> connection.prepareStatement(sql), sql);
+      assertEquals("0A000", failure.getSQLState(), sql);
       assertTrue(rootMessage(failure).contains(messageFragment),
           "expected '" + messageFragment + "' in: " + rootMessage(failure));
     }

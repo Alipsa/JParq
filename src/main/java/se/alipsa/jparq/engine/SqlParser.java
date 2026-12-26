@@ -895,10 +895,10 @@ public final class SqlParser {
 
   /**
    * Validates decimal bounds and binary lengths and rejects aggregate FILTER
-   * clauses, structurally invalid FETCH clauses, and unimplemented IS JSON and IS
-   * NORMALIZED predicates and datetime time zone specifications in one pass
-   * before query planning, optionally collecting row-count parameters and
-   * datetime dependencies.
+   * clauses, structurally invalid FETCH clauses, unimplemented IS JSON and IS
+   * NORMALIZED predicates, datetime time zone specifications, and inline window
+   * specifications referencing a named window in one pass before query planning,
+   * optionally collecting row-count parameters and datetime dependencies.
    *
    * @param statement
    *          parsed SELECT, including nested scopes
@@ -910,11 +910,31 @@ public final class SqlParser {
    *           WITH TIES or PERCENT on VALUES (SQLState 0A000); an IS JSON
    *           predicate, an 8.12 IS NORMALIZED predicate, or a 6.31 &lt;time
    *           zone&gt; specification (AT LOCAL, AT TIME ZONE) is present
-   *           (SQLState 0A000 until #721, #768, and #529 are resolved)
+   *           (SQLState 0A000 until #721, #768, and #529 are resolved); an inline
+   *           window specification references a named window (SQLState 0A000 when
+   *           the query's WINDOW clause defines it, until #638 is resolved, and
+   *           SQLState 42000 when no window is in scope, 7.11 SR 10 a)
    */
   private static void validateExpressions(net.sf.jsqlparser.statement.select.Select statement,
       PreparationContext preparation) {
     JSqlParserSupport.visitExpressions(statement, new JSqlParserSupport.StatementExpressionVisitor() {
+      // The query whose expressions are currently visited, so an inline window
+      // specification can resolve a referenced window name against the WINDOW
+      // clause of the query that owns the specification.
+      private net.sf.jsqlparser.statement.select.Select currentQuery;
+
+      /** {@inheritDoc} */
+      @Override
+      protected void visitQuery(net.sf.jsqlparser.statement.select.Select select, Runnable traversal) {
+        net.sf.jsqlparser.statement.select.Select previous = currentQuery;
+        currentQuery = select;
+        try {
+          traversal.run();
+        } finally {
+          currentQuery = previous;
+        }
+      }
+
       /** {@inheritDoc} */
       @Override
       protected void inspectRowCount(Expression expression, String clause) {
@@ -963,6 +983,7 @@ public final class SqlParser {
           String message = "Aggregate FILTER (WHERE ...) clauses are not supported";
           throw new IllegalArgumentException(message, new SQLSyntaxErrorException(message, "42000"));
         }
+        rejectInlineWindowReference(analytic, currentQuery);
         return super.visit(analytic, context);
       }
 
@@ -1010,6 +1031,73 @@ public final class SqlParser {
         return super.visit(cast, context);
       }
     });
+  }
+
+  /**
+   * Rejects an inline window specification that references an existing window by
+   * name. The 6.10 SR 11 transformation rewrites the specification into a WINDOW
+   * clause definition, so 7.11 SR 10 a requires the referenced name to be in
+   * scope, and 7.11 GR 1 i) 4) B and 5) B give the new window the named window's
+   * partitioning and ordering. Resolving named windows is unimplemented work
+   * (#638), and evaluating the reference while ignoring it would silently return
+   * wrong results, so a reference to a window the query's WINDOW clause defines
+   * rejects with SQLState 0A000 and a reference to no in-scope window rejects
+   * with the SQLState 42000 the SR 10 a violation carries.
+   *
+   * @param analytic
+   *          the analytic expression whose window specification to inspect
+   * @param scope
+   *          the query whose WINDOW clause the reference resolves in
+   * @throws IllegalArgumentException
+   *           if the specification references a window by name
+   */
+  private static void rejectInlineWindowReference(AnalyticExpression analytic,
+      net.sf.jsqlparser.statement.select.Select scope) {
+    WindowDefinition definition = analytic.getWindowDefinition();
+    if (definition == null) {
+      return;
+    }
+    String name = definition.getBaseWindowName();
+    if (name == null || name.isBlank()) {
+      return;
+    }
+    if (definesWindow(scope, name)) {
+      throw SqlExceptions
+          .unsupportedFeature("Inline window specifications referencing a named window are not supported: " + name);
+    }
+    throw SqlExceptions
+        .syntaxFailure("Window name " + name + " does not refer to a window defined in the WINDOW clause");
+  }
+
+  /**
+   * Reports whether the query's WINDOW clause defines the referenced window name.
+   * Unquoted names match case-insensitively, quoted names match exactly, and the
+   * two forms never match each other.
+   *
+   * @param scope
+   *          the query whose WINDOW clause definitions to inspect
+   * @param reference
+   *          the referenced window name, quotes preserved
+   * @return true when the WINDOW clause defines an equivalent name
+   */
+  private static boolean definesWindow(net.sf.jsqlparser.statement.select.Select scope, String reference) {
+    if (!(scope instanceof PlainSelect plain) || plain.getWindowDefinitions() == null) {
+      return false;
+    }
+    for (WindowDefinition window : plain.getWindowDefinitions()) {
+      String defined = window.getWindowName();
+      if (defined == null || defined.isBlank()) {
+        continue;
+      }
+      if (defined.equals(reference)) {
+        return true;
+      }
+      if (!Identifier.of(defined).quoted() && !Identifier.of(reference).quoted()
+          && defined.equalsIgnoreCase(reference)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**

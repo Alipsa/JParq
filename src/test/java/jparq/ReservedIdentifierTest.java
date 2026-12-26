@@ -11,6 +11,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLSyntaxErrorException;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
@@ -237,8 +238,9 @@ class ReservedIdentifierTest {
   /**
    * Rejects reserved words as the base window name an inline window specification
    * references, which the 5.4 lexer rejected in that position like the OVER w
-   * form; the quoted reference, a plain name, and a specification without a base
-   * name stay usable.
+   * form, and rejects a reference to a window the query's WINDOW clause defines
+   * (0A000 until #638), because the reference would otherwise be ignored and
+   * return wrong values. A specification without a base name stays usable.
    *
    * @throws SQLException
    *           if connection setup fails
@@ -254,10 +256,14 @@ class ReservedIdentifierTest {
         var error = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
         assertEquals("42000", error.getSQLState(), sql);
       }
+      for (String sql : new String[]{
+          "SELECT SUM(carb) OVER (w ORDER BY carb) FROM mtcars WINDOW w AS (PARTITION BY gear)",
+          "SELECT SUM(carb) OVER (\"only\" ORDER BY carb) FROM mtcars WINDOW \"only\" AS (PARTITION BY gear)",
+      }) {
+        var error = assertThrows(SQLFeatureNotSupportedException.class, () -> connection.prepareStatement(sql), sql);
+        assertEquals("0A000", error.getSQLState(), sql);
+      }
     }
-    assertEquals(32, countRows("SELECT SUM(carb) OVER (w ORDER BY carb) FROM mtcars WINDOW w AS (PARTITION BY gear)"));
-    assertEquals(32,
-        countRows("SELECT SUM(carb) OVER (\"only\" ORDER BY carb) FROM mtcars WINDOW \"only\" AS (PARTITION BY gear)"));
     assertEquals(32, countRows("SELECT SUM(carb) OVER (PARTITION BY gear) FROM mtcars"));
   }
 
