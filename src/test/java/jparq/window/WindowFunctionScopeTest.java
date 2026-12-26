@@ -398,14 +398,15 @@ class WindowFunctionScopeTest {
    * enclosing name covers the select list of the query specification containing
    * the WINDOW clause, which textually contains a scalar subquery written there,
    * and 7.11 GR 1 b) with i) keeps the clause in effect because that select list
-   * simply contains a window function; 6.10 SR 4 a puts a window function written
-   * in the ORDER BY into the select list first, so such a window function keeps
-   * the clause in effect as well. A nested query written in the ORDER BY itself
-   * is not standard SQL (7.13 SR 28 b forbids a query expression in a sort key),
-   * but JParq accepts and executes it as an extension, and within that extension
-   * the region includes the ORDER BY, so those references reject here like
-   * select-list ones. Resolving the reference to the enclosing window's
-   * partitioning and ordering is unimplemented work (#638).
+   * simply contains a window function; 6.10 SR 4 a counts a window function
+   * written in the ORDER BY, which the 7.13 transformation moves into the select
+   * list first, so such a window function keeps the clause in effect as well. A
+   * nested query written in the ORDER BY itself is not standard SQL (7.13 SR 28 b
+   * forbids a query expression in a sort key), but JParq accepts and executes it
+   * as an extension, and within that extension the region includes the ORDER BY,
+   * so those references reject here like select-list ones. Resolving the
+   * reference to the enclosing window's partitioning and ordering is
+   * unimplemented work (#638).
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -462,10 +463,11 @@ class WindowFunctionScopeTest {
         "SELECT cyl, COUNT(*) OVER w FROM mtcars WINDOW w AS (PARTITION BY cyl)"
             + " ORDER BY (SELECT SUM(carb) OVER (w) FROM mtcars LIMIT 1)",
         "Inline window specifications referencing a named window are not supported: w");
-    // The 6.10 SR 4 a transformation puts an ORDER BY window function into
-    // the select list before GR 1 applies, so a window function written in
-    // the ORDER BY alone keeps the WINDOW clause in effect; the subquery's
-    // presence in the region is JParq's ORDER BY extension, as above.
+    // 6.10 SR 4 a counts an ORDER BY window function, which the 7.13
+    // transformation moves into the select list before GR 1 applies, so a
+    // window function written in the ORDER BY alone keeps the WINDOW clause
+    // in effect; the subquery's presence in the region is JParq's ORDER BY
+    // extension, as above.
     assertUnsupportedAtPreparation(pushdown,
         "SELECT cyl FROM mtcars WINDOW w AS (PARTITION BY cyl)"
             + " ORDER BY COUNT(*) OVER w, (SELECT SUM(carb) OVER (w) FROM mtcars LIMIT 1)",

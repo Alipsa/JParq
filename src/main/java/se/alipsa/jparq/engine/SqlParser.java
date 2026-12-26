@@ -1111,17 +1111,17 @@ public final class SqlParser {
    * inside that select list. 7.11 GR 1 a) disregards the WINDOW clause when the
    * select list does not simply contain a window function, creating no window
    * structure descriptor for the rewritten definition to resolve against, and GR
-   * 1 b) with i) creates the descriptors only otherwise; 6.10 SR 4 a moves a
-   * window function written in the ORDER BY into the select list before GR 1
-   * applies, so an ORDER BY window function counts toward the GR 1 condition as
-   * well. SR 12's own ORDER BY extension never contains a nested query in
-   * standard SQL, because 7.13 SR 28 b forbids a query expression in a sort key,
-   * but JParq accepts scalar subqueries written in an ORDER BY clause as an
-   * extension and executes them; within that extension a PlainSelect scope entry
-   * contributes its ORDER BY to the region, so a reference written there resolves
-   * like a select-list one. A set operation is not a simple table query, so the
-   * walk skips it and a reference in a set-operation ORDER BY rejects with 42000
-   * (#640 tracks that form's unclassified execution failure).
+   * 1 b) with i) creates the descriptors only otherwise; a window function
+   * written in the ORDER BY also counts toward the GR 1 condition, because 6.10
+   * SR 4 a counts it and the 7.13 transformation moves it into the select list
+   * before GR 1 applies. SR 12's own ORDER BY extension never contains a nested
+   * query in standard SQL, because 7.13 SR 28 b forbids a query expression in a
+   * sort key, but JParq accepts scalar subqueries written in an ORDER BY clause
+   * as an extension and executes them; within that extension a PlainSelect scope
+   * entry contributes its ORDER BY to the region, so a reference written there
+   * resolves like a select-list one. A set operation is not a simple table query,
+   * so the walk skips it and a reference in a set-operation ORDER BY rejects with
+   * 42000 (#640 tracks that form's unclassified execution failure).
    *
    * @param failingReference
    *          the analytic expression whose inline window specification the nested
@@ -1155,10 +1155,11 @@ public final class SqlParser {
   /**
    * Reports whether the scope region of an enclosing query — its select list,
    * plus a window function written in its ORDER BY clause, which 6.10 SR 4 a
-   * moves into the select list before 7.11 GR 1 applies — simply contains a
-   * window function, the 7.11 GR 1 a) condition for its WINDOW clause to be in
-   * effect. The scan descends through ordinary expression structure but stops at
-   * a nested query, whose window functions belong to that query's own scope.
+   * counts and the 7.13 transformation moves into the select list before 7.11 GR
+   * 1 applies — simply contains a window function, the 7.11 GR 1 a) condition for
+   * its WINDOW clause to be in effect. The scan descends through ordinary
+   * expression structure but stops at a nested query, whose window functions
+   * belong to that query's own scope.
    *
    * @param items
    *          the select list items to scan
