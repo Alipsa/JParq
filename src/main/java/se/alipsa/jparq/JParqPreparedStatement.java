@@ -3144,7 +3144,9 @@ public class JParqPreparedStatement implements PreparedStatement {
   }
 
   /**
-   * Loads join inputs under the current execution's cancellation state.
+   * Loads join inputs under the current execution's cancellation state, binding
+   * the ordering keys and enforcing the DISTINCT ORDER BY select-list rule of
+   * 7.13 SR 28 against the joined schema.
    *
    * @param cancellation
    *          shared execution state
@@ -3159,6 +3161,7 @@ public class JParqPreparedStatement implements PreparedStatement {
       ValueExpressionEvaluator binding = new ValueExpressionEvaluator(joinReader.schema(), null, List.of(),
           joinReader.qualifierColumnMapping(), joinReader.unqualifiedColumnMapping());
       parsedSelect = SqlParser.resolveInputOrdering(parsedSelect, joinReader.schema(), binding::resolveColumnName);
+      SqlParser.validateDistinctSortKeys(parsedSelect, joinReader.schema(), binding::resolveColumnName);
     }
     validateJoinOutputColumns(joinReader);
     return joinReader;
@@ -6542,7 +6545,7 @@ public class JParqPreparedStatement implements PreparedStatement {
 
   /**
    * Validates references against the visible input schema independently of
-   * pushdown.
+   * pushdown, and enforces the DISTINCT ORDER BY select-list rule of 7.13 SR 28.
    *
    * @param select
    *          query being planned
@@ -6556,7 +6559,8 @@ public class JParqPreparedStatement implements PreparedStatement {
    *          physical schema resolution configuration, or null
    * @return required input columns
    * @throws SQLException
-   *           if a referenced column is missing
+   *           if a referenced column is missing or a DISTINCT sort key falls
+   *           outside the select list
    */
   private Set<String> validateSelectColumns(SqlParser.Select select, Schema schema,
       AggregateFunctions.AggregatePlan aggregatePlan, Map<Identifier, CteResult> ctes, Configuration configuration)
@@ -6568,6 +6572,7 @@ public class JParqPreparedStatement implements PreparedStatement {
     SqlParser.TableReference baseRef = select.tableReferences().isEmpty() ? null : select.tableReferences().getFirst();
     validateRequiredColumns(schema, requirement.required(), referenceName(baseRef), select.labels(),
         select.columnNames(), requirement.referenced());
+    SqlParser.validateDistinctSortKeys(select, schema, null);
     return requirement.required();
   }
 

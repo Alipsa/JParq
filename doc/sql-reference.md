@@ -61,6 +61,9 @@ Multiple sort keys with `ASC`/`DESC` and optional `NULLS FIRST`/`NULLS LAST`. A 
 against the SELECT list first. Inside an expression, input columns take precedence, including when a SELECT
 alias has the same name. In grouped queries, an input-column operand outside an aggregate must be
 grouped; otherwise ORDER BY fails with SQLState `42803`, even if an output alias shares that name.
+In `DISTINCT` queries, ORDER BY keys must be in-range positions, output names, expressions that match a
+select-list item, or expressions over result columns; keys referencing input columns outside the select
+list fail with SQLState `42000` (7.13 SR 28 d).
 As an extension, an otherwise unresolved name may refer to a deterministic SELECT
 alias, including grouped aggregates (for example,
 `SELECT cyl, SUM(mpg) AS s FROM mtcars GROUP BY cyl ORDER BY s * 2`).

@@ -3607,6 +3607,72 @@ public final class SqlParser {
   }
 
   /**
+   * Validates the ORDER BY keys of a DISTINCT query against its select list.
+   *
+   * <p>
+   * Per 7.13 SR 28 d) i), a sort key that references a column outside the result
+   * table T is rewritten against the select list: a key whose expression matches
+   * a derived column binds to that column, and any reference to the input table
+   * that remains afterwards violates 7.13 SR 28 d) 9) B) II) when the query
+   * specification declares DISTINCT (7.12 SR 5 and 6 make T's degree the select
+   * list cardinality and turn its columns into grouping operands). This check
+   * rejects those keys with SQLState 42000. In-range ordinals, output-name keys,
+   * expression matches against the select list, and expressions over result
+   * columns remain allowed; window-function keys are outside this rule. A
+   * wildcard select-list item projects its expansion, so keys over the columns a
+   * {@code *}, {@code t.*}, or mixed wildcard exposes remain allowed. Unknown
+   * columns are left to schema binding, which reports them separately.
+   *
+   * @param select
+   *          the query whose ORDER BY keys are validated
+   * @param inputSchema
+   *          visible input schema, or null to skip validation that requires
+   *          schema knowledge
+   * @param columnBinding
+   *          canonical column resolver for joins, or null for a single input
+   * @throws IllegalArgumentException
+   *           if a sort key references an input column that the select list does
+   *           not expose, with SQLState 42000
+   */
+  public static void validateDistinctSortKeys(Select select, Schema inputSchema,
+      java.util.function.Function<Column, String> columnBinding) {
+    if (select == null || !select.distinct() || inputSchema == null) {
+      return;
+    }
+    List<OrderKey> keys = new ArrayList<>(select.orderBy());
+    keys.addAll(select.preOrderBy());
+    if (keys.isEmpty()) {
+      return;
+    }
+    Set<String> inputs = MaterializedNames.lookupIndex(inputSchema).keySet();
+    // A lone * or a * mixed with other select-list items exposes every input
+    // column; a qualified t.* exposes only its own table's columns.
+    boolean wildcardProjectsAllInputs = select.expressions().isEmpty() && select.qualifiedWildcards().isEmpty();
+    Set<String> wildcardQualifiers = new LinkedHashSet<>();
+    for (QualifiedWildcard wildcard : select.qualifiedWildcards()) {
+      if (wildcard.unqualifiedStar()) {
+        wildcardProjectsAllInputs = true;
+      } else {
+        String qualifier = orderingIdentifier(wildcard.qualifier());
+        if (qualifier != null) {
+          wildcardQualifiers.add(qualifier);
+        }
+      }
+    }
+    Set<String> violations = new LinkedHashSet<>();
+    for (OrderKey key : keys) {
+      String violation = distinctSortKeyViolation(key, select.expressions(), inputs, columnBinding,
+          wildcardProjectsAllInputs, wildcardQualifiers);
+      if (violation != null) {
+        violations.add(violation);
+      }
+    }
+    if (!violations.isEmpty()) {
+      throw SqlExceptions.syntaxFailure(distinctSortKeyMessage(violations));
+    }
+  }
+
+  /**
    * Binds ordering labels and positions after the complete output is known.
    * Repeated labels are usable when they denote the same expression. Labels
    * declared in both quoting forms, such as {@code c} and {@code "c"}, name the
@@ -3926,6 +3992,128 @@ public final class SqlParser {
       return table.getAlias().getName();
     }
     return table.getFullyQualifiedName();
+  }
+
+  /**
+   * Reports one DISTINCT ORDER BY violation as the offending sort key's SQL text.
+   *
+   * @param key
+   *          the unresolved ordering key to inspect
+   * @param expressions
+   *          select list expressions aligned with the output labels
+   * @param inputs
+   *          normalized input column names
+   * @param columnBinding
+   *          canonical column resolver for joins, or null for a single input
+   * @param wildcardProjectsAllInputs
+   *          whether a wildcard select-list item exposes every input column
+   * @param wildcardQualifiers
+   *          normalized qualifiers of qualified wildcard select-list items
+   * @return the offending sort key text, or null when the key is allowed
+   */
+  private static String distinctSortKeyViolation(OrderKey key, List<Expression> expressions, Set<String> inputs,
+      java.util.function.Function<Column, String> columnBinding, boolean wildcardProjectsAllInputs,
+      Set<String> wildcardQualifiers) {
+    if (key.projectionIndex() >= 0 || OrderingUtil.isPosition(key.column())) {
+      return null;
+    }
+    Expression expression = key.expression() != null ? key.expression() : sortKeyColumnReference(key);
+    if (expression == null || regionExpressionContainsWindowFunction(expression)) {
+      return null;
+    }
+    if (matchesSelectListExpression(expression, expressions, columnBinding)) {
+      return null;
+    }
+    for (Column column : ColumnsUsed.referencesInScope(expression)) {
+      if (matchesSelectListExpression(column, expressions, columnBinding)) {
+        continue;
+      }
+      if (wildcardProjectsAllInputs) {
+        // Every input column belongs to the wildcard expansion, so references
+        // to input columns denote result columns; unknown names stay with
+        // schema binding.
+        continue;
+      }
+      String qualifier = orderingIdentifier(extractQualifier(column));
+      if (qualifier == null ? !wildcardQualifiers.isEmpty() : wildcardQualifiers.contains(qualifier)) {
+        // The reference belongs to a wildcard-projected table, or its table is
+        // unqualified next to a qualified wildcard and therefore ambiguous
+        // about input membership.
+        continue;
+      }
+      if (ColumnMappingUtil.containsEquivalentKey(inputs, Identifier.lookupKey(column.getColumnName()))) {
+        return expression.toString();
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Tests whether an ordering expression denotes one of the select list
+   * expressions. Qualified column references compare qualifiers as well as bound
+   * names, so same-named columns of different join inputs stay distinct even when
+   * the resolver maps them to one canonical field.
+   *
+   * @param expression
+   *          the ordering expression or column reference
+   * @param expressions
+   *          select list expressions
+   * @param columnBinding
+   *          canonical column resolver for joins, or null for a single input
+   * @return true when the select list exposes the same expression
+   */
+  private static boolean matchesSelectListExpression(Expression expression, List<Expression> expressions,
+      java.util.function.Function<Column, String> columnBinding) {
+    for (Expression selected : expressions) {
+      if (selected == null) {
+        continue;
+      }
+      if (!sameOrderingExpression(expression, selected, columnBinding)) {
+        continue;
+      }
+      if (expression instanceof Column keyColumn && selected instanceof Column selectedColumn
+          && !Objects.equals(orderingIdentifier(extractQualifier(keyColumn)),
+              orderingIdentifier(extractQualifier(selectedColumn)))) {
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Builds the column reference of a bare ordering key that carries no resolved
+   * evaluation expression.
+   *
+   * @param key
+   *          the ordering key
+   * @return a column reference for the key's name and qualifier, or null when the
+   *         key has no column name
+   */
+  private static Expression sortKeyColumnReference(OrderKey key) {
+    if (key.column() == null) {
+      return null;
+    }
+    Column column = new Column(key.column());
+    if (key.qualifier() != null) {
+      column.setTable(new Table(key.qualifier(), false));
+    }
+    return column;
+  }
+
+  /**
+   * Renders the diagnostic for DISTINCT ORDER BY keys the select list does not
+   * expose.
+   *
+   * @param violations
+   *          offending sort key texts in clause order
+   * @return the syntax failure message naming the keys
+   */
+  private static String distinctSortKeyMessage(Set<String> violations) {
+    String keys = violations.stream().map(key -> "'" + key + "'").collect(Collectors.joining(", "));
+    return violations.size() == 1
+        ? "ORDER BY key " + keys + " must appear in the select list of a DISTINCT query"
+        : "ORDER BY keys " + keys + " must appear in the select list of a DISTINCT query";
   }
 
   // === SQL Text Scanning ===================================================
