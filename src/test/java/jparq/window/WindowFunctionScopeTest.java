@@ -32,11 +32,14 @@ import org.junit.jupiter.params.provider.ValueSource;
  * binds to a SELECT-list named window, are rejected during preparation while
  * WINDOW clause definitions are not resolved; an inline window specification in
  * a nested query that references an enclosing query's window rejects as
- * unimplemented when the nested query sits inside the enclosing select list or
- * ORDER BY clause and that region simply contains a window function (7.11 SR 12
- * and GR 1), and as a syntax error otherwise; a positional key after a wildcard
- * select item is resolved by planning instead, because the wildcard's width is
- * only known once the input schema is bound.
+ * unimplemented when the nested query sits inside the enclosing select list and
+ * that list simply contains a window function (7.11 SR 12 and GR 1, the latter
+ * counting an ORDER BY window function per 6.10 SR 4 a), and as a syntax error
+ * otherwise; a subquery written in the ORDER BY is not standard SQL (7.13 SR 28
+ * b) but JParq accepts it as an extension, and within it the region includes
+ * the ORDER BY; a positional key after a wildcard select item is resolved by
+ * planning instead, because the wildcard's width is only known once the input
+ * schema is bound.
  */
 class WindowFunctionScopeTest {
 
@@ -316,13 +319,12 @@ class WindowFunctionScopeTest {
    * definition inside the nested query, and 7.11 SR 10 a requires that definition
    * to be within the scope of an equivalent window name. The 7.11 SR 12 scope of
    * a window name covers the select list of the query specification containing
-   * the WINDOW clause, extended to the ORDER BY clause for a simple table query,
-   * so a nested query resolves an enclosing name only when it sits inside that
-   * region and 7.11 GR 1 a) leaves the enclosing WINDOW clause in effect, which
-   * happens only when that region simply contains a window function; a reference
-   * outside the scope region, or one the GR 1 a) disregard leaves without a
-   * window structure descriptor, rejects with 42000. The in-scope shape rejects
-   * as unimplemented instead
+   * the WINDOW clause, so a nested query resolves an enclosing name only when it
+   * sits inside that region and 7.11 GR 1 a) leaves the enclosing WINDOW clause
+   * in effect, which happens only when that region simply contains a window
+   * function; a reference outside the scope region, or one the GR 1 a) disregard
+   * leaves without a window structure descriptor, rejects with 42000. The
+   * in-scope shape rejects as unimplemented instead
    * ({@link #rejectsInlineWindowReferencesToEnclosingWindowClauses(boolean)}). A
    * window definition referencing another window is rejected by the definition
    * check itself
@@ -360,10 +362,11 @@ class WindowFunctionScopeTest {
         "WITH c AS (SELECT SUM(carb) OVER (w) FROM mtcars)"
             + " SELECT cyl, COUNT(*) OVER w FROM mtcars WINDOW w AS (PARTITION BY cyl)",
         "Window name w does not refer to a window defined in the WINDOW clause");
-    // An ORDER BY subquery sits inside the SR 12 scope region of a simple
-    // table query, but the region simply contains no window function: the
-    // bounded GR 1 scan stops at the subquery boundary, so GR 1 a) still
-    // disregards the WINDOW clause.
+    // An ORDER BY subquery is not standard SQL (7.13 SR 28 b forbids a query
+    // expression in a sort key); within JParq's extension that accepts and
+    // executes it, the subquery sits in the region, but the region simply
+    // contains no window function: the bounded GR 1 scan stops at the
+    // subquery boundary, so GR 1 a) still disregards the WINDOW clause.
     assertRejectedAtPreparation(pushdown,
         "SELECT cyl FROM mtcars WINDOW w AS (PARTITION BY cyl)"
             + " ORDER BY (SELECT SUM(carb) OVER (w) FROM mtcars LIMIT 1)",
@@ -393,13 +396,16 @@ class WindowFunctionScopeTest {
    * SQLState 0A000. The 6.10 SR 11 transformation rewrites the specification into
    * a window definition inside the nested query; the 7.11 SR 12 scope of the
    * enclosing name covers the select list of the query specification containing
-   * the WINDOW clause, extended to its ORDER BY clause for a simple table query
-   * (7.13 SR 28 c), which textually contains a scalar subquery written there, and
-   * 7.11 GR 1 b) with i) keeps the clause in effect because that region simply
-   * contains a window function, the 6.10 SR 4 a transformation putting a window
-   * function written in the ORDER BY into the select list first. Resolving the
-   * reference to the enclosing window's partitioning and ordering is
-   * unimplemented work (#638).
+   * the WINDOW clause, which textually contains a scalar subquery written there,
+   * and 7.11 GR 1 b) with i) keeps the clause in effect because that select list
+   * simply contains a window function; 6.10 SR 4 a puts a window function written
+   * in the ORDER BY into the select list first, so such a window function keeps
+   * the clause in effect as well. A nested query written in the ORDER BY itself
+   * is not standard SQL (7.13 SR 28 b forbids a query expression in a sort key),
+   * but JParq accepts and executes it as an extension, and within that extension
+   * the region includes the ORDER BY, so those references reject here like
+   * select-list ones. Resolving the reference to the enclosing window's
+   * partitioning and ordering is unimplemented work (#638).
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -447,18 +453,19 @@ class WindowFunctionScopeTest {
         "SELECT cyl, COUNT(*) OVER w, (SELECT SUM(carb) OVER (w) FROM mtcars"
             + " WINDOW w2 AS (PARTITION BY gear) LIMIT 1) FROM mtcars WINDOW w AS (PARTITION BY cyl)",
         "Inline window specifications referencing a named window are not supported: w");
-    // 7.11 SR 12 extends the scope to the ORDER BY clause of a simple table
-    // query, so a scalar subquery written there resolves the enclosing name;
-    // the outer select list simply contains the window function GR 1 b)
-    // needs.
+    // A scalar subquery written in the ORDER BY is not standard SQL (7.13
+    // SR 28 b forbids a query expression in a sort key), but JParq accepts
+    // and executes it as an extension, and within that extension the region
+    // includes the ORDER BY; the outer select list simply contains the
+    // window function GR 1 b) needs.
     assertUnsupportedAtPreparation(pushdown,
         "SELECT cyl, COUNT(*) OVER w FROM mtcars WINDOW w AS (PARTITION BY cyl)"
             + " ORDER BY (SELECT SUM(carb) OVER (w) FROM mtcars LIMIT 1)",
         "Inline window specifications referencing a named window are not supported: w");
     // The 6.10 SR 4 a transformation puts an ORDER BY window function into
     // the select list before GR 1 applies, so a window function written in
-    // the ORDER BY alone keeps the WINDOW clause in effect for a subquery
-    // written there as well.
+    // the ORDER BY alone keeps the WINDOW clause in effect; the subquery's
+    // presence in the region is JParq's ORDER BY extension, as above.
     assertUnsupportedAtPreparation(pushdown,
         "SELECT cyl FROM mtcars WINDOW w AS (PARTITION BY cyl)"
             + " ORDER BY COUNT(*) OVER w, (SELECT SUM(carb) OVER (w) FROM mtcars LIMIT 1)",
