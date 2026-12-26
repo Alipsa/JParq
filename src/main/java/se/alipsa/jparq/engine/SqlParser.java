@@ -1056,10 +1056,11 @@ public final class SqlParser {
    * 0A000 and a reference to no in-scope window rejects with the SQLState 42000
    * the SR 10 a violation carries. A name is in scope when the query's own WINDOW
    * clause defines it, or when an enclosing query's WINDOW clause defines it, the
-   * nested query sits inside the enclosing select list (7.11 SR 12), and the
-   * enclosing select list simply contains a window function (7.11 GR 1 b); GR 1
-   * a) disregards the clause otherwise, creating no window structure descriptor
-   * for the rewritten definition to resolve against.
+   * nested query sits inside the enclosing select list or ORDER BY clause (7.11
+   * SR 12), and that select list or ORDER BY simply contains a window function
+   * (7.11 GR 1 b; 6.10 SR 4 a moves an ORDER BY window function into the select
+   * list); GR 1 a) disregards the clause otherwise, creating no window structure
+   * descriptor for the rewritten definition to resolve against.
    *
    * @param analytic
    *          the analytic expression whose window specification to inspect
@@ -1102,10 +1103,15 @@ public final class SqlParser {
    * 10 a requires that definition to be within the scope of an equivalent window
    * name. 7.11 SR 12 scopes a window name to the select list of the query
    * specification containing the WINDOW clause, so the nested query must sit
-   * inside that select list; 7.11 GR 1 a) disregards the WINDOW clause when the
-   * select list does not simply contain a window function, creating no window
-   * structure descriptor for the rewritten definition to resolve against, and GR
-   * 1 b) with i) creates the descriptors only otherwise.
+   * inside that select list, and extends the scope to the ORDER BY clause when
+   * that query specification is the query expression body of a simple table query
+   * (7.13 SR 28 c), so a PlainSelect scope entry contributes its ORDER BY as
+   * well. 7.11 GR 1 a) disregards the WINDOW clause when the select list does not
+   * simply contain a window function, creating no window structure descriptor for
+   * the rewritten definition to resolve against, and GR 1 b) with i) creates the
+   * descriptors only otherwise; 6.10 SR 4 a moves a window function written in
+   * the ORDER BY into the select list before GR 1 applies, so an ORDER BY window
+   * function counts toward the GR 1 condition as well.
    *
    * @param failingReference
    *          the analytic expression whose inline window specification the nested
@@ -1125,10 +1131,11 @@ public final class SqlParser {
         continue;
       }
       List<SelectItem<?>> items = plain.getSelectItems();
-      if (!definesWindow(plain, reference) || !simplyContainsWindowFunction(items)) {
+      List<OrderByElement> orderBy = plain.getOrderByElements();
+      if (!definesWindow(plain, reference) || !scopeRegionSimplyContainsWindowFunction(items, orderBy)) {
         continue;
       }
-      if (selectListContainsExpression(items, failingReference)) {
+      if (scopeRegionContainsExpression(items, orderBy, failingReference)) {
         return true;
       }
     }
@@ -1136,33 +1143,45 @@ public final class SqlParser {
   }
 
   /**
-   * Reports whether a select list simply contains a window function, the 7.11 GR
-   * 1 a) condition for its WINDOW clause to be in effect. The scan descends
-   * through ordinary expression structure but stops at a nested query, whose
-   * window functions belong to that query's own scope.
+   * Reports whether the 7.11 SR 12 scope region of an enclosing query — its
+   * select list and, per SR 12's simple table query extension, its ORDER BY
+   * clause — simply contains a window function, the 7.11 GR 1 a) condition for
+   * its WINDOW clause to be in effect. The scan descends through ordinary
+   * expression structure but stops at a nested query, whose window functions
+   * belong to that query's own scope.
    *
    * @param items
    *          the select list items to scan
-   * @return true when the select list simply contains a window function
+   * @param orderBy
+   *          the ORDER BY elements to scan, possibly null
+   * @return true when the scope region simply contains a window function
    */
-  private static boolean simplyContainsWindowFunction(List<SelectItem<?>> items) {
+  private static boolean scopeRegionSimplyContainsWindowFunction(List<SelectItem<?>> items,
+      List<OrderByElement> orderBy) {
     for (SelectItem<?> item : items) {
-      if (item != null && selectListExpressionContainsWindowFunction(item.getExpression())) {
+      if (item != null && regionExpressionContainsWindowFunction(item.getExpression())) {
         return true;
+      }
+    }
+    if (orderBy != null) {
+      for (OrderByElement element : orderBy) {
+        if (element != null && regionExpressionContainsWindowFunction(element.getExpression())) {
+          return true;
+        }
       }
     }
     return false;
   }
 
   /**
-   * Scans one select list expression for a window function without crossing a
+   * Scans one scope region expression for a window function without crossing a
    * nested query boundary.
    *
    * @param expression
-   *          the select list expression to scan
+   *          the expression to scan
    * @return true when the expression simply contains a window function
    */
-  private static boolean selectListExpressionContainsWindowFunction(Expression expression) {
+  private static boolean regionExpressionContainsWindowFunction(Expression expression) {
     final boolean[] found = new boolean[1];
     expression.accept(new JSqlParserSupport.NamedArgumentVisitor() {
       /** {@inheritDoc} */
@@ -1188,19 +1207,22 @@ public final class SqlParser {
   }
 
   /**
-   * Reports whether a select list textually contains an expression, the 7.11 SR
-   * 12 scope region of a window name an enclosing query's WINDOW clause defines.
-   * The scan descends through nested queries, so a window specification inside a
-   * subquery of the select list is within the region while one inside a FROM
-   * clause subquery is not.
+   * Reports whether the 7.11 SR 12 scope region of an enclosing query, its select
+   * list and per SR 12's simple table query extension its ORDER BY clause,
+   * textually contains an expression. The scan descends through nested queries,
+   * so a window specification inside a subquery of the select list or the ORDER
+   * BY is within the region while one inside a FROM clause subquery is not.
    *
    * @param items
    *          the select list items to scan
+   * @param orderBy
+   *          the ORDER BY elements to scan, possibly null
    * @param target
-   *          the expression whose presence in the select list to detect
-   * @return true when the select list contains the expression
+   *          the expression whose presence in the scope region to detect
+   * @return true when the scope region contains the expression
    */
-  private static boolean selectListContainsExpression(List<SelectItem<?>> items, Expression target) {
+  private static boolean scopeRegionContainsExpression(List<SelectItem<?>> items, List<OrderByElement> orderBy,
+      Expression target) {
     final boolean[] found = new boolean[1];
     JSqlParserSupport.NamedArgumentVisitor scanner = new JSqlParserSupport.NamedArgumentVisitor() {
       /** {@inheritDoc} */
@@ -1222,6 +1244,16 @@ public final class SqlParser {
       }
       if (found[0]) {
         break;
+      }
+    }
+    if (!found[0] && orderBy != null) {
+      for (OrderByElement element : orderBy) {
+        if (element != null) {
+          element.getExpression().accept(scanner, null);
+        }
+        if (found[0]) {
+          break;
+        }
       }
     }
     return found[0];
