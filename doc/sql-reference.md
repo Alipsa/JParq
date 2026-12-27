@@ -62,8 +62,11 @@ against the SELECT list first. Inside an expression, input columns take preceden
 alias has the same name. In grouped queries, an input-column operand outside an aggregate must be
 grouped; otherwise ORDER BY fails with SQLState `42803`, even if an output alias shares that name.
 In `DISTINCT` queries, ORDER BY keys must be in-range positions, output names, expressions that match a
-select-list item, or expressions over result columns; keys referencing input columns outside the select
-list fail with SQLState `42000` (7.13 SR 28 d).
+select-list item as a whole, or unqualified expressions over result columns. Keys that still reference
+input columns after that rewriting fail with SQLState `42000` (7.13 SR 28 d); this includes references
+inside window specifications (`ROW_NUMBER() OVER (ORDER BY gear)`), correlated references inside nested
+queries (`ORDER BY (SELECT MAX(m2.mpg) FROM mtcars m2 WHERE m2.gear = mtcars.gear)`), and aggregate
+specifications the select list does not expose as a whole (`ORDER BY COUNT(*)`, 7.13 SR 28 b).
 As an extension, an otherwise unresolved name may refer to a deterministic SELECT
 alias, including grouped aggregates (for example,
 `SELECT cyl, SUM(mpg) AS s FROM mtcars GROUP BY cyl ORDER BY s * 2`).

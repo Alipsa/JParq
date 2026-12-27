@@ -6,9 +6,12 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import net.sf.jsqlparser.expression.Alias;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.TranscodingFunction;
 import net.sf.jsqlparser.schema.Column;
+import net.sf.jsqlparser.schema.Table;
+import net.sf.jsqlparser.statement.select.Select;
 /** Collects column names referenced by an expression. */
 public final class ColumnsUsed {
 
@@ -113,6 +116,111 @@ public final class ColumnsUsed {
   }
 
   /**
+   * A column reference together with its query-scope nesting.
+   *
+   * @param column
+   *          the referenced column
+   * @param nested
+   *          whether the reference appears inside a nested query within the
+   *          inspected expression
+   */
+  public record ScopedColumnReference(Column column, boolean nested) {
+  }
+
+  /**
+   * Column references collected across nested query boundaries, together with the
+   * table qualifiers those nested queries own.
+   *
+   * @param references
+   *          the column references in visitation order
+   * @param nestedQualifiers
+   *          the raw table names and aliases owned by the nested queries; an
+   *          aliased table is referenced by its alias alone, an unaliased one by
+   *          its name
+   */
+  public record ScopedReferences(List<ScopedColumnReference> references, Set<String> nestedQualifiers) {
+  }
+
+  /**
+   * Collects column references including those inside nested queries, tagging
+   * each reference with its scope and recording the table qualifiers the nested
+   * queries own. A qualified reference whose qualifier names one of those
+   * qualifiers belongs to the nested query itself; other qualified references are
+   * correlated references to the enclosing query.
+   *
+   * @param expression
+   *          expression to inspect, or null
+   * @return the references and the nested qualifiers, never null
+   */
+  public static ScopedReferences referencesAcrossScopes(Expression expression) {
+    if (expression == null) {
+      return new ScopedReferences(List.of(), Set.of());
+    }
+    List<ScopedColumnReference> references = new ArrayList<>();
+    List<Select> subqueries = new ArrayList<>();
+    expression.accept(new JSqlParserSupport.NamedArgumentVisitor() {
+      @Override
+      public <S> Void visit(Select select, S context) {
+        // A select in an expression position is a nested query; collect it
+        // separately and do not descend, so the enclosing scope's references
+        // stay distinct from the nested query's own.
+        subqueries.add(select);
+        return null;
+      }
+
+      @Override
+      public <S> Void visit(Column column, S context) {
+        if (!SqlParser.isTimeKeyword(column.getColumnName())) {
+          references.add(new ScopedColumnReference(column, false));
+        }
+        return null;
+      }
+    });
+    Set<String> nestedQualifiers = new LinkedHashSet<>();
+    for (Select subquery : subqueries) {
+      collectNestedReferences(subquery, references, nestedQualifiers);
+    }
+    return new ScopedReferences(List.copyOf(references), nestedQualifiers);
+  }
+
+  /**
+   * Collects the column references of one nested query into the shared list,
+   * tagging them as nested, and records the table qualifiers the query and its
+   * own nested queries own.
+   *
+   * @param subquery
+   *          the nested query to traverse
+   * @param into
+   *          receiver for the nested references
+   * @param qualifiers
+   *          receiver for the qualifiers the nested query owns
+   */
+  private static void collectNestedReferences(Select subquery, List<ScopedColumnReference> into,
+      Set<String> qualifiers) {
+    JSqlParserSupport.visitExpressions(subquery, new JSqlParserSupport.StatementExpressionVisitor() {
+      @Override
+      public <S> Void visit(Column column, S context) {
+        if (!SqlParser.isTimeKeyword(column.getColumnName())) {
+          into.add(new ScopedColumnReference(column, true));
+        }
+        return null;
+      }
+
+      @Override
+      protected void inspectTable(Table table) {
+        // An aliased table is referenced by its alias alone, an unaliased one
+        // by its name.
+        Alias alias = table.getAlias();
+        if (alias != null && alias.getName() != null && !alias.getName().isBlank()) {
+          qualifiers.add(alias.getName());
+        } else if (table.getName() != null && !table.getName().isBlank()) {
+          qualifiers.add(table.getName());
+        }
+      }
+    });
+  }
+
+  /**
    * Walks an expression with the requested query-scope boundary.
    *
    * @param where
@@ -148,7 +256,7 @@ public final class ColumnsUsed {
     }
     var walker = new JSqlParserSupport.NamedArgumentVisitor() {
       @Override
-      public <S> Void visit(net.sf.jsqlparser.statement.select.Select select, S context) {
+      public <S> Void visit(Select select, S context) {
         return includeSubqueries ? super.visit(select, context) : null;
       }
 

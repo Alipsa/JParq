@@ -35,6 +35,7 @@ import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.select.*;
 import net.sf.jsqlparser.util.deparser.ExpressionDeParser;
 import org.apache.avro.Schema;
+import se.alipsa.jparq.engine.function.AggregateFunctions;
 import se.alipsa.jparq.engine.function.DateTimeFunctions;
 import se.alipsa.jparq.engine.function.FunctionSupport;
 import se.alipsa.jparq.engine.window.WindowFunctions;
@@ -3611,17 +3612,21 @@ public final class SqlParser {
    *
    * <p>
    * Per 7.13 SR 28 d) i), a sort key that references a column outside the result
-   * table T is rewritten against the select list: a key whose expression matches
-   * a derived column binds to that column, and any reference to the input table
-   * that remains afterwards violates 7.13 SR 28 d) 9) B) II) when the query
-   * specification declares DISTINCT (7.12 SR 5 and 6 make T's degree the select
-   * list cardinality and turn its columns into grouping operands). This check
-   * rejects those keys with SQLState 42000. In-range ordinals, output-name keys,
-   * expression matches against the select list, and expressions over result
-   * columns remain allowed; window-function keys are outside this rule. A
-   * wildcard select-list item projects its expansion, so keys over the columns a
-   * {@code *}, {@code t.*}, or mixed wildcard exposes remain allowed. Unknown
-   * columns are left to schema binding, which reports them separately.
+   * table T is rewritten against the select list: only a key whose expression
+   * matches a derived column's value expression as a whole is replaced (steps 3
+   * to 6), and any column reference to the input table that remains afterwards
+   * (step 7) violates 7.13 SR 28 d) 9) B) II) when the query specification
+   * declares DISTINCT (7.12 SR 5 and 6 make T's degree the select list
+   * cardinality and turn its columns into grouping operands). This check rejects
+   * those keys with SQLState 42000. In-range ordinals, output-name keys,
+   * whole-key matches against the select list, and unqualified expressions over
+   * result columns remain allowed. Column references inside window specifications
+   * and correlated references inside nested queries count as remaining
+   * references, and per 7.13 SR 28 b a sort key shall not contain a set function
+   * specification the select list does not expose. A wildcard select-list item
+   * projects its expansion, so keys over the columns a {@code *}, {@code t.*}, or
+   * mixed wildcard exposes remain allowed. Unknown columns are left to schema
+   * binding, which reports them separately.
    *
    * @param select
    *          the query whose ORDER BY keys are validated
@@ -3659,16 +3664,36 @@ public final class SqlParser {
         }
       }
     }
+    Set<String> outerQualifiers = new LinkedHashSet<>();
+    for (TableReference reference : select.tableReferences()) {
+      addNormalizedQualifier(outerQualifiers, reference.tableName());
+      addNormalizedQualifier(outerQualifiers, reference.tableAlias());
+    }
     Set<String> violations = new LinkedHashSet<>();
     for (OrderKey key : keys) {
       String violation = distinctSortKeyViolation(key, select.expressions(), inputs, columnBinding,
-          wildcardProjectsAllInputs, wildcardQualifiers);
+          wildcardProjectsAllInputs, wildcardQualifiers, outerQualifiers);
       if (violation != null) {
         violations.add(violation);
       }
     }
     if (!violations.isEmpty()) {
       throw SqlExceptions.syntaxFailure(distinctSortKeyMessage(violations));
+    }
+  }
+
+  /**
+   * Adds one normalized table qualifier to a set, ignoring blank names.
+   *
+   * @param into
+   *          the set receiving the qualifier
+   * @param qualifier
+   *          the raw table name or alias, may be null
+   */
+  private static void addNormalizedQualifier(Set<String> into, String qualifier) {
+    String normalized = orderingIdentifier(qualifier);
+    if (normalized != null && !normalized.isEmpty()) {
+      into.add(normalized);
     }
   }
 
@@ -4009,23 +4034,50 @@ public final class SqlParser {
    *          whether a wildcard select-list item exposes every input column
    * @param wildcardQualifiers
    *          normalized qualifiers of qualified wildcard select-list items
+   * @param outerQualifiers
+   *          normalized table names and aliases of the query's own inputs
    * @return the offending sort key text, or null when the key is allowed
    */
   private static String distinctSortKeyViolation(OrderKey key, List<Expression> expressions, Set<String> inputs,
       java.util.function.Function<Column, String> columnBinding, boolean wildcardProjectsAllInputs,
-      Set<String> wildcardQualifiers) {
+      Set<String> wildcardQualifiers, Set<String> outerQualifiers) {
     if (key.projectionIndex() >= 0 || OrderingUtil.isPosition(key.column())) {
       return null;
     }
     Expression expression = key.expression() != null ? key.expression() : sortKeyColumnReference(key);
-    if (expression == null || regionExpressionContainsWindowFunction(expression)) {
+    if (expression == null) {
       return null;
     }
+    // 7.13 SR 28 d) i) 6): a key whose expression matches a derived column's
+    // value expression as a whole is replaced by that column's name.
     if (matchesSelectListExpression(expression, expressions, columnBinding)) {
       return null;
     }
-    for (Column column : ColumnsUsed.referencesInScope(expression)) {
-      if (matchesSelectListExpression(column, expressions, columnBinding)) {
+    // 7.13 SR 28 b: a sort key shall not contain a set function
+    // specification; an aggregate the select list does not expose depends on
+    // the grouping that DISTINCT collapses. Window functions and nested
+    // queries carry their own references and are checked below.
+    if (AggregateFunctions.containsSetFunctionSpecification(expression)) {
+      return expression.toString();
+    }
+    ColumnsUsed.ScopedReferences scoped = ColumnsUsed.referencesAcrossScopes(expression);
+    Set<String> nestedQualifiers = new LinkedHashSet<>();
+    for (String qualifier : scoped.nestedQualifiers()) {
+      addNormalizedQualifier(nestedQualifiers, qualifier);
+    }
+    for (ColumnsUsed.ScopedColumnReference reference : scoped.references()) {
+      Column column = reference.column();
+      String qualifier = orderingIdentifier(extractQualifier(column));
+      if (reference.nested()) {
+        // 7.13 SR 28 d) i) 7): a correlated reference inside a nested query
+        // remains a reference to the enclosing query's table expression;
+        // references the nested query owns are its own.
+        if (qualifier == null || nestedQualifiers.contains(qualifier) || !outerQualifiers.contains(qualifier)) {
+          continue;
+        }
+        if (ColumnMappingUtil.containsEquivalentKey(inputs, Identifier.lookupKey(column.getColumnName()))) {
+          return expression.toString();
+        }
         continue;
       }
       if (wildcardProjectsAllInputs) {
@@ -4034,13 +4086,22 @@ public final class SqlParser {
         // schema binding.
         continue;
       }
-      String qualifier = orderingIdentifier(extractQualifier(column));
-      if (qualifier == null ? !wildcardQualifiers.isEmpty() : wildcardQualifiers.contains(qualifier)) {
-        // The reference belongs to a wildcard-projected table, or its table is
-        // unqualified next to a qualified wildcard and therefore ambiguous
+      if (qualifier == null && !wildcardQualifiers.isEmpty()) {
+        // An unqualified reference next to a qualified wildcard is ambiguous
         // about input membership.
         continue;
       }
+      if (qualifier == null) {
+        if (matchesSelectListExpression(column, expressions, columnBinding)) {
+          continue;
+        }
+      } else if (wildcardQualifiers.contains(qualifier)) {
+        // The reference belongs to a qualified wildcard projection.
+        continue;
+      }
+      // 7.13 SR 28 d) i) 6) replaces a sort key only as a whole: a qualified
+      // reference inside a larger key, and an unqualified reference that does
+      // not denote a result column, remain references to the input table.
       if (ColumnMappingUtil.containsEquivalentKey(inputs, Identifier.lookupKey(column.getColumnName()))) {
         return expression.toString();
       }

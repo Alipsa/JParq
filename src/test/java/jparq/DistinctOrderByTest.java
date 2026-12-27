@@ -28,9 +28,12 @@ import org.junit.jupiter.params.provider.ValueSource;
  * rejected with SQLState 42000 in plain, grouped, derived-table, CTE-body, and
  * set-operation-branch queries alike, while in-range ordinals, output-name
  * keys, expression matches against the select list, and expressions over result
- * columns remain allowed. Window-function sort keys stay outside the rule, and
- * ungrouped input columns in grouped queries keep their existing 42803
- * diagnostics.
+ * columns remain allowed. Keys hiding input columns behind a window
+ * specification, a correlated reference inside a nested query, or a set
+ * function specification the select list does not expose are rejected as well
+ * (7.13 SR 28 b); window keys and nested queries whose references denote only
+ * result columns remain allowed. Ungrouped input columns in grouped queries
+ * keep their existing 42803 diagnostics.
  */
 class DistinctOrderByTest {
 
@@ -67,6 +70,9 @@ class DistinctOrderByTest {
         "SELECT DISTINCT cyl, model FROM mtcars ORDER BY gear", "SELECT DISTINCT cyl FROM mtcars ORDER BY carb + 1",
         "SELECT DISTINCT cyl FROM mtcars ORDER BY UPPER(gear)", "SELECT DISTINCT cyl FROM mtcars ORDER BY mtcars.gear",
         "SELECT DISTINCT cyl FROM mtcars ORDER BY MTCARS.gear",
+        // A qualified reference inside a larger key is an input reference, so
+        // the key must match a select-list expression as a whole.
+        "SELECT DISTINCT m.cyl FROM mtcars m ORDER BY m.cyl + 1",
         "SELECT DISTINCT cyl FROM mtcars ORDER BY gear FETCH FIRST 2 ROWS ONLY",
         "SELECT DISTINCT cyl FROM mtcars WHERE 1 = 0 ORDER BY gear");
     for (String sql : queries) {
@@ -174,7 +180,8 @@ class DistinctOrderByTest {
   }
 
   /**
-   * Keep window-function sort keys outside the DISTINCT select-list rule.
+   * Keep window-function sort keys whose references denote result columns allowed
+   * under DISTINCT.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -189,6 +196,75 @@ class DistinctOrderByTest {
     try (Connection connection = connection(pushdown)) {
       assertEquals(List.of(4, 6, 8),
           columns(connection, "SELECT DISTINCT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER (ORDER BY cyl)"));
+      // The partitioned key ties across partitions, so only the result set is
+      // deterministic.
+      assertEquals(3, rowCount(connection,
+          "SELECT DISTINCT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER (PARTITION BY cyl ORDER BY cyl)"));
+    }
+  }
+
+  /**
+   * Reject sort keys that hide input columns behind a window specification, a
+   * correlated reference inside a nested query, or a set function specification
+   * the select list does not expose.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query preparation fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsSortKeysHidingInputColumns(boolean pushdown) throws Exception {
+    assertRejectedAtPreparation(pushdown, "SELECT DISTINCT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER (ORDER BY gear)",
+        "must appear in the select list of a DISTINCT query");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT DISTINCT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER (ORDER BY gear DESC)",
+        "must appear in the select list of a DISTINCT query");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT DISTINCT cyl FROM mtcars ORDER BY (SELECT MAX(m2.mpg) FROM mtcars m2 WHERE m2.gear = mtcars.gear)",
+        "must appear in the select list of a DISTINCT query");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT DISTINCT cyl FROM mtcars ORDER BY (SELECT MAX(m2.mpg) FROM mtcars m2 WHERE m2.gear = mtcars.gear) DESC",
+        "must appear in the select list of a DISTINCT query");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT DISTINCT cyl FROM mtcars GROUP BY cyl, gear ORDER BY COUNT(*) DESC, cyl",
+        "ORDER BY key 'COUNT(*)' must appear in the select list of a DISTINCT query");
+  }
+
+  /**
+   * Keep nested queries and windowed aggregates whose references denote only
+   * result columns, or that reference no input column, allowed under DISTINCT.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void allowsNestedQueryAndAggregateKeysOverResultColumns(boolean pushdown) throws Exception {
+    try (Connection connection = connection(pushdown)) {
+      // An uncorrelated nested query references no input column of the
+      // enclosing query; its constant key leaves the row order arbitrary.
+      assertEquals(3,
+          rowCount(connection, "SELECT DISTINCT cyl FROM mtcars ORDER BY (SELECT MAX(m2.mpg) FROM mtcars m2)"));
+      // The nested query's own unaliased table is referenced by its name, so
+      // the reference belongs to the nested query, not the enclosing one.
+      assertEquals(3,
+          rowCount(connection, "SELECT DISTINCT cyl FROM mtcars ORDER BY (SELECT MAX(mtcars.mpg) FROM mtcars)"));
+      // A windowed aggregate whose references denote result columns is a window
+      // function over result columns.
+      assertEquals(3, rowCount(connection, "SELECT DISTINCT cyl FROM mtcars ORDER BY SUM(cyl) OVER (ORDER BY cyl)"));
+      // COUNT(*) OVER () references no column at all.
+      assertEquals(3, rowCount(connection, "SELECT DISTINCT cyl FROM mtcars ORDER BY COUNT(*) OVER ()"));
+      // A set function specification the select list exposes as a whole matches
+      // a derived column.
+      assertEquals(3, rowCount(connection, "SELECT DISTINCT cyl, COUNT(*) FROM mtcars GROUP BY cyl ORDER BY COUNT(*)"));
     }
   }
 
@@ -230,6 +306,10 @@ class DistinctOrderByTest {
         "must appear in the GROUP BY clause");
     assertRejectedAtPreparationState(pushdown, "SELECT cyl, COUNT(*) FROM mtcars GROUP BY cyl ORDER BY gear", "42803",
         "Ungrouped input column in ORDER BY: gear");
+    // The grouping diagnostic keeps priority over the aggregate sort-key rule:
+    // an ungrouped query with an aggregate sort key reports 42803 first.
+    assertRejectedAtPreparationState(pushdown, "SELECT DISTINCT cyl FROM mtcars ORDER BY COUNT(*)", "42803",
+        "must appear in the GROUP BY clause");
   }
 
   /**
@@ -310,11 +390,24 @@ class DistinctOrderByTest {
     assertRejectedAtExecution(pushdown,
         "SELECT DISTINCT t.cyl, u.gear FROM mtcars t JOIN mtcars u ON t.cyl = u.cyl ORDER BY u.cyl",
         "must appear in the select list of a DISTINCT query");
+    // A qualified reference inside a larger key is an input reference, so the
+    // key must match a select-list expression as a whole.
+    assertRejectedAtExecution(pushdown,
+        "SELECT DISTINCT a.cyl FROM mtcars a JOIN mtcars b ON a.model = b.model ORDER BY a.cyl + 1",
+        "must appear in the select list of a DISTINCT query");
     try (Connection connection = connection(pushdown)) {
       List<String> rows = rows(connection,
           "SELECT DISTINCT t.cyl, u.gear FROM mtcars t JOIN mtcars u ON t.cyl = u.cyl ORDER BY t.cyl", 2);
       assertFalse(rows.isEmpty(), "the qualified result-column key must stay allowed");
       assertEquals("4,4", rows.get(0));
+      // The bare qualified key matches the select list as a whole.
+      assertFalse(
+          rows(connection, "SELECT DISTINCT a.cyl FROM mtcars a JOIN mtcars b ON a.model = b.model ORDER BY a.cyl", 1)
+              .isEmpty(),
+          "the bare qualified result-column key must stay allowed");
+      // The qualified expression matches the select list as a whole.
+      assertEquals(List.of("5", "7"), rows(connection,
+          "SELECT DISTINCT a.cyl + 1 FROM mtcars a JOIN mtcars b ON a.model = b.model ORDER BY a.cyl + 1", 2));
     }
   }
 

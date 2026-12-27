@@ -1312,6 +1312,57 @@ public final class AggregateFunctions {
   }
 
   /**
+   * Reports whether an expression contains a set function specification outside
+   * window functions and nested queries. Per 7.13 SR 28 b a sort key shall not
+   * contain a set function specification; under DISTINCT the 7.13 SR 28 d)
+   * transformation only replaces a sort key that matches a derived column as a
+   * whole, so an aggregate the select list does not expose depends on the
+   * grouping DISTINCT collapses. A windowed aggregate such as
+   * {@code SUM(x) OVER ()} is a window function rather than a set function
+   * specification, and functions inside subqueries belong to the subquery's own
+   * scope, so both are outside this check.
+   *
+   * @param expression
+   *          expression to inspect, may be {@code null}
+   * @return true when a COUNT, SUM, AVG, MAX, MIN, or STRING_AGG call appears
+   *         outside a window function or nested query
+   */
+  public static boolean containsSetFunctionSpecification(Expression expression) {
+    if (expression == null) {
+      return false;
+    }
+    boolean[] found = new boolean[1];
+    expression.accept(new JSqlParserSupport.NamedArgumentVisitor() {
+      @Override
+      public <S> Void visit(Function function, S context) {
+        if (AggregateType.from(function.getName()) != null) {
+          found[0] = true;
+        }
+        return super.visit(function, context);
+      }
+
+      @Override
+      public <S> Void visit(AnalyticExpression analytic, S context) {
+        // A windowed aggregate is a window function, not a set function
+        // specification; its column references are checked separately.
+        return null;
+      }
+
+      @Override
+      public <S> Void visit(Select select, S context) {
+        // Functions inside subqueries are evaluated in the subquery's scope.
+        return null;
+      }
+
+      @Override
+      public <S> Void visit(ParenthesedSelect select, S context) {
+        return null;
+      }
+    });
+    return found[0];
+  }
+
+  /**
    * Collects the GROUPING() invocations within an expression without entering
    * nested query scopes.
    *
