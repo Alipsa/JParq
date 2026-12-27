@@ -72,11 +72,20 @@ import se.alipsa.jparq.engine.PadSpaceCollation;
  * </ol>
  *
  * <p>
+ * The AGG_QUOTIENT shape ({@code SUM({x}) / COUNT(*)}) is the one exception to
+ * the operand's declared type: 6.27 SR 1d leaves the precision and scale of
+ * division implementation-defined, so its metadata is checked against JParq's
+ * quotient policy bounds of #381 (6.27 general rule 5 b requires the value to
+ * be representable in the declared type), and a UNION ALL combination keeps the
+ * common scale while its precision stays implementation-defined (§9.5 SR 3c).
+ *
+ * <p>
  * Standard rules (ISO/IEC 9075-2 2011-12 working draft): MAX/MIN §10.9 SR 5f;
- * CASE and COALESCE §6.12 SR 1 and SR 5 with §9.5; ABS §6.28 SR 11; window
- * aggregates §6.10 SR 12; LAG §6.10 SR 7j v; FIRST_VALUE §6.10 SR 8c; scalar
- * subqueries §7.15 SR 5; derived tables, CTEs and LATERAL §7.6 SR 14 and SR 16;
- * UNION ALL §7.13 SR 21b with §9.5; datetime type lengths §6.1 SR 37.
+ * CASE and COALESCE §6.12 SR 1 and SR 5 with §9.5; aggregate division §6.27 GR
+ * 5b and SR 1d; ABS §6.28 SR 11; window aggregates §6.10 SR 12; LAG §6.10 SR 7j
+ * v; FIRST_VALUE §6.10 SR 8c; scalar subqueries §7.15 SR 5; derived tables,
+ * CTEs and LATERAL §7.6 SR 14 and SR 16; UNION ALL §7.13 SR 21b with §9.5;
+ * datetime type lengths §6.1 SR 37.
  *
  * <p>
  * Known deviations are listed with their issue numbers in
@@ -112,6 +121,7 @@ class TypeConformanceMatrixTest {
       new Shape("MAX", "MAX({x})", true, false, false), new Shape("MIN", "MIN({x})", true, false, false),
       new Shape("CASE", "CASE WHEN cyl > 0 THEN {x} END", false, false, true),
       new Shape("COALESCE", "COALESCE({x}, {x})", false, false, true), new Shape("ABS", "ABS({x})", false, true, false),
+      new Shape("AGG_QUOTIENT", "SUM({x}) / COUNT(*)", true, true, false, true),
       new Shape("WINDOW_MAX", "MAX({x}) OVER (PARTITION BY gear)", false, false, false),
       new Shape("FIRST_VALUE", "FIRST_VALUE({x}) OVER (ORDER BY model)", false, false, false),
       new Shape("LAG", "LAG({x}) OVER (ORDER BY model)", false, false, false),
@@ -145,7 +155,8 @@ class TypeConformanceMatrixTest {
   }
 
   /**
-   * An expression shape whose declared type is the operand's declared type.
+   * An expression shape whose declared type is the operand's declared type, or,
+   * for a quotient shape, the aggregate quotient policy bounds.
    *
    * @param name
    *          case identifier part
@@ -157,8 +168,30 @@ class TypeConformanceMatrixTest {
    *          whether the shape only applies to numeric operands
    * @param combination
    *          whether the declared type comes from §9.5 data type combination
+   * @param quotient
+   *          whether the declared type is the aggregate quotient policy of
+   *          {@link #quotientBounds(Operand)} (#381)
    */
-  private record Shape(String name, String template, boolean aggregate, boolean numericOnly, boolean combination) {
+  private record Shape(String name, String template, boolean aggregate, boolean numericOnly, boolean combination,
+      boolean quotient) {
+
+    /**
+     * Declares a shape whose declared type is the operand's declared type.
+     *
+     * @param name
+     *          case identifier part
+     * @param template
+     *          expression with {@code {x}} for the operand
+     * @param aggregate
+     *          whether the shape is an aggregate (adds the grouped context)
+     * @param numericOnly
+     *          whether the shape only applies to numeric operands
+     * @param combination
+     *          whether the declared type comes from §9.5 data type combination
+     */
+    Shape(String name, String template, boolean aggregate, boolean numericOnly, boolean combination) {
+      this(name, template, aggregate, numericOnly, combination, false);
+    }
   }
 
   /** Query contexts the expression is evaluated in. */
@@ -285,14 +318,18 @@ class TypeConformanceMatrixTest {
     boolean combined = c.shape().combination() || c.context() == Context.UNION_ALL;
     try {
       QueryResult result = run(c.sql());
-      if (!typeConforms(operand, result.jdbcType(), combined)) {
-        problems.add("type " + typeName(result.jdbcType()) + ", expected " + expectedType(operand, combined));
-      }
-      if (precisionIsChecked(operand, combined) && result.precision() != operand.precision()) {
-        problems.add("precision " + result.precision() + ", expected " + operand.precision());
-      }
-      if (operand.scale() >= 0 && scaleIsChecked(result) && result.scale() != operand.scale()) {
-        problems.add("scale " + result.scale() + ", expected " + operand.scale());
+      if (c.shape().quotient()) {
+        problems.addAll(quotientProblems(c, operand, result));
+      } else {
+        if (!typeConforms(operand, result.jdbcType(), combined)) {
+          problems.add("type " + typeName(result.jdbcType()) + ", expected " + expectedType(operand, combined));
+        }
+        if (precisionIsChecked(operand, combined) && result.precision() != operand.precision()) {
+          problems.add("precision " + result.precision() + ", expected " + operand.precision());
+        }
+        if (operand.scale() >= 0 && scaleIsChecked(result) && result.scale() != operand.scale()) {
+          problems.add("scale " + result.scale() + ", expected " + operand.scale());
+        }
       }
       if (result.valueClassMismatch() != null) {
         problems.add(result.valueClassMismatch());
@@ -313,6 +350,70 @@ class TypeConformanceMatrixTest {
       problems.add("exception " + e.getClass().getName() + ": " + firstLine(e.getMessage()));
     }
     return problems;
+  }
+
+  /**
+   * Compares the metadata of an aggregate quotient case with the quotient policy
+   * bounds of its operand. ISO/IEC 9075-2 6.27 SR 1d leaves the precision and
+   * scale of division implementation-defined and general rule 5 b requires the
+   * quotient value to be representable in the declared result type, so the bounds
+   * are JParq's quotient policy of #381 and the check is a policy regression
+   * check rather than a standard conformance check. A UNION ALL combination keeps
+   * the common scale (§9.5 SR 3c) but leaves the precision
+   * implementation-defined, like every other combination.
+   *
+   * @param c
+   *          the case
+   * @param operand
+   *          the operand
+   * @param result
+   *          the case result
+   * @return the deviations, empty when the metadata conforms to the policy
+   */
+  private static List<String> quotientProblems(Case c, Operand operand, QueryResult result) {
+    List<String> problems = new ArrayList<>();
+    QuotientBounds bounds = quotientBounds(operand);
+    boolean combined = c.context() == Context.UNION_ALL;
+    if (combined) {
+      boolean exact = EXACT_NUMERIC.contains(operand.jdbcType()) && EXACT_NUMERIC.contains(result.jdbcType());
+      boolean approximate = APPROXIMATE_NUMERIC.contains(operand.jdbcType())
+          && APPROXIMATE_NUMERIC.contains(result.jdbcType());
+      if (!exact && !approximate) {
+        problems.add("type " + typeName(result.jdbcType()) + ", expected " + expectedType(operand, true));
+      }
+    } else if (result.jdbcType() != bounds.jdbcType()) {
+      problems.add("type " + typeName(result.jdbcType()) + ", expected " + typeName(bounds.jdbcType()));
+    }
+    if (!combined && bounds.precision() > 0 && result.precision() != bounds.precision()) {
+      problems.add("precision " + result.precision() + ", expected " + bounds.precision());
+    }
+    if (bounds.scale() > 0 && scaleIsChecked(result) && result.scale() != bounds.scale()) {
+      problems.add("scale " + result.scale() + ", expected " + bounds.scale());
+    }
+    return problems;
+  }
+
+  /**
+   * Reports the policy bounds of the aggregate quotient {@code SUM({x}) /
+   * COUNT(*)} for an operand. The quotient policy reserves the left operand's
+   * scale plus four fractional digits and enough integer digits to hold the
+   * largest representable quotient. SUM of an exact integer operand declares
+   * BIGINT, so the bounds are DECIMAL(23,4); SUM of DECIMAL(5,2) declares
+   * DECIMAL(24,2), so the bounds are DECIMAL(28,6); SUM of an approximate operand
+   * stays approximate, where no exact policy applies and the division keeps its
+   * approximate inference.
+   *
+   * @param operand
+   *          the operand
+   * @return the expected bounds, with a precision or scale of 0 where the value
+   *         is not checked
+   */
+  private static QuotientBounds quotientBounds(Operand operand) {
+    return switch (operand.name()) {
+      case "SMALLINT", "INTEGER", "BIGINT" -> new QuotientBounds(Types.DECIMAL, 23, 4);
+      case "DECIMAL" -> new QuotientBounds(Types.DECIMAL, 28, 6);
+      default -> new QuotientBounds(Types.DOUBLE, 0, 0);
+    };
   }
 
   /**
@@ -654,5 +755,18 @@ class TypeConformanceMatrixTest {
    *          normalized values in reading order
    */
   private record QueryResult(int jdbcType, int precision, int scale, String valueClassMismatch, List<Object> values) {
+  }
+
+  /**
+   * The expected metadata of an aggregate quotient case.
+   *
+   * @param jdbcType
+   *          expected JDBC type
+   * @param precision
+   *          expected precision, or 0 where the precision is not checked
+   * @param scale
+   *          expected scale, or 0 where the scale is not checked
+   */
+  private record QuotientBounds(int jdbcType, int precision, int scale) {
   }
 }

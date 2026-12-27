@@ -353,7 +353,8 @@ class AggregateResultClausesTest {
   }
 
   /**
-   * Reproduces the reported decimal division bounds using the mtcars fixture.
+   * Reproduces the reported decimal division bounds using the mtcars fixture and
+   * checks the declared quotient policy bounds stay stable across pages (#381).
    *
    * @param prepared
    *          whether to use a prepared statement
@@ -377,8 +378,8 @@ class AggregateResultClausesTest {
                 : statement.executeQuery(sql + bounds)) {
           var metadata = result.getMetaData();
           assertEquals(Types.DECIMAL, metadata.getColumnType(2), bounds);
-          assertEquals(16, metadata.getPrecision(2), bounds);
-          assertEquals(14, metadata.getScale(2), bounds);
+          assertEquals(33, metadata.getPrecision(2), bounds);
+          assertEquals(5, metadata.getScale(2), bounds);
         }
       }
     }

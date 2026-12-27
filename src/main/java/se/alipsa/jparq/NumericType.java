@@ -26,6 +26,12 @@ import se.alipsa.jparq.helper.JdbcTypeMapper;
 public record NumericType(int jdbcType, int precision, int scale) {
 
   /**
+   * Fractional digits a quotient reserves beyond the left operand's declared
+   * scale, following the common division precision increment default.
+   */
+  private static final int DIVISION_SCALE_INCREMENT = 4;
+
+  /**
    * Resolves a numeric JDBC declaration, reserving every digit of integer types.
    *
    * @param type
@@ -117,6 +123,33 @@ public record NumericType(int jdbcType, int precision, int scale) {
         of(Types.DECIMAL, Math.min(precision - scale, other.precision - other.scale) + common.scale, common.scale);
       default -> throw new IllegalArgumentException("Unsupported arithmetic operator: " + operation);
     };
+  }
+
+  /**
+   * Reports the implementation-defined decimal bounds of an exact quotient.
+   * ISO/IEC 9075-2 6.27 SR 1d leaves the precision and scale of division
+   * implementation-defined; this policy reserves the left operand's scale plus
+   * four fractional digits and enough integer digits to hold the largest
+   * representable quotient. Per 6.27 general rule 5 b the quotient value is
+   * computed at these bounds and raises a numeric value out of range exception
+   * when it would lose leading significant digits (#381).
+   *
+   * @param other
+   *          the right operand type
+   * @return the quotient's declared bounds, or null when the common family is
+   *         approximate or an operand's decimal bounds are unknown
+   */
+  public NumericType divisionReport(NumericType other) {
+    NumericType common = common(other);
+    if (common.jdbcType() == Types.DOUBLE || common.jdbcType() == Types.REAL) {
+      return null;
+    }
+    if (jdbcType == Types.DECIMAL && precision == 0 || other.jdbcType() == Types.DECIMAL && other.precision() == 0) {
+      return null;
+    }
+    int quotientScale = scale + DIVISION_SCALE_INCREMENT;
+    int integerDigits = jdbcType == Types.DECIMAL ? precision - scale : jdbcPrecision(jdbcType, precision);
+    return of(Types.DECIMAL, integerDigits + other.scale + quotientScale, quotientScale);
   }
 
   /**

@@ -6,6 +6,7 @@ import static se.alipsa.jparq.engine.SqlExceptions.syntaxFailure;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.MathContext;
+import java.math.RoundingMode;
 import java.sql.Date;
 import java.sql.SQLDataException;
 import java.sql.Time;
@@ -2152,29 +2153,29 @@ public final class AggregateFunctions {
     Map<GroupKey, GroupState> states = new LinkedHashMap<>();
     Predicate<Column> booleanColumn = column -> false;
 
+    Schema inputSchema = null;
     try (RecordReader autoClose = reader) {
       GenericRecord rec = autoClose.read();
-      Schema schema = null;
       ExpressionEvaluator whereEval = null;
       ValueExpressionEvaluator valueEval = null;
 
       while (rec != null) {
-        if (schema == null) {
-          schema = rec.getSchema();
+        if (inputSchema == null) {
+          inputSchema = rec.getSchema();
           if (residual != null) {
-            whereEval = new ExpressionEvaluator(schema, subqueryExecutor, outerQualifiers, qualifierColumnMapping,
+            whereEval = new ExpressionEvaluator(inputSchema, subqueryExecutor, outerQualifiers, qualifierColumnMapping,
                 unqualifiedColumnMapping);
           }
           if (having != null) {
-            booleanColumn = booleanColumnPredicate(schema, qualifierColumnMapping, unqualifiedColumnMapping);
+            booleanColumn = booleanColumnPredicate(inputSchema, qualifierColumnMapping, unqualifiedColumnMapping);
           }
           Map<String, Map<String, String>> inputContext = qualifierColumnMapping == null
               || qualifierColumnMapping.isEmpty()
-                  ? inputRowCorrelationContext(schema, normalizedCorrelationContext)
+                  ? inputRowCorrelationContext(inputSchema, normalizedCorrelationContext)
                   : normalizedCorrelationContext;
           CorrelationMappings mappings = new CorrelationMappings(outerQualifiers, qualifierColumnMapping,
               unqualifiedColumnMapping, inputContext);
-          valueEval = new ValueExpressionEvaluator(schema, subqueryExecutor, mappings, WindowState.empty());
+          valueEval = new ValueExpressionEvaluator(inputSchema, subqueryExecutor, mappings, WindowState.empty());
         }
 
         boolean matches = residual == null || whereEval.eval(residual, rec);
@@ -2229,17 +2230,19 @@ public final class AggregateFunctions {
     Map<String, GroupedExpression> scalarExpressions = new HashMap<>();
     List<AggregatedRow> rows = new ArrayList<>();
     Expression normalizedHaving = ExpressionEvaluator.unwrapParenthesis(having);
+    ScalarExecution execution = new ScalarExecution(subqueryExecutor, outerQualifiers, normalizedCorrelationContext,
+        scalarExpressions, groupedSubqueries);
 
     for (GroupState state : states.values()) {
       List<Operand> aggregateOperands = state.results();
-      List<Object> row = buildRow(plan, state, aggregateOperands, scalarSubqueries, projectionExpressions,
-          scalarExpressions, subqueryExecutor, outerQualifiers, normalizedCorrelationContext, groupedSubqueries);
+      List<Object> row = buildRow(plan, state, aggregateOperands, scalarSubqueries, projectionExpressions, execution,
+          inputSchema);
       boolean include = true;
       if (normalizedHaving != null) {
         HavingEvaluator evaluator = new HavingEvaluator(plan, aggregateOperands,
             buildLabelLookup(plan, row, state.groupValues()), subqueryExecutor, outerQualifiers,
-            normalizedCorrelationContext, booleanColumn, new GroupEvaluation(state.groupValues(), state.groupOperands(),
-                state.groupingSetIndex(), scalarExpressions, Map.of(), state.scalarResults()));
+            normalizedCorrelationContext, booleanColumn, inputSchema, new GroupEvaluation(state.groupValues(),
+                state.groupOperands(), state.groupingSetIndex(), scalarExpressions, Map.of(), state.scalarResults()));
         include = evaluator.eval(normalizedHaving);
       }
       if (include) {
@@ -2256,8 +2259,7 @@ public final class AggregateFunctions {
 
     Map<AggregatedRow, List<Object>> sortKeyValues = Map.of();
     if (orderBy != null && !orderBy.isEmpty()) {
-      sortKeyValues = sortAggregatedRows(rows, plan, orderBy, new ScalarExecution(subqueryExecutor, outerQualifiers,
-          normalizedCorrelationContext, scalarExpressions, groupedSubqueries));
+      sortKeyValues = sortAggregatedRows(rows, plan, orderBy, execution, inputSchema);
     }
 
     List<Integer> columnSqlTypes = new ArrayList<>(plan.resultColumns().size());
@@ -2298,11 +2300,13 @@ public final class AggregateFunctions {
    *          ordering expressions
    * @param execution
    *          scalar execution context
+   * @param inputSchema
+   *          aggregate input schema for quotient policy bounds, or null
    * @return the precomputed sort key values per group, keyed by the same row
    *         instances the caller holds
    */
   private static Map<AggregatedRow, List<Object>> sortAggregatedRows(List<AggregatedRow> rows, AggregatePlan plan,
-      List<OrderKey> orderBy, ScalarExecution execution) {
+      List<OrderKey> orderBy, ScalarExecution execution, Schema inputSchema) {
     Map<String, OrderValueAccessor> accessorByColumn = buildOrderAccessors(plan);
     List<OrderValueAccessor> accessors = new ArrayList<>(orderBy.size());
     Map<String, Integer> groupIndexes = groupIndexLookup(plan.groupExpressions());
@@ -2348,7 +2352,7 @@ public final class AggregateFunctions {
       HavingEvaluator evaluator = needsEvaluator
           ? new HavingEvaluator(plan, row.aggregateOperands(),
               buildLabelLookup(plan, row.rowValues(), row.groupValues()), execution.subqueryExecutor(),
-              execution.outerQualifiers(), execution.correlationContext(), column -> false,
+              execution.outerQualifiers(), execution.correlationContext(), column -> false, inputSchema,
               new GroupEvaluation(row.groupValues(), row.groupOperands(), row.groupingSetIndex(),
                   execution.scalarExpressions(), execution.subqueries(), row.scalarResults()))
           : null;
@@ -2726,24 +2730,16 @@ public final class AggregateFunctions {
    *          scalar evaluators indexed by projection position
    * @param projectionExpressions
    *          parsed scalar projections
-   * @param scalarExpressions
-   *          execution-local scalar compilation cache
-   * @param subqueryExecutor
-   *          nested query executor
-   * @param outerQualifiers
-   *          visible outer qualifiers
-   * @param correlationContext
-   *          outer correlation mappings
-   * @param groupedSubqueries
-   *          validated scalar subqueries within projections or ordering
-   *          expressions
+   * @param execution
+   *          shared scalar execution dependencies
+   * @param inputSchema
+   *          aggregate input schema for quotient policy bounds, or null
    * @return mutable row whose scalar placeholders share one cached value per
    *         group
    */
   private static List<Object> buildRow(AggregatePlan plan, GroupState state, List<Operand> aggregateOperands,
       Map<Integer, GroupedScalarSubquery> scalarSubqueries, Map<Integer, Expression> projectionExpressions,
-      Map<String, GroupedExpression> scalarExpressions, SubqueryExecutor subqueryExecutor, List<String> outerQualifiers,
-      Map<String, Map<String, String>> correlationContext, Map<String, GroupedScalarSubquery> groupedSubqueries) {
+      ScalarExecution execution, Schema inputSchema) {
     List<Object> row = new ArrayList<>(plan.resultColumns().size());
     for (int index = 0; index < plan.resultColumns().size(); index++) {
       ResultColumn column = plan.resultColumns().get(index);
@@ -2762,10 +2758,10 @@ public final class AggregateFunctions {
     }
     if (!projectionExpressions.isEmpty()) {
       Map<String, Object> labels = buildLabelLookup(plan, row, state.groupValues());
-      HavingEvaluator evaluator = new HavingEvaluator(plan, aggregateOperands, labels, subqueryExecutor,
-          outerQualifiers, correlationContext, column -> false,
-          new GroupEvaluation(state.groupValues(), state.groupOperands(), state.groupingSetIndex(), scalarExpressions,
-              groupedSubqueries, state.scalarResults()));
+      HavingEvaluator evaluator = new HavingEvaluator(plan, aggregateOperands, labels, execution.subqueryExecutor(),
+          execution.outerQualifiers(), execution.correlationContext(), column -> false, inputSchema,
+          new GroupEvaluation(state.groupValues(), state.groupOperands(), state.groupingSetIndex(),
+              execution.scalarExpressions(), execution.subqueries(), state.scalarResults()));
       for (int index = 0; index < plan.resultColumns().size(); index++) {
         ResultColumn column = plan.resultColumns().get(index);
         if (column.kind() == ColumnKind.EXPRESSION) {
@@ -3497,7 +3493,7 @@ public final class AggregateFunctions {
   }
 
   /**
-   * Dependencies shared by scalar ORDER BY evaluations.
+   * Dependencies shared by scalar projection and ORDER BY evaluations.
    *
    * @param subqueryExecutor
    *          nested query executor
@@ -3554,10 +3550,12 @@ public final class AggregateFunctions {
     private final Map<String, GroupedExpression> scalarExpressions;
     private final Map<String, GroupedScalarSubquery> groupedSubqueries;
     private final Map<String, SubqueryExecutor.SubqueryResult> subqueryResults = new HashMap<>();
+    private final Schema inputSchema;
 
     HavingEvaluator(AggregatePlan plan, List<Operand> aggregateOperands, Map<String, Object> labelLookup,
         SubqueryExecutor subqueryExecutor, List<String> correlatedQualifiers,
-        Map<String, Map<String, String>> correlationContext, Predicate<Column> booleanColumn, GroupEvaluation group) {
+        Map<String, Map<String, String>> correlationContext, Predicate<Column> booleanColumn, Schema inputSchema,
+        GroupEvaluation group) {
       this.plan = plan;
       this.groupValues = group.groupValues();
       this.groupOperands = group.groupOperands();
@@ -3573,6 +3571,7 @@ public final class AggregateFunctions {
       this.groupingSetIndex = group.groupingSetIndex();
       this.groupIndexLookup = groupIndexLookup(plan.groupExpressions());
       this.booleanColumn = Objects.requireNonNull(booleanColumn, "booleanColumn");
+      this.inputSchema = inputSchema;
     }
 
     boolean eval(Expression expression) {
@@ -3790,17 +3789,123 @@ public final class AggregateFunctions {
 
     /**
      * Evaluates scalar operators through the shared SQL value evaluator. Whole
-     * predicate bindings use the grouped evaluator and preserve UNKNOWN as NULL.
+     * predicate bindings use the grouped evaluator and preserve UNKNOWN as NULL. An
+     * exact aggregate quotient is computed at its declared bounds wherever the
+     * division appears: a top-level division is intercepted directly, and a nested
+     * division binds as a grouped slot whose value resolves through the same
+     * bounded computation, because the grouped evaluation rewrites aggregate
+     * operands into untyped slots that lose their declarations (ISO/IEC 9075-2 6.27
+     * GR 5b, #381).
      *
      * @param expression
      *          scalar expression containing group-dependent operands
      * @return scalar value, possibly null
      */
     private Object scalarValue(Expression expression) {
+      if (expression instanceof BinaryExpression division
+          && NumericExpressionTypes.operation(expression) == Operation.DIV) {
+        NumericType quotient = quotientPolicy(division);
+        if (quotient != null) {
+          return boundedQuotient(division, quotient);
+        }
+      }
       GroupedExpression scalar = scalarExpressions.computeIfAbsent(expression.toString(),
-          text -> new GroupedExpression(expression, operand -> isGroupedPredicate(operand)
-              || isGroupOperand(operand, groupIndexLookup, plan.groupExpressions(), plan.columnBinding())));
+          text -> new GroupedExpression(expression, this::bindsGroupedOperand));
       return scalar.evaluate(operand -> predicateOperand(operand).value(), this::operandSchema);
+    }
+
+    /**
+     * Identifies the operands the grouped evaluator supplies when compiling a
+     * scalar expression: grouped predicates, exact aggregate quotients, and group
+     * or aggregate references. Binding a quotient division as a single slot keeps
+     * its bounded computation intact wherever the division appears (#381).
+     *
+     * @param operand
+     *          operand visited while compiling a grouped expression
+     * @return whether the group evaluator supplies the operand's value
+     */
+    private boolean bindsGroupedOperand(Expression operand) {
+      return isGroupedPredicate(operand) || isQuotientDivision(operand)
+          || isGroupOperand(operand, groupIndexLookup, plan.groupExpressions(), plan.columnBinding());
+    }
+
+    /**
+     * Reports whether an operand is a division whose declared bounds come from the
+     * aggregate quotient policy.
+     *
+     * @param operand
+     *          candidate division expression
+     * @return whether the quotient policy applies
+     */
+    private boolean isQuotientDivision(Expression operand) {
+      return operand instanceof BinaryExpression division && NumericExpressionTypes.operation(division) == Operation.DIV
+          && quotientPolicy(division) != null;
+    }
+
+    /**
+     * Computes an exact quotient at its declared bounds from the group's operand
+     * values (#381).
+     *
+     * @param division
+     *          the division expression
+     * @param quotient
+     *          the quotient's declared bounds
+     * @return the quotient value, possibly null for NULL operands or a zero divisor
+     */
+    private Object boundedQuotient(BinaryExpression division, NumericType quotient) {
+      return calculate(value(division.getLeftExpression()), value(division.getRightExpression()), Operation.DIV,
+          quotient);
+    }
+
+    /**
+     * Reports the declared bounds of an exact aggregate quotient using the group's
+     * source declarations, mirroring the metadata resolution so the reported type
+     * and the computed value agree (#381).
+     *
+     * @param division
+     *          the division expression
+     * @return the quotient's declared bounds, or null when no policy applies
+     */
+    private NumericType quotientPolicy(BinaryExpression division) {
+      NumericType left = declaredOperandType(division.getLeftExpression());
+      NumericType right = declaredOperandType(division.getRightExpression());
+      if (left == null || right == null) {
+        return null;
+      }
+      return NumericExpressionTypes.quotientType(division.getLeftExpression(), left, division.getRightExpression(),
+          right);
+    }
+
+    /**
+     * Resolves an operand's declared numeric type against the group's source
+     * declarations without evaluating it.
+     *
+     * @param operand
+     *          grouped operand expression
+     * @return declared numeric type, or null when unknown
+     */
+    private NumericType declaredOperandType(Expression operand) {
+      return NumericExpressionTypes.resolve(operand,
+          column -> NumericExpressionTypes.numeric(sourceFieldSchema(column)), this::operandSchema);
+    }
+
+    /**
+     * Looks up an input column's declared schema through the plan's input binding,
+     * the same canonical qualifier- and quote-aware resolution that binds the
+     * grouped values, so the quotient's declared bounds cannot disagree with the
+     * values bound to it (#381).
+     *
+     * @param column
+     *          input column reference
+     * @return declared field schema, or null when unknown
+     */
+    private Schema sourceFieldSchema(Column column) {
+      if (inputSchema == null || plan.columnBinding() == null) {
+        return null;
+      }
+      String field = plan.columnBinding().resolve(column);
+      Schema.Field resolved = field == null ? null : inputSchema.getField(field);
+      return resolved == null ? null : resolved.schema();
     }
 
     /**
@@ -4072,7 +4177,9 @@ public final class AggregateFunctions {
    *           (22018), text exceeds the DOUBLE range (22003), BIGINT arithmetic
    *           overflows (22003), double arithmetic on finite operands produces a
    *           non-finite result (22003), a decimal operand exceeds the exact
-   *           digit bound (22003), or decimal arithmetic overflows (22003)
+   *           digit bound (22003), decimal arithmetic overflows (22003), or an
+   *           exact quotient represented at its declared bounds loses leading
+   *           significant digits (22003)
    */
   public static Object calculate(Object leftVal, Object rightVal, Operation op, NumericType resultType) {
     if (leftVal == null || rightVal == null) {
@@ -4132,7 +4239,9 @@ public final class AggregateFunctions {
         case ADD -> leftNum.add(rightNum);
         case SUB -> leftNum.subtract(rightNum);
         case MUL -> leftNum.multiply(rightNum);
-        case DIV -> leftNum.divide(rightNum, MathContext.DECIMAL64);
+        case DIV -> resultType != null && resultType.jdbcType() == Types.DECIMAL && resultType.precision() > 0
+            ? quotientAtDeclaredBounds(leftNum, rightNum, resultType)
+            : leftNum.divide(rightNum, MathContext.DECIMAL64);
         case MOD -> leftNum.remainder(rightNum);
       };
     } catch (ArithmeticException failure) {
@@ -4142,6 +4251,33 @@ public final class AggregateFunctions {
       throw new IllegalArgumentException("DECIMAL arithmetic overflow",
           new SQLDataException("DECIMAL arithmetic overflow", "22003", failure));
     }
+  }
+
+  /**
+   * Computes an exact quotient at its declared bounds. ISO/IEC 9075-2 6.27
+   * general rule 5 b raises a numeric value out of range exception when the
+   * result represented with the precision and scale of the result data type loses
+   * leading significant digits, so the quotient is divided directly to the
+   * declared scale with half-up rounding and a quotient that would lose leading
+   * significant digits is rejected instead of silently dropping them (#381).
+   * Dividing once avoids the double rounding of a precision-limited intermediate,
+   * which can carry a run of nines into the wrong digit; half-up matches the
+   * engine's numeric casts.
+   *
+   * @param left
+   *          the dividend
+   * @param right
+   *          the nonzero divisor
+   * @param result
+   *          the quotient's declared decimal type
+   * @return the quotient at the declared scale
+   */
+  private static BigDecimal quotientAtDeclaredBounds(BigDecimal left, BigDecimal right, NumericType result) {
+    BigDecimal scaled = left.divide(right, result.scale(), RoundingMode.HALF_UP);
+    if (scaled.precision() - scaled.scale() > result.precision() - result.scale()) {
+      throw SqlExceptions.numericRangeFailure("division result exceeds its declared precision");
+    }
+    return scaled;
   }
 
   /**
