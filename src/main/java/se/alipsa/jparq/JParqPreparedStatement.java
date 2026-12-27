@@ -3144,7 +3144,9 @@ public class JParqPreparedStatement implements PreparedStatement {
   }
 
   /**
-   * Loads join inputs under the current execution's cancellation state.
+   * Loads join inputs under the current execution's cancellation state, binding
+   * the ordering keys and enforcing the DISTINCT ORDER BY select-list rule of
+   * 7.13 SR 28 against the joined schema.
    *
    * @param cancellation
    *          shared execution state
@@ -3155,10 +3157,19 @@ public class JParqPreparedStatement implements PreparedStatement {
   private JoinRecordReader buildJoinReader(QueryCancellation cancellation) throws SQLException {
     JoinRecordReader joinReader = buildJoinReader(tableReferences, joinPredicates, cancellation);
     expandJoinQualifiedWildcards(joinReader);
+    // The joined schema is only known at execution, so the DISTINCT ORDER BY
+    // rule is enforced here rather than at prepare time; it applies only when
+    // an ORDER BY key exists on a DISTINCT query (issue #631 tracks
+    // prepare-time checking).
     if (!parsedSelect.orderBy().isEmpty() || !parsedSelect.preOrderBy().isEmpty()) {
       ValueExpressionEvaluator binding = new ValueExpressionEvaluator(joinReader.schema(), null, List.of(),
           joinReader.qualifierColumnMapping(), joinReader.unqualifiedColumnMapping());
       parsedSelect = SqlParser.resolveInputOrdering(parsedSelect, joinReader.schema(), binding::resolveColumnName);
+      if (parsedSelect.distinct()) {
+        SubqueryExecutor scopeResolver = new SubqueryExecutor(stmt.getConn(), null, this::subqueryTableColumns);
+        SqlParser.validateDistinctSortKeys(parsedSelect, joinReader.schema(), binding::resolveColumnName,
+            scopeResolver::scopeColumns);
+      }
     }
     validateJoinOutputColumns(joinReader);
     return joinReader;
@@ -6542,7 +6553,7 @@ public class JParqPreparedStatement implements PreparedStatement {
 
   /**
    * Validates references against the visible input schema independently of
-   * pushdown.
+   * pushdown, and enforces the DISTINCT ORDER BY select-list rule of 7.13 SR 28.
    *
    * @param select
    *          query being planned
@@ -6556,18 +6567,21 @@ public class JParqPreparedStatement implements PreparedStatement {
    *          physical schema resolution configuration, or null
    * @return required input columns
    * @throws SQLException
-   *           if a referenced column is missing
+   *           if a referenced column is missing or a DISTINCT sort key falls
+   *           outside the select list
    */
   private Set<String> validateSelectColumns(SqlParser.Select select, Schema schema,
       AggregateFunctions.AggregatePlan aggregatePlan, Map<Identifier, CteResult> ctes, Configuration configuration)
       throws SQLException {
     validateAmbiguousColumns(select, schema, Map.of());
     ColumnRequirement requirement = requiredColumns(select, aggregatePlan, MaterializedNames.visibleColumns(schema));
-    collectSubqueryDependencies(select, schema, requirement.required(),
-        new SubqueryExecutor(stmt.getConn(), null, table -> subqueryTableColumns(table, ctes, configuration)));
+    SubqueryExecutor executor = new SubqueryExecutor(stmt.getConn(), null,
+        table -> subqueryTableColumns(table, ctes, configuration));
+    collectSubqueryDependencies(select, schema, requirement.required(), executor);
     SqlParser.TableReference baseRef = select.tableReferences().isEmpty() ? null : select.tableReferences().getFirst();
     validateRequiredColumns(schema, requirement.required(), referenceName(baseRef), select.labels(),
         select.columnNames(), requirement.referenced());
+    SqlParser.validateDistinctSortKeys(select, schema, null, executor::scopeColumns);
     return requirement.required();
   }
 

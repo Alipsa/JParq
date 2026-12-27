@@ -829,7 +829,7 @@ public final class QueryProcessor implements AutoCloseable {
       String resolved = ColumnMappingUtil.canonicalOrderColumn(column, key.qualifier(), qualifierColumnMapping,
           unqualifiedColumnMapping);
       canonical.add(new SqlParser.OrderKey(resolved, key.asc(), key.qualifier(), key.nullOrdering(), key.expression(),
-          key.projectionIndex()));
+          key.projectionIndex(), key.source()));
     }
     return List.copyOf(canonical);
   }
