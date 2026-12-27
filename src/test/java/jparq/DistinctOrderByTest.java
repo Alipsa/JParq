@@ -264,6 +264,13 @@ class DistinctOrderByTest {
         "SELECT DISTINCT cyl FROM mtcars m ORDER BY "
             + "(SELECT MAX(m.mpg) FROM mtcars m) + (SELECT MAX(x.mpg) FROM mtcars x WHERE x.gear = m.gear)",
         "must appear in the select list of a DISTINCT query");
+    // A derived table's alias shadows only its own name: a reference qualified
+    // with an enclosing alias that the nested query does not declare stays
+    // correlated.
+    assertRejectedAtPreparation(pushdown,
+        "SELECT DISTINCT cyl FROM mtcars m ORDER BY "
+            + "(SELECT MAX(x.mpg) FROM (SELECT * FROM mtcars) x WHERE x.gear = m.gear)",
+        "must appear in the select list of a DISTINCT query");
     // A nested query without a FROM input resolves its references against the
     // enclosing query, so its key remains correlated to the input table.
     assertRejectedAtPreparation(pushdown, "SELECT DISTINCT cyl FROM mtcars ORDER BY (SELECT MAX(cyl) + 1)",
@@ -275,8 +282,10 @@ class DistinctOrderByTest {
 
   /**
    * Keep nested queries and set function specifications whose references denote
-   * only result columns, or that reference no input column, allowed under
-   * DISTINCT.
+   * only their own or the enclosing query's inputs and result columns, or that
+   * reference no input column, allowed under DISTINCT. A nested query's input
+   * alias shadows an enclosing alias of the same name, so a key qualified with it
+   * references the nested query's own input.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -297,6 +306,20 @@ class DistinctOrderByTest {
       // the reference belongs to the nested query, not the enclosing one.
       assertEquals(3,
           rowCount(connection, "SELECT DISTINCT cyl FROM mtcars ORDER BY (SELECT MAX(mtcars.mpg) FROM mtcars)"));
+      // A derived table's alias shadows the enclosing alias of the same name,
+      // so the qualified reference belongs to the nested query; its constant
+      // key leaves the row order arbitrary.
+      assertEquals(3, rowCount(connection,
+          "SELECT DISTINCT cyl FROM mtcars m ORDER BY (SELECT MAX(m.mpg) FROM (SELECT * FROM mtcars) m)"));
+      // The same shadowing applies to a parenthesized subquery, a VALUES list,
+      // and a table function; the constant first key leaves the second key to
+      // order the rows.
+      assertEquals(List.of(4, 6, 8), columns(connection, "SELECT DISTINCT cyl FROM mtcars m ORDER BY "
+          + "(SELECT MAX(m.cyl) FROM (SELECT cyl FROM mtcars WHERE cyl > 4) m), cyl"));
+      assertEquals(List.of(4, 6, 8), columns(connection,
+          "SELECT DISTINCT cyl FROM mtcars m ORDER BY (SELECT MAX(m.cyl) FROM (VALUES (1),(2)) m(cyl)), cyl"));
+      assertEquals(List.of(4, 6, 8), columns(connection,
+          "SELECT DISTINCT cyl FROM mtcars m ORDER BY (SELECT MAX(m.cyl) FROM UNNEST(ARRAY[1,2]) AS m(cyl)), cyl"));
       // A set function specification the select list exposes as a whole matches
       // a derived column.
       assertEquals(3, rowCount(connection, "SELECT DISTINCT cyl, COUNT(*) FROM mtcars GROUP BY cyl ORDER BY COUNT(*)"));

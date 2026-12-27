@@ -326,8 +326,9 @@ public final class ColumnsUsed {
 
   /**
    * Collects the normalized qualifiers a query's FROM inputs declare. An aliased
-   * table is referenced by its alias alone, an unaliased one by its name; derived
-   * tables and other computed sources declare no qualifier.
+   * table is referenced by its alias alone, an unaliased one by its name; a
+   * derived table, VALUES list, or table function is referenced by its alias
+   * alone, and an inner alias shadows an outer alias of the same name.
    *
    * @param target
    *          the scope's query
@@ -354,8 +355,28 @@ public final class ColumnsUsed {
     if (item instanceof Table table) {
       registerTableQualifier(into, table);
     } else if (item instanceof ParenthesedFromItem group) {
+      registerAliasQualifier(into, group);
       collectFromQualifiers(group.getFromItem(), into);
       collectJoinQualifiers(group.getJoins(), into);
+    } else if (item != null) {
+      registerAliasQualifier(into, item);
+    }
+  }
+
+  /**
+   * Registers a non-table input's alias as a qualifier: a derived table, a
+   * parenthesized VALUES list, or a table function is referenced by its alias
+   * alone, and an inner alias shadows an enclosing alias of the same name.
+   *
+   * @param into
+   *          receiver for the normalized qualifier
+   * @param item
+   *          the input whose alias is registered, not null
+   */
+  private static void registerAliasQualifier(Set<String> into, FromItem item) {
+    Alias alias = item.getAlias();
+    if (alias != null) {
+      registerQualifier(into, alias.getName());
     }
   }
 
@@ -391,6 +412,21 @@ public final class ColumnsUsed {
     String name = alias != null && alias.getName() != null && !alias.getName().isBlank()
         ? alias.getName()
         : table.getName();
+    registerQualifier(into, name);
+  }
+
+  /**
+   * Registers one qualifier name, ignoring blank names.
+   *
+   * @param into
+   *          receiver for the normalized qualifier
+   * @param name
+   *          the raw qualifier name, possibly null
+   */
+  private static void registerQualifier(Set<String> into, String name) {
+    if (name == null || name.isBlank()) {
+      return;
+    }
     String normalized = SqlParser.orderingIdentifier(name);
     if (normalized != null && !normalized.isEmpty()) {
       into.add(normalized);

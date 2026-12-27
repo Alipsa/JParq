@@ -3159,14 +3159,17 @@ public class JParqPreparedStatement implements PreparedStatement {
     expandJoinQualifiedWildcards(joinReader);
     // The joined schema is only known at execution, so the DISTINCT ORDER BY
     // rule is enforced here rather than at prepare time; it applies only when
-    // an ORDER BY key exists (issue #631 tracks prepare-time checking).
+    // an ORDER BY key exists on a DISTINCT query (issue #631 tracks
+    // prepare-time checking).
     if (!parsedSelect.orderBy().isEmpty() || !parsedSelect.preOrderBy().isEmpty()) {
       ValueExpressionEvaluator binding = new ValueExpressionEvaluator(joinReader.schema(), null, List.of(),
           joinReader.qualifierColumnMapping(), joinReader.unqualifiedColumnMapping());
       parsedSelect = SqlParser.resolveInputOrdering(parsedSelect, joinReader.schema(), binding::resolveColumnName);
-      SubqueryExecutor scopeResolver = new SubqueryExecutor(stmt.getConn(), null, this::subqueryTableColumns);
-      SqlParser.validateDistinctSortKeys(parsedSelect, joinReader.schema(), binding::resolveColumnName,
-          scopeResolver::scopeColumns);
+      if (parsedSelect.distinct()) {
+        SubqueryExecutor scopeResolver = new SubqueryExecutor(stmt.getConn(), null, this::subqueryTableColumns);
+        SqlParser.validateDistinctSortKeys(parsedSelect, joinReader.schema(), binding::resolveColumnName,
+            scopeResolver::scopeColumns);
+      }
     }
     validateJoinOutputColumns(joinReader);
     return joinReader;
