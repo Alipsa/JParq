@@ -366,7 +366,7 @@ class ArithmeticResultTypeTest {
             assertEquals(expected.scale(), result.getMetaData().getScale(1), sql);
             assertFalse(result.next(), sql);
           }
-          try (var result = statement.executeQuery("SELECT CAST(x AS VARCHAR(30)) FROM (" + sql + ") v")) {
+          try (var result = statement.executeQuery("SELECT CAST(x AS VARCHAR(60)) FROM (" + sql + ") v")) {
             assertTrue(result.next(), sql);
             assertEquals(expected.toString(), result.getString(1), sql);
           }

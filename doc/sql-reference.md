@@ -810,7 +810,7 @@ JDBC types for arithmetic are derived before rows are read, including through de
 | Whole numbers with `+`, `-`, `*`, `%`, unary sign | `BIGINT` (`Long`); overflow raises `22003` |
 | `REAL` or `DOUBLE` | `DOUBLE` (`Double`), using double arithmetic; finite operands whose result is not finite raise `22003` |
 | Exact decimals | `DECIMAL` (`BigDecimal`); declared bounds reserve carry and product digits |
-| Non-approximate division | Exact quotients report the implementation-defined policy bounds of their operand declarations and are computed at the declared scale, so `7 / 2` returns `3.5000`; approximate quotients use `MathContext.DECIMAL64` |
+| Non-approximate division | Exact quotients report the implementation-defined policy bounds of their operand declarations and are computed at the declared scale, so `7 / 2` returns `3.5000`; quotients with an unbounded or undeclared decimal operand use `MathContext.DECIMAL64` ([#467](https://github.com/Alipsa/JParq/issues/467)) |
 | NULL operand | NULL |
 | Division or remainder by zero | NULL |
 
@@ -820,13 +820,20 @@ JDBC types for arithmetic are derived before rows are read, including through de
 - Whole-number grouping and `DISTINCT` keys compare equal across these Java representations.
 - JDBC precision is 10 for `INTEGER` and 19 for `BIGINT`; literal-specific digit bounds are kept internally for
   decimal arithmetic.
-- Exact division reports the implementation-defined bounds of ISO/IEC 9075-2 6.27 SR 1d: the quotient scale is
-  the left operand's scale plus four fractional digits, and the precision reserves the left operand's integer
-  digits plus the right operand's scale, so `SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)` reports `DECIMAL(33,5)`
-  and `CAST(mpg AS DECIMAL(10,1)) / 3` reports `DECIMAL(14,5)`, with or without rows, including HAVING-eliminated
+- Exact division reports the implementation-defined bounds of ISO/IEC 9075-2 6.27 SR 1d: the quotient scale is the
+  left operand's scale plus the greater of four fractional digits and the divisor's declared digit count plus one,
+  and the precision reserves the left operand's integer digits plus the right operand's scale, so
+  `SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)` reports `DECIMAL(33,5)` and `CAST(mpg AS DECIMAL(10,1)) / 3` reports
+  `DECIMAL(14,5)`, with or without rows, including HAVING-eliminated
   groups and materialization through CTEs, derived tables, and set operations
   ([#381](https://github.com/Alipsa/JParq/issues/381),
-  [#382](https://github.com/Alipsa/JParq/issues/382)). The policy applies at any expression depth — as a whole
+  [#382](https://github.com/Alipsa/JParq/issues/382)). The divisor term keeps a small ratio's significant digits:
+  `2 / 30000` is `0.000067` as `DECIMAL(16,6)`, and `cyl / 100000 > 0` keeps every row. The normalized JDBC capacity
+  of `INTEGER` and `BIGINT` columns and whole-number expressions declares no digits, so integer averages such as
+  `SUM(n) / COUNT(*)` keep the plain increment. The bounds remain implementation-defined, so a single-digit divisor
+  keeps the plain four-digit increment and its quotients round at that scale: `1 / 3` returns `0.3333`, and per-row
+  rounding accumulates in aggregates, so `SUM(cyl / 7)` grouped by `gear` returns `16.0004` where the exact sum is
+  `16`. The policy applies at any expression depth — as a whole
   projection, a `HAVING` or `ORDER BY` operand, a window or scalar-subquery operand, or nested inside a wider
   expression — because the declared type of a division depends on its operands, not on its position.
   Per 6.27 general rule 5 b the quotient value is computed at those bounds: the division is performed directly to

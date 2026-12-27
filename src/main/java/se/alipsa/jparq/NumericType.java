@@ -134,12 +134,17 @@ public record NumericType(int jdbcType, int precision, int scale) {
    * Reports the implementation-defined decimal bounds of an exact quotient.
    * ISO/IEC 9075-2 6.27 SR 1d leaves the precision and scale of division
    * implementation-defined; this policy reserves the left operand's scale plus
-   * four fractional digits and enough integer digits to hold the largest
-   * representable quotient. Every exact division with known operand bounds
-   * receives them, so the declared type is a fixed function of the operand
-   * declarations rather than of the returned rows (#381, #382). Per 6.27 general
-   * rule 5 b the quotient value is computed at these bounds and raises a numeric
-   * value out of range exception when it would lose leading significant digits.
+   * the greater of four fractional digits and the divisor's declared digit count
+   * plus one, and enough integer digits to hold the largest representable
+   * quotient. The divisor term keeps a small ratio's significant digits: a
+   * divisor declaring 100000 reserves seven fractional digits, so 4 / 100000 is
+   * 0.0000400 rather than 0.0000, while the normalized JDBC capacity of a column
+   * or whole-number expression declares no digits and keeps the plain increment.
+   * Every exact division with known operand bounds receives them, so the declared
+   * type is a fixed function of the operand declarations rather than of the
+   * returned rows (#381, #382). Per 6.27 general rule 5 b the quotient value is
+   * computed at these bounds and raises a numeric value out of range exception
+   * when it would lose leading significant digits.
    *
    * @param other
    *          the right operand type
@@ -154,9 +159,28 @@ public record NumericType(int jdbcType, int precision, int scale) {
     if (jdbcType == Types.DECIMAL && precision == 0 || other.jdbcType() == Types.DECIMAL && other.precision() == 0) {
       return null;
     }
-    int quotientScale = scale + DIVISION_SCALE_INCREMENT;
+    int quotientScale = scale + Math.max(DIVISION_SCALE_INCREMENT, divisorDigits(other) + 1);
     int integerDigits = jdbcType == Types.DECIMAL ? precision - scale : jdbcPrecision(jdbcType, precision);
     return of(Types.DECIMAL, integerDigits + other.scale + quotientScale, quotientScale);
+  }
+
+  /**
+   * Reports the digit count a divisor declares for the quotient scale: a decimal
+   * operand's declared precision or an integer literal's digit count. The
+   * normalized JDBC capacity of INTEGER (10) and BIGINT (19) is a convention
+   * carried by columns and whole-number expressions rather than a declaration of
+   * the divisor's digits, so it counts as zero and integer averages keep the
+   * plain increment (#381).
+   *
+   * @param other
+   *          the right operand type
+   * @return the divisor's declared digit count, or zero
+   */
+  private static int divisorDigits(NumericType other) {
+    boolean normalizedCapacity = other.jdbcType == Types.INTEGER || other.jdbcType == Types.BIGINT;
+    return normalizedCapacity && other.precision == jdbcPrecision(other.jdbcType, other.precision)
+        ? 0
+        : other.precision;
   }
 
   /**
