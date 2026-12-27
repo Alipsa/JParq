@@ -25,14 +25,14 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * Verifies that a division with an operand containing an ordinary aggregate
- * call reports the declared quotient policy bounds independently of returned
- * rows, at any expression depth: the declared type of a division depends on its
- * operands, not on where the division sits (ISO/IEC 9075-2 6.27 SR 1d). The
- * quotient values are computed at those bounds so they fit the declared type
- * (6.27 GR 5b, #381). Row-level, window, and nested-query divisions keep their
- * previous value inference, which the tests below pin as the scope boundary
- * (#382, #467).
+ * Verifies that an exact division reports the declared quotient policy bounds
+ * independently of returned rows, at any expression depth: the declared type of
+ * a division depends on its operands, not on where the division sits (ISO/IEC
+ * 9075-2 6.27 SR 1d). The quotient values are computed at those bounds so they
+ * fit the declared type (6.27 GR 5b, #381). Row-level, window, and
+ * scalar-subquery operand divisions receive the same policy (#382); only
+ * unbounded-decimal and approximate operands keep value inference (#467), which
+ * the tests below pin as the scope boundary.
  */
 class AggregateDivisionBoundsTest {
 
@@ -454,9 +454,8 @@ class AggregateDivisionBoundsTest {
   }
 
   /**
-   * Checks that a row-level division keeps value inference instead of the
-   * aggregate quotient policy, with and without rows (#382, #381 review finding
-   * 4).
+   * Checks that a row-level division reports the quotient policy bounds instead
+   * of unknown or value-inferred bounds, with and without rows (#382).
    *
    * @param prepared
    *          whether to use a prepared statement
@@ -467,17 +466,55 @@ class AggregateDivisionBoundsTest {
   @ValueSource(booleans = {
       false, true
   })
-  void rowLevelDivisionKeepsValueInference(boolean prepared) throws SQLException {
+  void rowLevelDivisionReportsDeclaredBounds(boolean prepared) throws SQLException {
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
       try (ResultSet result = query(connection,
           "SELECT CAST(mpg AS DECIMAL(10,1)) / 3 s FROM mtcars GROUP BY mpg ORDER BY mpg LIMIT 1", prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 17, 15);
+        assertDecimalBounds(result.getMetaData(), 1, 14, 5);
         assertTrue(result.next());
-        assertEquals(new BigDecimal("3.466666666666667"), result.getObject(1));
+        assertEquals(new BigDecimal("3.46667"), result.getObject(1));
       }
       try (ResultSet result = query(connection, "SELECT CAST(mpg AS DECIMAL(10,1)) / 3 s FROM mtcars WHERE 1 = 0",
           prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 0, 0);
+        assertDecimalBounds(result.getMetaData(), 1, 14, 5);
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * Checks that a row-level division inside VALUES and a recursive CTE reports
+   * the quotient policy bounds and computes its quotient at that scale (#382).
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void valuesAndRecursiveCteRowDivisionReportDeclaredBounds(boolean prepared) throws SQLException {
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
+      try (ResultSet result = query(connection, "SELECT x / 3 s FROM (VALUES (1), (2)) t(x)", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 14, 4);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("0.3333"), result.getObject(1));
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("0.6667"), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection,
+          "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n / 3 s FROM r ORDER BY s",
+          prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 14, 4);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("0.3333"), result.getObject(1));
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("0.6667"), result.getObject(1));
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("1.0000"), result.getObject(1));
         assertFalse(result.next());
       }
     }
@@ -926,10 +963,10 @@ class AggregateDivisionBoundsTest {
   }
 
   /**
-   * Checks the scope boundary for operands that are not aggregate expressions: a
-   * windowed aggregate and a nested query evaluate per row rather than collapsing
-   * the input like a set function, so their quotients keep value inference (#382,
-   * #381 review finding 1).
+   * Checks the scope boundary for operands without declared exact bounds: a
+   * windowed aggregate and a scalar subquery resolve to their declared operand
+   * types, so their quotients receive the policy bounds like any other exact
+   * division (#382, #381 review finding 1).
    *
    * @param prepared
    *          whether to use a prepared statement
@@ -940,20 +977,20 @@ class AggregateDivisionBoundsTest {
   @ValueSource(booleans = {
       false, true
   })
-  void perRowAggregateOperandQuotientKeepsValueInference(boolean prepared) throws SQLException {
+  void windowAndScalarSubqueryOperandQuotientsReportDeclaredBounds(boolean prepared) throws SQLException {
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection, "SELECT (SUM(CAST(mpg AS DECIMAL(10,1))) OVER () + 1) / 2 s FROM mtcars",
             prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 0, 0);
+      assertDecimalBounds(result.getMetaData(), 1, 34, 5);
       assertTrue(result.next());
-      assertEquals(new BigDecimal("321.95"), result.getObject(1));
+      assertEquals(new BigDecimal("321.95000"), result.getObject(1));
     }
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection,
             "SELECT (SELECT SUM(CAST(mpg AS DECIMAL(10,1))) FROM mtcars) / 2 s FROM mtcars", prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 0, 0);
+      assertDecimalBounds(result.getMetaData(), 1, 33, 5);
       assertTrue(result.next());
-      assertEquals(new BigDecimal("321.45"), result.getObject(1));
+      assertEquals(new BigDecimal("321.45000"), result.getObject(1));
     }
   }
 

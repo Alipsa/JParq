@@ -11,6 +11,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.file.Path;
 import java.sql.DriverManager;
@@ -351,7 +352,10 @@ class JParqNumericGetterTest {
   }
 
   /**
-   * Converts numeric VARCHAR values produced by a correlated LATERAL query.
+   * Converts the numeric values a correlated LATERAL query materializes for an
+   * exact quotient: the quotient declares its policy bounds (#382), so the
+   * LATERAL column keeps its DECIMAL declaration instead of materializing as
+   * VARCHAR text.
    *
    * @param target
    *          the getter's numeric target
@@ -360,7 +364,7 @@ class JParqNumericGetterTest {
    */
   @ParameterizedTest
   @EnumSource(NumericCastTarget.class)
-  void convertsLateralNumericText(NumericCastTarget target) throws SQLException {
+  void convertsLateralNumericValues(NumericCastTarget target) throws SQLException {
     String sql = "SELECT x.v FROM (VALUES (1), (2)) AS a(n) "
         + "CROSS JOIN LATERAL (SELECT a.n / 1 AS v FROM (VALUES (1)) AS seed(z)) x ORDER BY x.v";
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
@@ -368,7 +372,7 @@ class JParqNumericGetterTest {
         var result = statement.executeQuery(sql)) {
       for (int expected = 1; expected <= 2; expected++) {
         assertTrue(result.next());
-        assertInstanceOf(String.class, result.getObject(1));
+        assertInstanceOf(BigDecimal.class, result.getObject(1));
         for (boolean byLabel : List.of(false, true)) {
           assertEquals((double) expected, read(result, target, byLabel).doubleValue());
           assertFalse(result.wasNull());

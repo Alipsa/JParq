@@ -102,8 +102,8 @@ class ArithmeticResultTypeTest {
       check(connection, "-r", Types.DOUBLE, -0.5);
       check(connection, "d / 2", Types.DOUBLE, 0.05);
       check(connection, "n * 1.5", Types.DECIMAL, new BigDecimal("10.5"));
-      check(connection, "7 / 2", Types.DECIMAL, new BigDecimal("3.5"));
-      check(connection, "1 / 3", Types.DECIMAL, new BigDecimal("0.3333333333333333"));
+      check(connection, "7 / 2", Types.DECIMAL, new BigDecimal("3.5000"));
+      check(connection, "1 / 3", Types.DECIMAL, new BigDecimal("0.3333"));
       check(connection, "n / 0", Types.DECIMAL, null);
       check(connection, "n % 0", Types.BIGINT, null);
       check(connection, "NULL + n", Types.BIGINT, null);
@@ -333,8 +333,10 @@ class ArithmeticResultTypeTest {
   }
 
   /**
-   * Preserves DECIMAL64 division text and scale across materialization
-   * boundaries.
+   * Preserves declared-scale division text and scale across materialization
+   * boundaries: every exact quotient is computed at its declared policy scale
+   * (#382), and materialization keeps that scale instead of re-inferring it from
+   * the values.
    *
    * @param pushdown
    *          whether both pushdown settings are enabled
@@ -361,7 +363,7 @@ class ArithmeticResultTypeTest {
             assertTrue(result.next(), sql);
             assertEquals(expected, result.getObject(1), sql);
             assertEquals(expected.toString(), result.getString(1), sql);
-            assertTrue(result.getMetaData().getPrecision(1) <= 38, sql);
+            assertEquals(expected.scale(), result.getMetaData().getScale(1), sql);
             assertFalse(result.next(), sql);
           }
           try (var result = statement.executeQuery("SELECT CAST(x AS VARCHAR(30)) FROM (" + sql + ") v")) {

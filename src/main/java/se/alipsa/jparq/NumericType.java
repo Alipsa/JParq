@@ -99,7 +99,8 @@ public record NumericType(int jdbcType, int precision, int scale) {
    *          the other operand type
    * @param operation
    *          the arithmetic operator
-   * @return the result type, reserving decimal carry and product digits
+   * @return the result type, reserving decimal carry and product digits, or the
+   *         quotient policy bounds of an exact division
    */
   public NumericType arithmetic(NumericType other, Operation operation) {
     NumericType common = common(other);
@@ -110,8 +111,12 @@ public record NumericType(int jdbcType, int precision, int scale) {
       return new NumericType(Types.DECIMAL, 0, 0);
     }
     if (operation == Operation.DIV) {
-      // DECIMAL64 determines each value's scale; infer bounds at materialization.
-      return new NumericType(Types.DECIMAL, 0, 0);
+      // Both operands are exact with known bounds here: the approximate and
+      // unbounded cases returned above. ISO/IEC 9075-2 6.27 SR 1d leaves the
+      // precision and scale of an exact quotient implementation-defined, so
+      // the quotient policy bounds of the operand declarations are the declared
+      // result type, independent of the returned rows (#382).
+      return divisionReport(other);
     }
     if (common.jdbcType != Types.DECIMAL) {
       return of(Types.BIGINT, 0, 0);
@@ -130,9 +135,11 @@ public record NumericType(int jdbcType, int precision, int scale) {
    * ISO/IEC 9075-2 6.27 SR 1d leaves the precision and scale of division
    * implementation-defined; this policy reserves the left operand's scale plus
    * four fractional digits and enough integer digits to hold the largest
-   * representable quotient. Per 6.27 general rule 5 b the quotient value is
-   * computed at these bounds and raises a numeric value out of range exception
-   * when it would lose leading significant digits (#381).
+   * representable quotient. Every exact division with known operand bounds
+   * receives them, so the declared type is a fixed function of the operand
+   * declarations rather than of the returned rows (#381, #382). Per 6.27 general
+   * rule 5 b the quotient value is computed at these bounds and raises a numeric
+   * value out of range exception when it would lose leading significant digits.
    *
    * @param other
    *          the right operand type

@@ -19,12 +19,14 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * Verifies unbounded scalar numeric functions retain their set-operation types.
+ * Verifies scalar numeric functions and exact quotients retain their
+ * set-operation bounds: unbounded functions keep the value-inferred merge and
+ * quotients keep the declared quotient policy bounds (#381, #382).
  */
 class ScalarFunctionSetOperationTest {
 
   /**
-   * Supplies functions whose numeric declarations have no fixed decimal bounds.
+   * Supplies the expressions whose set-operation decimal bounds are checked.
    *
    * @return SQL, expected precision, scale, values, and pushdown setting
    */
@@ -33,7 +35,7 @@ class ScalarFunctionSetOperationTest {
         Arguments.of("SELECT ROUND(mpg, 1) FROM mtcars WHERE cyl = 6 AND gear = 5 UNION ALL SELECT 1", 11, 1,
             List.of("19.7", "1.0")),
         Arguments.of("SELECT ABS(CAST(1.5 AS DOUBLE)) UNION ALL SELECT 1", 11, 1, List.of("1.5", "1.0")),
-        Arguments.of("SELECT COALESCE(NULL, 1 / 4) UNION ALL SELECT 1", 12, 2, List.of("0.25", "1.00")),
+        Arguments.of("SELECT COALESCE(NULL, 1 / 4) UNION ALL SELECT 1", 14, 4, List.of("0.2500", "1.0000")),
         Arguments.of("SELECT ROUND(mpg, 0) FROM mtcars WHERE cyl = 6 INTERSECT SELECT 21", 10, 0, List.of("21")),
         Arguments.of("SELECT ROUND(1.25, 1) UNION ALL SELECT ROUND(2.5, 0)", 2, 1, List.of("1.3", "3.0")),
         Arguments.of("SELECT ROUND(1.25, 1) UNION SELECT 1.3", 2, 1, List.of("1.3")),
@@ -46,12 +48,12 @@ class ScalarFunctionSetOperationTest {
         Arguments.of("SELECT 1 UNION ALL SELECT ROUND(mpg, 1) FROM mtcars WHERE cyl = 99", 10, 0, List.of("1")),
         Arguments.of("SELECT ABS(mpg) FROM mtcars WHERE cyl = 99 UNION ALL SELECT 1", 10, 0, List.of("1")),
         Arguments.of(
-            "SELECT COALESCE(NULL, CAST(mpg AS DECIMAL(5,2)) / 4) FROM mtcars WHERE cyl = 99 UNION ALL SELECT 1", 10, 0,
-            List.of("1")),
+            "SELECT COALESCE(NULL, CAST(mpg AS DECIMAL(5,2)) / 4) FROM mtcars WHERE cyl = 99 UNION ALL SELECT 1", 16, 6,
+            List.of("1.000000")),
         Arguments.of("SELECT ROUND(CAST(NULL AS DECIMAL(5,2)), 1) UNION ALL SELECT 1", 10, 0, Arrays.asList(null, "1")),
         Arguments.of("SELECT ABS(CAST(NULL AS DOUBLE)) UNION ALL SELECT 1", 10, 0, Arrays.asList(null, "1")),
-        Arguments.of("SELECT COALESCE(NULL, CAST(NULL AS DECIMAL(5,2)) / 4) UNION ALL SELECT 1", 10, 0,
-            Arrays.asList(null, "1")),
+        Arguments.of("SELECT COALESCE(NULL, CAST(NULL AS DECIMAL(5,2)) / 4) UNION ALL SELECT 1", 16, 6,
+            Arrays.asList(null, "1.000000")),
         Arguments.of("SELECT ROUND(mpg, 1) FROM mtcars WHERE cyl = 99 UNION ALL SELECT ROUND(NULL, 1)", 1, 0,
             Arrays.asList((String) null)),
         Arguments.of(
