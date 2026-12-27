@@ -3790,9 +3790,12 @@ public final class AggregateFunctions {
     /**
      * Evaluates scalar operators through the shared SQL value evaluator. Whole
      * predicate bindings use the grouped evaluator and preserve UNKNOWN as NULL. An
-     * exact aggregate quotient is computed at its declared bounds instead, because
-     * the grouped evaluation rewrites aggregate operands into untyped slots that
-     * lose their declarations (ISO/IEC 9075-2 6.27 GR 5b, #381).
+     * exact aggregate quotient is computed at its declared bounds wherever the
+     * division appears: a top-level division is intercepted directly, and a nested
+     * division binds as a grouped slot whose value resolves through the same
+     * bounded computation, because the grouped evaluation rewrites aggregate
+     * operands into untyped slots that lose their declarations (ISO/IEC 9075-2 6.27
+     * GR 5b, #381).
      *
      * @param expression
      *          scalar expression containing group-dependent operands
@@ -3803,14 +3806,55 @@ public final class AggregateFunctions {
           && NumericExpressionTypes.operation(expression) == Operation.DIV) {
         NumericType quotient = quotientPolicy(division);
         if (quotient != null) {
-          return calculate(value(division.getLeftExpression()), value(division.getRightExpression()), Operation.DIV,
-              quotient);
+          return boundedQuotient(division, quotient);
         }
       }
       GroupedExpression scalar = scalarExpressions.computeIfAbsent(expression.toString(),
-          text -> new GroupedExpression(expression, operand -> isGroupedPredicate(operand)
-              || isGroupOperand(operand, groupIndexLookup, plan.groupExpressions(), plan.columnBinding())));
+          text -> new GroupedExpression(expression, this::bindsGroupedOperand));
       return scalar.evaluate(operand -> predicateOperand(operand).value(), this::operandSchema);
+    }
+
+    /**
+     * Identifies the operands the grouped evaluator supplies when compiling a
+     * scalar expression: grouped predicates, exact aggregate quotients, and group
+     * or aggregate references. Binding a quotient division as a single slot keeps
+     * its bounded computation intact wherever the division appears (#381).
+     *
+     * @param operand
+     *          operand visited while compiling a grouped expression
+     * @return whether the group evaluator supplies the operand's value
+     */
+    private boolean bindsGroupedOperand(Expression operand) {
+      return isGroupedPredicate(operand) || isQuotientDivision(operand)
+          || isGroupOperand(operand, groupIndexLookup, plan.groupExpressions(), plan.columnBinding());
+    }
+
+    /**
+     * Reports whether an operand is a division whose declared bounds come from the
+     * aggregate quotient policy.
+     *
+     * @param operand
+     *          candidate division expression
+     * @return whether the quotient policy applies
+     */
+    private boolean isQuotientDivision(Expression operand) {
+      return operand instanceof BinaryExpression division && NumericExpressionTypes.operation(division) == Operation.DIV
+          && quotientPolicy(division) != null;
+    }
+
+    /**
+     * Computes an exact quotient at its declared bounds from the group's operand
+     * values (#381).
+     *
+     * @param division
+     *          the division expression
+     * @param quotient
+     *          the quotient's declared bounds
+     * @return the quotient value, possibly null for NULL operands or a zero divisor
+     */
+    private Object boundedQuotient(BinaryExpression division, NumericType quotient) {
+      return calculate(value(division.getLeftExpression()), value(division.getRightExpression()), Operation.DIV,
+          quotient);
     }
 
     /**
@@ -3846,23 +3890,22 @@ public final class AggregateFunctions {
     }
 
     /**
-     * Looks up an input column's declared schema by column name.
+     * Looks up an input column's declared schema through the plan's input binding,
+     * the same canonical qualifier- and quote-aware resolution that binds the
+     * grouped values, so the quotient's declared bounds cannot disagree with the
+     * values bound to it (#381).
      *
      * @param column
      *          input column reference
      * @return declared field schema, or null when unknown
      */
     private Schema sourceFieldSchema(Column column) {
-      if (inputSchema == null) {
+      if (inputSchema == null || plan.columnBinding() == null) {
         return null;
       }
-      String key = Identifier.lookupKey(column.getColumnName());
-      for (Schema.Field field : inputSchema.getFields()) {
-        if (Identifier.lookupKey(field.name()).equals(key)) {
-          return field.schema();
-        }
-      }
-      return null;
+      String field = plan.columnBinding().resolve(column);
+      Schema.Field resolved = field == null ? null : inputSchema.getField(field);
+      return resolved == null ? null : resolved.schema();
     }
 
     /**
@@ -4214,10 +4257,12 @@ public final class AggregateFunctions {
    * Computes an exact quotient at its declared bounds. ISO/IEC 9075-2 6.27
    * general rule 5 b raises a numeric value out of range exception when the
    * result represented with the precision and scale of the result data type loses
-   * leading significant digits, so the quotient is divided with enough digits for
-   * the declaration and rounded half-up to the declared scale (#381). The
-   * rounding mode is implementation-defined; half-up matches the engine's numeric
-   * casts.
+   * leading significant digits, so the quotient is divided directly to the
+   * declared scale with half-up rounding and a quotient that would lose leading
+   * significant digits is rejected instead of silently dropping them (#381).
+   * Dividing once avoids the double rounding of a precision-limited intermediate,
+   * which can carry a run of nines into the wrong digit; half-up matches the
+   * engine's numeric casts.
    *
    * @param left
    *          the dividend
@@ -4228,8 +4273,7 @@ public final class AggregateFunctions {
    * @return the quotient at the declared scale
    */
   private static BigDecimal quotientAtDeclaredBounds(BigDecimal left, BigDecimal right, NumericType result) {
-    BigDecimal quotient = left.divide(right, new MathContext(result.precision(), RoundingMode.HALF_UP));
-    BigDecimal scaled = quotient.setScale(result.scale(), RoundingMode.HALF_UP);
+    BigDecimal scaled = left.divide(right, result.scale(), RoundingMode.HALF_UP);
     if (scaled.precision() - scaled.scale() > result.precision() - result.scale()) {
       throw SqlExceptions.numericRangeFailure("division result exceeds its declared precision");
     }

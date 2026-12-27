@@ -25,12 +25,13 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * Verifies that a top-level division with an ordinary aggregate operand reports
- * the declared quotient policy bounds independently of returned rows, and that
- * the quotient values are computed at those bounds so they fit the declared
- * type (ISO/IEC 9075-2 6.27 GR 5b, #381). Row-level, window and wrapped
- * quotient divisions keep their previous value inference, which the tests below
- * pin as the scope boundary (#382 and the #475 deviation).
+ * Verifies that a division with an ordinary aggregate operand reports the
+ * declared quotient policy bounds independently of returned rows, at any
+ * expression depth: the declared type of a division depends on its operands,
+ * not on where the division sits (ISO/IEC 9075-2 6.27 SR 1d). The quotient
+ * values are computed at those bounds so they fit the declared type (6.27 GR
+ * 5b, #381). Row-level and window divisions keep their previous value
+ * inference, which the tests below pin as the scope boundary (#382 and #467).
  */
 class AggregateDivisionBoundsTest {
 
@@ -508,8 +509,10 @@ class AggregateDivisionBoundsTest {
   /**
    * Checks the known deviation for a quotient whose left operand is a scalar
    * wrapper: ROUND leaves the operand without declared bounds, so the quotient
-   * policy cannot apply and the bounds stay unknown until #475 is fixed. This is
-   * not the #381 policy (#381 review finding 5).
+   * policy cannot apply and the bounds stay unknown. The standard ties ROUND's
+   * result type to its argument, which would declare DECIMAL(29,1) here and make
+   * the quotient DECIMAL(33,5); that fix is tracked in #424, not #381. The
+   * assertion pins the current unknown-bounds declaration until then.
    *
    * @param prepared
    *          whether to use a prepared statement
@@ -551,6 +554,257 @@ class AggregateDivisionBoundsTest {
       assertTrue(result.next());
       assertNotNull(result.getObject(1));
       assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Checks that a quoted column reference resolves to its declared operand type,
+   * so the quotient reports the policy bounds and computes its value at that
+   * scale instead of failing store assignment (#381 review finding 1).
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void quotedColumnQuotientResolvesDeclaredOperand(boolean prepared) throws SQLException {
+    String cte = "WITH a AS (SELECT gear, CAST(mpg AS DECIMAL(10,1)) \"V\" FROM mtcars)";
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
+        ResultSet result = query(connection, cte + " SELECT SUM(a.\"V\") / COUNT(*) s FROM a", prepared)) {
+      assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+      assertTrue(result.next());
+      assertEquals(new BigDecimal("20.09063"), result.getObject(1));
+      assertFalse(result.next());
+    }
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
+        ResultSet result = query(connection, cte + " SELECT SUM(\"V\") / COUNT(*) s FROM a", prepared)) {
+      assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+      assertTrue(result.next());
+      assertEquals(new BigDecimal("20.09063"), result.getObject(1));
+      assertFalse(result.next());
+    }
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
+        ResultSet result = query(connection,
+            cte + " SELECT gear, SUM(\"V\") / COUNT(*) s FROM a GROUP BY gear ORDER BY gear", prepared)) {
+      assertDecimalBounds(result.getMetaData(), 2, 33, 5);
+      assertEquals(GROUPED_QUOTIENTS, values(result, 2));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Checks that a quotient over joined tables resolves each operand through its
+   * qualified reference, so tables sharing a column name with different decimal
+   * types cannot pick the wrong declared bounds (#381 review finding 1).
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void joinQuotientResolvesQualifiedOperandTypes(boolean prepared) throws SQLException {
+    String ctes = "WITH a AS (SELECT gear, CAST(mpg AS DECIMAL(10,1)) v FROM mtcars),"
+        + " b AS (SELECT DISTINCT gear, CAST(gear AS DECIMAL(10,3)) v FROM mtcars)";
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
+        ResultSet result = query(connection, ctes + " SELECT SUM(a.v) / COUNT(*) s FROM a JOIN b ON a.gear = b.gear",
+            prepared)) {
+      assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+      assertTrue(result.next());
+      assertEquals(new BigDecimal("20.09063"), result.getObject(1));
+      assertFalse(result.next());
+    }
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
+        ResultSet result = query(connection, ctes + " SELECT SUM(b.v) / COUNT(*) s FROM b JOIN a ON a.gear = b.gear",
+            prepared)) {
+      assertDecimalBounds(result.getMetaData(), 1, 33, 7);
+      assertTrue(result.next());
+      assertEquals(new BigDecimal("3.6875000"), result.getObject(1));
+      assertFalse(result.next());
+    }
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
+        ResultSet result = query(connection, ctes + " SELECT SUM(a.v) / COUNT(*) s FROM b JOIN a ON a.gear = b.gear",
+            prepared)) {
+      assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+      assertTrue(result.next());
+      assertEquals(new BigDecimal("20.09063"), result.getObject(1));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Checks that the quotient is divided once, directly to the declared scale,
+   * instead of rounding through a precision-limited intermediate, which could
+   * carry a run of nines into the wrong digit: the exact quotient of
+   * 9000000000000000000 / 180000000000000000000001 is
+   * 0.00004999999999999999999999972..., which rounds to 0.0000 at scale 4 (#381
+   * review finding 2).
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void quotientRoundsOnceAtDeclaredScale(boolean prepared) throws SQLException {
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
+        ResultSet result = query(connection, "SELECT MAX(CAST(9000000000000000000 AS BIGINT))"
+            + " / CAST(180000000000000000000001 AS DECIMAL(24,0)) s FROM mtcars", prepared)) {
+      assertDecimalBounds(result.getMetaData(), 1, 23, 4);
+      assertTrue(result.next());
+      assertEquals(new BigDecimal("0.0000"), result.getObject(1));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Checks that an aggregate quotient nested in a wider expression keeps the
+   * policy bounds and the bounded computation wherever it appears: the wrapped
+   * positions report the enclosing expression's declared type but compute the
+   * quotient at the policy scale, matching the plain quotient (ISO/IEC 9075-2
+   * 6.27 SR 1d, #381 review finding 3).
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void wrappedUngroupedQuotientsMatchDeclaredBounds(boolean prepared) throws SQLException {
+    String quotient = "SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)";
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
+        ResultSet result = query(connection, "SELECT " + quotient + " s, (" + quotient + ") + 0 t," + " -(" + quotient
+            + ") u, CAST(" + quotient + " AS DECIMAL(12,6)) c," + " COALESCE(" + quotient + ", 0) d FROM mtcars",
+            prepared)) {
+      assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 2, 34, 5);
+      assertDecimalBounds(result.getMetaData(), 3, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 4, 12, 6);
+      assertDecimalBounds(result.getMetaData(), 5, 33, 5);
+      assertTrue(result.next());
+      assertEquals(new BigDecimal("20.09063"), result.getObject(1));
+      assertEquals(new BigDecimal("20.09063"), result.getObject(2));
+      assertEquals(new BigDecimal("-20.09063"), result.getObject(3));
+      assertEquals(new BigDecimal("20.090630"), result.getObject(4));
+      assertEquals(new BigDecimal("20.09063"), result.getObject(5));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Checks that a grouped wrapped quotient matches the plain quotient: the
+   * grouped evaluator binds the quotient as one slot, so its value keeps the
+   * policy scale inside the wider expression (#381 review finding 3).
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void groupedWrappedQuotientMatchesPlainQuotient(boolean prepared) throws SQLException {
+    String quotient = "SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)";
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
+        ResultSet result = query(connection,
+            "SELECT gear, " + quotient + " s, (" + quotient + ") + 0 t" + " FROM mtcars GROUP BY gear ORDER BY gear",
+            prepared)) {
+      assertDecimalBounds(result.getMetaData(), 2, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 3, 34, 5);
+      List<BigDecimal> plain = new ArrayList<>();
+      List<BigDecimal> wrapped = new ArrayList<>();
+      while (result.next()) {
+        plain.add(assertInstanceOf(BigDecimal.class, result.getObject(2)));
+        wrapped.add(assertInstanceOf(BigDecimal.class, result.getObject(3)));
+      }
+      assertEquals(GROUPED_QUOTIENTS, plain);
+      assertEquals(GROUPED_QUOTIENTS, wrapped);
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Checks that a HAVING predicate over a wrapped quotient filters groups like
+   * the plain quotient: both compare the quotient at the policy scale, so the
+   * same groups survive (#381 review finding 3).
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void havingWrappedQuotientFiltersLikePlainQuotient(boolean prepared) throws SQLException {
+    String quotient = "SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)";
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
+      assertEquals(List.of(3, 4, 5), havingGears(connection, quotient + " > 16.106667", prepared));
+      assertEquals(List.of(3, 4, 5), havingGears(connection, "(" + quotient + ") + 0 > 16.106667", prepared));
+    }
+  }
+
+  /**
+   * Checks that a quotient nested in a JSON constructor keeps the policy scale:
+   * the JSON literal renders the bounded quotient, not the DECIMAL64 division
+   * (#381 review finding 3).
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void jsonArrayQuotientKeepsDeclaredScale(boolean prepared) throws SQLException {
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
+        ResultSet result = query(connection,
+            "SELECT JSON_ARRAY(SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)) s FROM mtcars", prepared)) {
+      assertTrue(result.next());
+      assertEquals("[20.09063]", result.getObject(1));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Runs a grouped HAVING query and returns the surviving gear values in order.
+   *
+   * @param connection
+   *          fixture connection
+   * @param having
+   *          the HAVING predicate
+   * @param prepared
+   *          whether to use a prepared statement
+   * @return the surviving gear values in gear order
+   * @throws SQLException
+   *           if query execution fails
+   */
+  private static List<Integer> havingGears(Connection connection, String having, boolean prepared) throws SQLException {
+    try (ResultSet result = query(connection,
+        "SELECT gear FROM mtcars GROUP BY gear HAVING " + having + " ORDER BY gear", prepared)) {
+      List<Integer> gears = new ArrayList<>();
+      while (result.next()) {
+        gears.add(result.getInt(1));
+      }
+      return gears;
     }
   }
 

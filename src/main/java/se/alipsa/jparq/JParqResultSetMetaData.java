@@ -886,7 +886,7 @@ public class JParqResultSetMetaData extends ResultSetMetaDataAdapter implements 
    */
   NumericType numericExpressionType(Expression expression) {
     CastExpression cast = CastExpressions.asCast(expression, name -> resolveSourceField(new Column(name)) != null);
-    return NumericExpressionTypes.resolveProjection(cast == null ? expression : cast, reference -> {
+    return NumericExpressionTypes.resolve(cast == null ? expression : cast, reference -> {
       Schema.Field field = resolveSourceField(reference);
       return NumericExpressionTypes.numeric(field == null ? null : field.schema());
     }, scalarResultSchemas, scalarNumericTypes);

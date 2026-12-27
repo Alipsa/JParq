@@ -916,9 +916,8 @@ public class JParqPreparedStatement implements PreparedStatement {
       }
       Function<Column, Schema> columns = freshColumnSchemas();
       var executor = declarationExecutor();
-      return NumericExpressionTypes.resolveProjection(first,
-          column -> NumericExpressionTypes.numeric(columns.apply(column)), executor::projectionResultSchema,
-          executor::projectionNumericType);
+      return NumericExpressionTypes.resolve(first, column -> NumericExpressionTypes.numeric(columns.apply(column)),
+          executor::projectionResultSchema, executor::projectionNumericType);
     } catch (IllegalArgumentException incompatible) {
       return null;
     }
@@ -2030,7 +2029,7 @@ public class JParqPreparedStatement implements PreparedStatement {
     }
     NumericType resolved = metadata instanceof JParqResultSetMetaData jparq
         ? jparq.numericExpressionType(projection)
-        : NumericExpressionTypes.resolveProjection(projection, column -> null);
+        : NumericExpressionTypes.resolve(projection, column -> null);
     if (resolved != null) {
       Schema declared = resolved.schema();
       if (declared != null) {
