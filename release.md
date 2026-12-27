@@ -8,11 +8,12 @@
   scale plus four fractional digits and the precision reserves the left operand's integer digits plus the right
   operand's scale, so `SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)` reports `DECIMAL(33,5)` with or without rows,
   including HAVING-eliminated groups and materialization through CTEs, derived tables, and set operations. The
-  policy applies wherever the division appears, including quotients nested inside wider expressions, because the
-  declared type of a division depends on its operands rather than its position. Per
-  6.27 general rule 5 b the quotient value is computed at those bounds: the division is performed directly to the
-  declared scale with half-up rounding, and a quotient that would lose leading
-  significant digits raises `22003` instead of silently dropping them. Row-level division still infers bounds
+  policy applies when either operand of a division contains an ordinary aggregate call, including quotients nested
+  inside wider expressions and operands wrapping aggregates, because the declared type of a division depends on its
+  operands rather than its position; windowed aggregates and aggregates inside nested queries keep value inference.
+  Per 6.27 general rule 5 b the quotient value is computed at those bounds: the division is performed directly to
+  the declared scale with half-up rounding, and a quotient that would lose leading significant digits raises `22003`
+  instead of silently dropping them. Row-level division still infers bounds
   from values (#382), and quotients with unbounded decimal or approximate operands keep the previous inference
   (#467).
 

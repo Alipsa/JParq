@@ -25,6 +25,7 @@ import net.sf.jsqlparser.expression.operators.arithmetic.Multiplication;
 import net.sf.jsqlparser.expression.operators.arithmetic.Subtraction;
 import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
 import net.sf.jsqlparser.schema.Column;
+import net.sf.jsqlparser.statement.select.ParenthesedSelect;
 import net.sf.jsqlparser.statement.select.Select;
 import org.apache.avro.Schema;
 import se.alipsa.jparq.NumericType;
@@ -276,9 +277,9 @@ public final class NumericExpressionTypes {
   /**
    * Reports the declared type of an exact aggregate quotient. ISO/IEC 9075-2 6.27
    * SR 1d leaves division precision and scale implementation-defined; a division
-   * with an ordinary aggregate operand receives the policy bounds at any
-   * expression depth, because the declared type of a division depends on its
-   * operands rather than its position, so row-level, window, and
+   * with an operand containing an ordinary aggregate call receives the policy
+   * bounds at any expression depth, because the declared type of a division
+   * depends on its operands rather than its position, so row-level, window, and
    * unbounded-operand divisions keep their previous inference (#381).
    *
    * @param leftExpression
@@ -296,22 +297,59 @@ public final class NumericExpressionTypes {
     if (leftExpression instanceof AnalyticExpression || rightExpression instanceof AnalyticExpression) {
       return null;
     }
-    if (!isAggregateCall(leftExpression) && !isAggregateCall(rightExpression)) {
+    if (!containsOrdinaryAggregate(leftExpression) && !containsOrdinaryAggregate(rightExpression)) {
       return null;
     }
     return left.divisionReport(right);
   }
 
   /**
-   * Recognizes an ordinary aggregate function call, excluding window forms.
+   * Reports whether an expression contains an ordinary aggregate call at any
+   * depth, excluding window forms: a windowed aggregate such as
+   * {@code SUM(x) OVER ()} computes across rows and keeps value inference, and
+   * functions inside nested queries belong to the nested query's own scope, which
+   * reports its own declared bounds. The declared type of a division depends on
+   * its operands, so a wrapped aggregate operand such as {@code (SUM(x) + 1)} or
+   * an inner quotient receives the policy bounds like a bare aggregate call
+   * (ISO/IEC 9075-2 6.27 SR 1d, #381).
    *
    * @param expression
    *          operand expression, possibly null
-   * @return whether the expression is COUNT, SUM, AVG, MIN, or MAX without OVER
+   * @return whether COUNT, SUM, AVG, MIN, or MAX appears outside OVER and nested
+   *         queries
    */
-  private static boolean isAggregateCall(Expression expression) {
-    return expression instanceof net.sf.jsqlparser.expression.Function function && function.getName() != null
-        && isAggregate(function.getName());
+  private static boolean containsOrdinaryAggregate(Expression expression) {
+    if (expression == null) {
+      return false;
+    }
+    boolean[] found = new boolean[1];
+    expression.accept(new JSqlParserSupport.NamedArgumentVisitor() {
+      @Override
+      public <S> Void visit(net.sf.jsqlparser.expression.Function function, S context) {
+        if (isAggregate(function.getName())) {
+          found[0] = true;
+        }
+        return super.visit(function, context);
+      }
+
+      @Override
+      public <S> Void visit(AnalyticExpression analytic, S context) {
+        // A windowed aggregate computes across rows, so it keeps value inference.
+        return null;
+      }
+
+      @Override
+      public <S> Void visit(Select select, S context) {
+        // Functions inside nested queries belong to the nested query's own scope.
+        return null;
+      }
+
+      @Override
+      public <S> Void visit(ParenthesedSelect select, S context) {
+        return null;
+      }
+    });
+    return found[0];
   }
 
   /**

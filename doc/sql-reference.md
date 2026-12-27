@@ -810,7 +810,7 @@ JDBC types for arithmetic are derived before rows are read, including through de
 | Whole numbers with `+`, `-`, `*`, `%`, unary sign | `BIGINT` (`Long`); overflow raises `22003` |
 | `REAL` or `DOUBLE` | `DOUBLE` (`Double`), using double arithmetic; finite operands whose result is not finite raise `22003` |
 | Exact decimals | `DECIMAL` (`BigDecimal`); declared bounds reserve carry and product digits |
-| Non-approximate division | `MathContext.DECIMAL64`, so `7 / 2` returns `3.5`. Aggregate quotients — wherever the division appears — are computed at their declared policy bounds, independent of returned rows; row-level quotients infer precision and scale from the values at materialization, keeping value scales such as `3.5`. |
+| Non-approximate division | `MathContext.DECIMAL64`, so `7 / 2` returns `3.5`. Quotients whose operands contain an aggregate — wherever the division appears — are computed at their declared policy bounds, independent of returned rows; row-level quotients infer precision and scale from the values at materialization, keeping value scales such as `3.5`. |
 | NULL operand | NULL |
 | Division or remainder by zero | NULL |
 
@@ -824,10 +824,12 @@ JDBC types for arithmetic are derived before rows are read, including through de
   the left operand's scale plus four fractional digits, and the precision reserves the left operand's integer
   digits plus the right operand's scale, so `SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)` reports `DECIMAL(33,5)`
   with or without rows, including HAVING-eliminated groups and materialization through CTEs, derived tables, and
-  set operations ([#381](https://github.com/Alipsa/JParq/issues/381)). The policy applies wherever the division
-  appears — as a whole projection, a `HAVING` or `ORDER BY` operand, or nested inside a wider expression — because
-  the declared type of a division depends on its operands, not on its position. Per 6.27 general rule 5 b the
-  quotient value is computed at those bounds: the division is performed directly to the declared scale with
+  set operations ([#381](https://github.com/Alipsa/JParq/issues/381)). The policy applies when either operand of a
+  division contains an ordinary aggregate call — as a whole projection, a `HAVING` or `ORDER BY` operand, or nested
+  inside a wider expression — because the declared type of a division depends on its operands, not on its position.
+  Windowed aggregates and aggregates inside nested queries do not trigger it: they evaluate per row and keep value
+  inference. Per 6.27 general rule 5 b the quotient value is computed at those bounds: the division is performed
+  directly to the declared scale with
   half-up rounding, and a quotient that would lose leading significant digits raises `22003` instead of silently
   dropping them. Row-level division still infers bounds from values (#382), and a quotient with an
   unbounded decimal or approximate operand keeps the previous inference (#467).
