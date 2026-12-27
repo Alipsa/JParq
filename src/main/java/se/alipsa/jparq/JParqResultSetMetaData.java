@@ -37,7 +37,6 @@ import se.alipsa.jparq.engine.Identifier;
 import se.alipsa.jparq.engine.IntervalExpressionTypes;
 import se.alipsa.jparq.engine.MaterializedNames;
 import se.alipsa.jparq.engine.NumericExpressionTypes;
-import se.alipsa.jparq.engine.Operation;
 import se.alipsa.jparq.engine.ScalarExpressionSchemas;
 import se.alipsa.jparq.engine.SqlExceptions;
 import se.alipsa.jparq.engine.SqlExpressionNormalizer;
@@ -887,7 +886,7 @@ public class JParqResultSetMetaData extends ResultSetMetaDataAdapter implements 
    */
   NumericType numericExpressionType(Expression expression) {
     CastExpression cast = CastExpressions.asCast(expression, name -> resolveSourceField(new Column(name)) != null);
-    return NumericExpressionTypes.resolve(cast == null ? expression : cast, reference -> {
+    return NumericExpressionTypes.resolveProjection(cast == null ? expression : cast, reference -> {
       Schema.Field field = resolveSourceField(reference);
       return NumericExpressionTypes.numeric(field == null ? null : field.schema());
     }, scalarResultSchemas, scalarNumericTypes);
@@ -912,29 +911,6 @@ public class JParqResultSetMetaData extends ResultSetMetaDataAdapter implements 
       return null;
     }
     return numeric;
-  }
-
-  /**
-   * Reports the implementation-defined decimal bounds of an exact quotient
-   * projection whose operands have declared types, so aggregate division metadata
-   * is available independently of returned rows (ISO/IEC 9075-2 6.27 SR 1d,
-   * #381). Quotient values keep the scale DECIMAL64 division computes, so these
-   * bounds are reporting-only.
-   *
-   * @param column
-   *          one-based output column index
-   * @return the quotient's reported decimal bounds, or null when the column is
-   *         not a division of two declared numeric expressions
-   */
-  NumericType divisionReportedType(int column) {
-    Expression expression = unwrap(expressionAtColumn(column));
-    if (!(expression instanceof BinaryExpression binary)
-        || NumericExpressionTypes.operation(expression) != Operation.DIV) {
-      return null;
-    }
-    NumericType left = numericExpressionType(binary.getLeftExpression());
-    NumericType right = numericExpressionType(binary.getRightExpression());
-    return left == null || right == null ? null : left.divisionReport(right);
   }
 
   private String canonicalName(int column) {

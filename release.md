@@ -7,10 +7,12 @@
   Per ISO/IEC 9075-2 6.27 SR 1d the quotient bounds are implementation-defined: the scale is the left operand's
   scale plus four fractional digits and the precision reserves the left operand's integer digits plus the right
   operand's scale, so `SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)` reports `DECIMAL(33,5)` with or without rows,
-  including HAVING-eliminated groups and materialization through CTEs and derived tables. Quotient values keep the
-  scale DECIMAL64 division computes; the reported bounds are advisory and never coerce values. Row-level division
-  still infers bounds from values (#382), and quotients with unbounded decimal or approximate operands keep the
-  previous inference (#467).
+  including HAVING-eliminated groups and materialization through CTEs, derived tables, and set operations. Per
+  6.27 general rule 5 b the quotient value is computed at those bounds: the division uses enough digits for the
+  declared precision and is rounded half-up to the declared scale, and a quotient that would lose leading
+  significant digits raises `22003` instead of silently dropping them. Row-level division still infers bounds
+  from values (#382), and quotients with unbounded decimal or approximate operands keep the previous inference
+  (#467).
 
 - **Behavior change:** Reject comparisons and subtraction between datetime values with different primary
   datetime fields with SQLState `42000` instead of implicitly converting one side. `DATE` paired with `TIME`

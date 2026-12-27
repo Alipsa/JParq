@@ -130,13 +130,14 @@ public record NumericType(int jdbcType, int precision, int scale) {
    * ISO/IEC 9075-2 6.27 SR 1d leaves the precision and scale of division
    * implementation-defined; this policy reserves the left operand's scale plus
    * four fractional digits and enough integer digits to hold the largest
-   * representable quotient. Quotient values keep the scale DECIMAL64 division
-   * computes, so the reported bounds are advisory and never coerce values (#381).
+   * representable quotient. Per 6.27 general rule 5 b the quotient value is
+   * computed at these bounds and raises a numeric value out of range exception
+   * when it would lose leading significant digits (#381).
    *
    * @param other
    *          the right operand type
-   * @return the quotient's reported decimal bounds, or null when the common
-   *         family is approximate or an operand's decimal bounds are unknown
+   * @return the quotient's declared bounds, or null when the common family is
+   *         approximate or an operand's decimal bounds are unknown
    */
   public NumericType divisionReport(NumericType other) {
     NumericType common = common(other);

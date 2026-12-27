@@ -810,7 +810,7 @@ JDBC types for arithmetic are derived before rows are read, including through de
 | Whole numbers with `+`, `-`, `*`, `%`, unary sign | `BIGINT` (`Long`); overflow raises `22003` |
 | `REAL` or `DOUBLE` | `DOUBLE` (`Double`), using double arithmetic; finite operands whose result is not finite raise `22003` |
 | Exact decimals | `DECIMAL` (`BigDecimal`); declared bounds reserve carry and product digits |
-| Non-approximate division | `MathContext.DECIMAL64`, so `7 / 2` returns `3.5`. Aggregate quotients report declared policy bounds independent of returned rows; row-level quotients infer precision and scale from the values at materialization, keeping value scales such as `3.5`. |
+| Non-approximate division | `MathContext.DECIMAL64`, so `7 / 2` returns `3.5`. Aggregate quotients are computed at their declared policy bounds, independent of returned rows; row-level quotients infer precision and scale from the values at materialization, keeping value scales such as `3.5`. |
 | NULL operand | NULL |
 | Division or remainder by zero | NULL |
 
@@ -823,11 +823,12 @@ JDBC types for arithmetic are derived before rows are read, including through de
 - Aggregate division reports the implementation-defined bounds of ISO/IEC 9075-2 6.27 SR 1d: the quotient scale is
   the left operand's scale plus four fractional digits, and the precision reserves the left operand's integer
   digits plus the right operand's scale, so `SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)` reports `DECIMAL(33,5)`
-  with or without rows, including HAVING-eliminated groups and materialization through CTEs and derived tables
-  ([#381](https://github.com/Alipsa/JParq/issues/381)). The bounds are advisory: quotient values keep the scale
-  DECIMAL64 division computes, so they are never coerced to the reported bounds. Row-level division still infers
-  bounds from values (#382), and a quotient with an unbounded decimal or approximate operand keeps the previous
-  inference (#467).
+  with or without rows, including HAVING-eliminated groups and materialization through CTEs, derived tables, and
+  set operations ([#381](https://github.com/Alipsa/JParq/issues/381)). Per 6.27 general rule 5 b the quotient
+  value is computed at those bounds: the division uses enough digits for the declared precision and is rounded
+  half-up to the declared scale, and a quotient that would lose leading significant digits raises `22003` instead
+  of silently dropping them. Row-level division still infers bounds from values (#382), and a quotient with an
+  unbounded decimal or approximate operand keeps the previous inference (#467).
 - Exact decimal arithmetic is bounded at 1000 exact digits (integer plus fractional digits) per operand
   ([#362](https://github.com/Alipsa/JParq/issues/362)), so a single extreme operand cannot rescale into multi-second,
   very large work. The bound covers:

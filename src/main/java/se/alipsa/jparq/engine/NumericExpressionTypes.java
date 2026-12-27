@@ -99,6 +99,57 @@ public final class NumericExpressionTypes {
   }
 
   /**
+   * Resolves a whole projection expression, reporting the implementation-defined
+   * decimal bounds of an exact aggregate quotient (ISO/IEC 9075-2 6.27 SR 1d).
+   * Only a top-level division with an ordinary aggregate operand receives the
+   * policy bounds, so row-level and window divisions keep their previous
+   * inference (#381).
+   *
+   * @param expression
+   *          projected expression to resolve
+   * @param columns
+   *          declared source column types
+   * @param scalarSchemas
+   *          scalar subquery schemas
+   * @param scalarNumbers
+   *          numeric scalar declarations, including unbounded decimals
+   * @return numeric type, or null when unresolved or nonnumeric
+   */
+  public static NumericType resolveProjection(Expression expression, Function<Column, NumericType> columns,
+      Function<Select, Schema> scalarSchemas, Function<Select, NumericType> scalarNumbers) {
+    return resolve(expression, columns, scalarSchemas, scalarNumbers, column -> null, true);
+  }
+
+  /**
+   * Resolves a whole projection expression against scalar subquery schemas.
+   *
+   * @param expression
+   *          projected expression to resolve
+   * @param columns
+   *          declared source column types
+   * @param scalarSchemas
+   *          scalar subquery schemas
+   * @return numeric type, or null when unresolved or nonnumeric
+   */
+  public static NumericType resolveProjection(Expression expression, Function<Column, NumericType> columns,
+      Function<Select, Schema> scalarSchemas) {
+    return resolveProjection(expression, columns, scalarSchemas, select -> numeric(scalarSchemas.apply(select)));
+  }
+
+  /**
+   * Resolves a whole projection expression against declared source columns.
+   *
+   * @param expression
+   *          projected expression to resolve
+   * @param columns
+   *          declared source column types
+   * @return numeric type, or null when unresolved or nonnumeric
+   */
+  public static NumericType resolveProjection(Expression expression, Function<Column, NumericType> columns) {
+    return resolveProjection(expression, columns, select -> null);
+  }
+
+  /**
    * Resolves numeric expressions with full source schemas, including DATE
    * subtraction and column-aware cast-style CONVERT argument ordering.
    *
@@ -117,7 +168,8 @@ public final class NumericExpressionTypes {
   }
 
   /**
-   * Resolves numeric types while retaining datetime source declarations.
+   * Resolves numeric types while retaining datetime source declarations, without
+   * applying the aggregate quotient policy reserved for whole projections.
    *
    * @param expression
    *          expression to resolve
@@ -134,6 +186,30 @@ public final class NumericExpressionTypes {
   private static NumericType resolve(Expression expression, Function<Column, NumericType> columns,
       Function<Select, Schema> scalarSchemas, Function<Select, NumericType> scalarNumbers,
       Function<Column, Schema> columnSchemas) {
+    return resolve(expression, columns, scalarSchemas, scalarNumbers, columnSchemas, false);
+  }
+
+  /**
+   * Resolves numeric types with full source declarations.
+   *
+   * @param expression
+   *          expression to resolve
+   * @param columns
+   *          declared source column types
+   * @param scalarSchemas
+   *          independently scoped scalar subquery schemas
+   * @param scalarNumbers
+   *          numeric scalar declarations, including decimals without fixed bounds
+   * @param columnSchemas
+   *          full source declarations, or an unresolved schema resolver
+   * @param projection
+   *          whether the expression is a whole projection, which reports the
+   *          aggregate quotient policy bounds (#381)
+   * @return numeric type, or null when unresolved or nonnumeric
+   */
+  private static NumericType resolve(Expression expression, Function<Column, NumericType> columns,
+      Function<Select, Schema> scalarSchemas, Function<Select, NumericType> scalarNumbers,
+      Function<Column, Schema> columnSchemas, boolean projection) {
     if (expression instanceof TranscodingFunction) {
       CastExpression cast = CastExpressions.asCast(expression,
           name -> columnSchemas.apply(new Column(name)) != null || columns.apply(new Column(name)) != null);
@@ -250,9 +326,58 @@ public final class NumericExpressionTypes {
       if (right == null && isNull(binary.getRightExpression(), scalarSchemas)) {
         right = left;
       }
-      return left == null || right == null ? null : left.arithmetic(right, operation);
+      if (left == null || right == null) {
+        return null;
+      }
+      if (operation == Operation.DIV && projection) {
+        NumericType quotient = quotientType(binary.getLeftExpression(), left, binary.getRightExpression(), right);
+        if (quotient != null) {
+          return quotient;
+        }
+      }
+      return left.arithmetic(right, operation);
     }
     return null;
+  }
+
+  /**
+   * Reports the declared type of an exact aggregate quotient. ISO/IEC 9075-2 6.27
+   * SR 1d leaves division precision and scale implementation-defined; only a
+   * division with an ordinary aggregate operand receives the policy bounds, so
+   * row-level, window, and unbounded-operand divisions keep their previous
+   * inference (#381).
+   *
+   * @param leftExpression
+   *          the left operand expression
+   * @param left
+   *          the left operand type
+   * @param rightExpression
+   *          the right operand expression
+   * @param right
+   *          the right operand type
+   * @return the quotient's declared bounds, or null when no policy applies
+   */
+  public static NumericType quotientType(Expression leftExpression, NumericType left, Expression rightExpression,
+      NumericType right) {
+    if (leftExpression instanceof AnalyticExpression || rightExpression instanceof AnalyticExpression) {
+      return null;
+    }
+    if (!isAggregateCall(leftExpression) && !isAggregateCall(rightExpression)) {
+      return null;
+    }
+    return left.divisionReport(right);
+  }
+
+  /**
+   * Recognizes an ordinary aggregate function call, excluding window forms.
+   *
+   * @param expression
+   *          operand expression, possibly null
+   * @return whether the expression is COUNT, SUM, AVG, MIN, or MAX without OVER
+   */
+  private static boolean isAggregateCall(Expression expression) {
+    return expression instanceof net.sf.jsqlparser.expression.Function function && function.getName() != null
+        && isAggregate(function.getName());
   }
 
   /**

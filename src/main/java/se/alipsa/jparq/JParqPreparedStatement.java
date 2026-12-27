@@ -916,8 +916,9 @@ public class JParqPreparedStatement implements PreparedStatement {
       }
       Function<Column, Schema> columns = freshColumnSchemas();
       var executor = declarationExecutor();
-      return NumericExpressionTypes.resolve(first, column -> NumericExpressionTypes.numeric(columns.apply(column)),
-          executor::projectionResultSchema, executor::projectionNumericType);
+      return NumericExpressionTypes.resolveProjection(first,
+          column -> NumericExpressionTypes.numeric(columns.apply(column)), executor::projectionResultSchema,
+          executor::projectionNumericType);
     } catch (IllegalArgumentException incompatible) {
       return null;
     }
@@ -1898,14 +1899,7 @@ public class JParqPreparedStatement implements PreparedStatement {
           }
           boolean trustedBounds = projection instanceof Column
               || (projection instanceof CastExpression cast && DecimalCasts.declaredType(cast) != null);
-          // Reported decimal bounds are advisory when the value channel is
-          // unbounded, as for quotient projections (#381): seed the unbounded
-          // sentinel so value inference below establishes the coercion bounds.
-          boolean advisoryBounds = (type == Types.DECIMAL || type == Types.NUMERIC) && schema == null
-              && meta.getPrecision(col) > 0;
-          NumericType numeric = advisoryBounds
-              ? new NumericType(Types.DECIMAL, 0, 0)
-              : NumericType.of(type, meta.getPrecision(col), meta.getScale(col));
+          NumericType numeric = NumericType.of(type, meta.getPrecision(col), meta.getScale(col));
           if (numeric != null) {
             if ((meta.getPrecision(col) == 0 || simpleDeclaration) && schema != null
                 && schema.getLogicalType() instanceof LogicalTypes.Decimal decimal) {
@@ -2036,7 +2030,7 @@ public class JParqPreparedStatement implements PreparedStatement {
     }
     NumericType resolved = metadata instanceof JParqResultSetMetaData jparq
         ? jparq.numericExpressionType(projection)
-        : NumericExpressionTypes.resolve(projection, column -> null);
+        : NumericExpressionTypes.resolveProjection(projection, column -> null);
     if (resolved != null) {
       Schema declared = resolved.schema();
       if (declared != null) {
@@ -5672,9 +5666,8 @@ public class JParqPreparedStatement implements PreparedStatement {
    *          metadata describing the column
    * @param column
    *          one-based column index
-   * @return whether the JDBC type, structured schema, or decimal bounds are
-   *         unknown, or a decimal column carries advisory division bounds without
-   *         a retained value schema (#381)
+   * @return whether the JDBC type, structured schema, or decimal precision is
+   *         unknown
    * @throws SQLException
    *           if column metadata cannot be accessed
    */
@@ -5684,7 +5677,7 @@ public class JParqPreparedStatement implements PreparedStatement {
     return (type == Types.OTHER && !IntervalType.matches(source)
         && (source == null || source.getType() != Schema.Type.NULL))
         || ((type == Types.ARRAY || type == Types.STRUCT) && source == null)
-        || ((type == Types.DECIMAL || type == Types.NUMERIC) && (meta.getPrecision(column) == 0 || source == null));
+        || ((type == Types.DECIMAL || type == Types.NUMERIC) && meta.getPrecision(column) == 0);
   }
 
   /**
