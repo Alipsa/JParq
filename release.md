@@ -2,6 +2,16 @@
 
 ### 1.4.0
 
+- **Behavior change:** Aggregate decimal division now reports declared quotient policy bounds instead of unknown
+  `DECIMAL(0,0)` bounds on empty or filtered inputs, so metadata is available independently of row values (#381).
+  Per ISO/IEC 9075-2 6.27 SR 1d the quotient bounds are implementation-defined: the scale is the left operand's
+  scale plus four fractional digits and the precision reserves the left operand's integer digits plus the right
+  operand's scale, so `SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)` reports `DECIMAL(33,5)` with or without rows,
+  including HAVING-eliminated groups and materialization through CTEs and derived tables. Quotient values keep the
+  scale DECIMAL64 division computes; the reported bounds are advisory and never coerce values. Row-level division
+  still infers bounds from values (#382), and quotients with unbounded decimal or approximate operands keep the
+  previous inference (#467).
+
 - **Behavior change:** Reject comparisons and subtraction between datetime values with different primary
   datetime fields with SQLState `42000` instead of implicitly converting one side. `DATE` paired with `TIME`
   or `TIMESTAMP`, and `TIME` paired with `TIMESTAMP`, now raise `SQLSyntaxErrorException` in either operand

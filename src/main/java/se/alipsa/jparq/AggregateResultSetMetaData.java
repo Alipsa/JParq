@@ -139,7 +139,10 @@ public class AggregateResultSetMetaData extends ResultSetMetaDataAdapter impleme
    * Applies declared output types and numeric bounds, including for empty groups.
    * Unbounded decimal MIN/MAX arguments use their numeric declaration, since
    * unbounded decimals carry no value-schema bounds; bounded declarations take
-   * precedence over bounds inferred from returned rows.
+   * precedence over bounds inferred from returned rows. Unbounded decimal
+   * divisions report their quotient policy bounds, so aggregate division metadata
+   * does not depend on returned rows (#381); quotient values keep their DECIMAL64
+   * scale because those bounds are reporting-only.
    *
    * @param projected
    *          metadata resolved from the source schema and expressions
@@ -157,6 +160,12 @@ public class AggregateResultSetMetaData extends ResultSetMetaDataAdapter impleme
         if (numeric.jdbcType() != Types.DECIMAL || numeric.precision() > 0) {
           precisions[i] = numeric.jdbcPrecision();
           scales[i] = numeric.scale();
+        } else {
+          NumericType quotient = projected.divisionReportedType(column);
+          if (quotient != null) {
+            precisions[i] = quotient.jdbcPrecision();
+            scales[i] = quotient.scale();
+          }
         }
       }
       Schema declaration = projected.columnValueSchema(column);
