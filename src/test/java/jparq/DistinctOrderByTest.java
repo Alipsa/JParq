@@ -28,26 +28,31 @@ import org.junit.jupiter.params.provider.ValueSource;
  * rejected with SQLState 42000 in plain, grouped, derived-table, CTE-body, and
  * set-operation-branch queries alike, while in-range ordinals, output-name
  * keys, expression matches against the select list, and expressions over result
- * columns remain allowed. Keys hiding input columns behind a window
- * specification, a correlated reference inside a nested query, or a set
- * function specification the select list does not expose are rejected as well
- * (7.13 SR 28 b); window keys and nested queries whose references denote only
- * result columns remain allowed. Ungrouped input columns in grouped queries
- * keep their existing 42803 diagnostics.
+ * columns remain allowed. Keys are validated as written: a diagnostic names a
+ * key with the qualifiers it was written with, and an unqualified name that is
+ * not an input column denotes a result column rather than a hidden input
+ * reference. Keys hiding input columns behind a window specification, a
+ * correlated reference inside a nested query, or a set function specification
+ * the select list does not expose are rejected as well (7.13 SR 28 b); nested
+ * queries whose references denote only their own or result columns remain
+ * allowed. Ungrouped input columns in grouped queries keep their existing 42803
+ * diagnostics.
  */
 class DistinctOrderByTest {
 
   private static Path mtcarsDirectory;
+  private static Path acmeDirectory;
 
   /**
-   * Locate the shared mtcars fixture directory once for every test.
+   * Locate the shared fixture directories once for every test.
    *
    * @throws Exception
-   *           if the fixture is missing from the test classpath
+   *           if a fixture is missing from the test classpath
    */
   @BeforeAll
   static void locateFixture() throws Exception {
     mtcarsDirectory = Path.of(DistinctOrderByTest.class.getResource("/mtcars.parquet").toURI()).getParent();
+    acmeDirectory = Path.of(DistinctOrderByTest.class.getResource("/acme").toURI());
   }
 
   /**
@@ -180,8 +185,9 @@ class DistinctOrderByTest {
   }
 
   /**
-   * Keep window-function sort keys whose references denote result columns allowed
-   * under DISTINCT.
+   * Keep expressions over output aliases allowed under DISTINCT: an unqualified
+   * name that is not an input column denotes a result column, so the key
+   * references result columns only.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -192,14 +198,15 @@ class DistinctOrderByTest {
   @ValueSource(booleans = {
       true, false
   })
-  void allowsWindowOrderingKeys(boolean pushdown) throws Exception {
+  void allowsExpressionsOverOutputAliases(boolean pushdown) throws Exception {
     try (Connection connection = connection(pushdown)) {
-      assertEquals(List.of(4, 6, 8),
-          columns(connection, "SELECT DISTINCT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER (ORDER BY cyl)"));
-      // The partitioned key ties across partitions, so only the result set is
-      // deterministic.
-      assertEquals(3, rowCount(connection,
-          "SELECT DISTINCT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER (PARTITION BY cyl ORDER BY cyl)"));
+      assertEquals(List.of(5, 7, 9), columns(connection, "SELECT DISTINCT cyl + 1 AS c FROM mtcars ORDER BY c * 2"));
+      assertEquals(List.of(9, 7, 5), columns(connection, "SELECT DISTINCT cyl + 1 AS c FROM mtcars ORDER BY -c"));
+      assertEquals(32, rowCount(connection, "SELECT DISTINCT UPPER(model) AS u FROM mtcars ORDER BY u || 'x'"));
+      assertEquals(3,
+          rowCount(connection, "SELECT DISTINCT cyl, SUM(mpg) AS s FROM mtcars GROUP BY cyl ORDER BY s * 2"));
+      assertEquals(3,
+          rowCount(connection, "SELECT DISTINCT cyl, COUNT(*) AS n FROM mtcars GROUP BY cyl ORDER BY n + 0"));
     }
   }
 
@@ -223,11 +230,43 @@ class DistinctOrderByTest {
     assertRejectedAtPreparation(pushdown,
         "SELECT DISTINCT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER (ORDER BY gear DESC)",
         "must appear in the select list of a DISTINCT query");
+    // A window specification computes its values across the rows DISTINCT
+    // collapses, so its keys remain references to the input table even when
+    // their partition and order columns denote result columns.
+    assertRejectedAtPreparation(pushdown,
+        "SELECT DISTINCT cyl FROM mtcars ORDER BY COUNT(*) OVER (PARTITION BY cyl), cyl",
+        "must appear in the select list of a DISTINCT query");
+    assertRejectedAtPreparation(pushdown,
+        "SELECT DISTINCT cyl FROM mtcars ORDER BY SUM(cyl) OVER (PARTITION BY cyl) DESC",
+        "must appear in the select list of a DISTINCT query");
+    assertRejectedAtPreparation(pushdown, "SELECT DISTINCT cyl FROM mtcars ORDER BY ROW_NUMBER() OVER (ORDER BY cyl)",
+        "must appear in the select list of a DISTINCT query");
+    assertRejectedAtPreparation(pushdown, "SELECT DISTINCT cyl FROM mtcars ORDER BY SUM(cyl) OVER (ORDER BY cyl)",
+        "must appear in the select list of a DISTINCT query");
+    assertRejectedAtPreparation(pushdown, "SELECT DISTINCT cyl FROM mtcars ORDER BY COUNT(*) OVER ()",
+        "must appear in the select list of a DISTINCT query");
     assertRejectedAtPreparation(pushdown,
         "SELECT DISTINCT cyl FROM mtcars ORDER BY (SELECT MAX(m2.mpg) FROM mtcars m2 WHERE m2.gear = mtcars.gear)",
         "must appear in the select list of a DISTINCT query");
     assertRejectedAtPreparation(pushdown,
         "SELECT DISTINCT cyl FROM mtcars ORDER BY (SELECT MAX(m2.mpg) FROM mtcars m2 WHERE m2.gear = mtcars.gear) DESC",
+        "must appear in the select list of a DISTINCT query");
+    // A nested query whose own scope has been popped leaves the enclosing
+    // query's qualifier as the nearest declaring scope, so the reference stays
+    // correlated to the input table.
+    assertRejectedAtPreparation(pushdown,
+        "SELECT DISTINCT cyl FROM mtcars ORDER BY "
+            + "(SELECT MAX(m2.mpg) FROM mtcars m2 WHERE EXISTS (SELECT 1 FROM mtcars) AND m2.gear = mtcars.gear)",
+        "must appear in the select list of a DISTINCT query");
+    // A reference into a sibling nested query's alias stays correlated: the
+    // sibling's scope no longer declares the qualifier.
+    assertRejectedAtPreparation(pushdown,
+        "SELECT DISTINCT cyl FROM mtcars m ORDER BY "
+            + "(SELECT MAX(m.mpg) FROM mtcars m) + (SELECT MAX(x.mpg) FROM mtcars x WHERE x.gear = m.gear)",
+        "must appear in the select list of a DISTINCT query");
+    // A nested query without a FROM input resolves its references against the
+    // enclosing query, so its key remains correlated to the input table.
+    assertRejectedAtPreparation(pushdown, "SELECT DISTINCT cyl FROM mtcars ORDER BY (SELECT MAX(cyl) + 1)",
         "must appear in the select list of a DISTINCT query");
     assertRejectedAtPreparation(pushdown,
         "SELECT DISTINCT cyl FROM mtcars GROUP BY cyl, gear ORDER BY COUNT(*) DESC, cyl",
@@ -235,8 +274,9 @@ class DistinctOrderByTest {
   }
 
   /**
-   * Keep nested queries and windowed aggregates whose references denote only
-   * result columns, or that reference no input column, allowed under DISTINCT.
+   * Keep nested queries and set function specifications whose references denote
+   * only result columns, or that reference no input column, allowed under
+   * DISTINCT.
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -257,11 +297,6 @@ class DistinctOrderByTest {
       // the reference belongs to the nested query, not the enclosing one.
       assertEquals(3,
           rowCount(connection, "SELECT DISTINCT cyl FROM mtcars ORDER BY (SELECT MAX(mtcars.mpg) FROM mtcars)"));
-      // A windowed aggregate whose references denote result columns is a window
-      // function over result columns.
-      assertEquals(3, rowCount(connection, "SELECT DISTINCT cyl FROM mtcars ORDER BY SUM(cyl) OVER (ORDER BY cyl)"));
-      // COUNT(*) OVER () references no column at all.
-      assertEquals(3, rowCount(connection, "SELECT DISTINCT cyl FROM mtcars ORDER BY COUNT(*) OVER ()"));
       // A set function specification the select list exposes as a whole matches
       // a derived column.
       assertEquals(3, rowCount(connection, "SELECT DISTINCT cyl, COUNT(*) FROM mtcars GROUP BY cyl ORDER BY COUNT(*)"));
@@ -412,6 +447,97 @@ class DistinctOrderByTest {
   }
 
   /**
+   * Keep join keys over result-column aliases and derived-table outputs allowed:
+   * an unqualified name that is not an input column denotes a result column, and
+   * a key qualified with one of the query's own inputs matches an unqualified
+   * select-list expression.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void allowsJoinKeysOverResultColumns(boolean pushdown) throws Exception {
+    try (Connection connection = connection(pushdown)) {
+      assertEquals(List.of(4, 6, 8), columns(connection,
+          "SELECT DISTINCT a.cyl AS c FROM mtcars a JOIN mtcars b ON a.model = b.model ORDER BY c + 1"));
+      assertEquals(List.of(4, 6, 8), columns(connection,
+          "SELECT DISTINCT cyl FROM mtcars a JOIN (SELECT model AS mm FROM mtcars) b ON a.model = b.mm ORDER BY a.cyl"));
+    }
+  }
+
+  /**
+   * Keep the ambiguous-column diagnostic for an unqualified key whose name is
+   * ambiguous across the join inputs: binding reports it before the DISTINCT rule
+   * can classify the reference.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void keepsAmbiguousJoinColumnDiagnostics(boolean pushdown) throws Exception {
+    assertRejectedAtExecutionState(pushdown,
+        "SELECT DISTINCT a.cyl AS x FROM mtcars a JOIN mtcars b ON a.model = b.model ORDER BY cyl + 1", "42702",
+        "Ambiguous column reference: cyl");
+  }
+
+  /**
+   * Keep a qualified result-column key allowed across join inputs, and reject a
+   * nested query correlated to an input column the select list does not expose.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void validatesAcmeJoinOrderingKeys(boolean pushdown) throws Exception {
+    try (Connection connection = acmeConnection(pushdown)) {
+      assertEquals(List.of("Arne", "Karin", "Per", "Sixten", "Tage"), rows(connection,
+          "SELECT DISTINCT first_name FROM employees e JOIN employee_department ed ON e.id = ed.employee ORDER BY e.first_name",
+          5));
+    }
+    assertAcmeRejectedAtExecution(pushdown,
+        "SELECT DISTINCT first_name FROM employees e JOIN employee_department ed "
+            + "ON e.id = ed.employee ORDER BY (SELECT MAX(s.salary) FROM salary s WHERE s.employee = department)",
+        "must appear in the select list of a DISTINCT query");
+  }
+
+  /**
+   * Report a key with the qualifiers it was written with, so the diagnostic
+   * identifies the offending reference as written.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @throws Exception
+   *           if fixture setup or query preparation fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void reportsKeysAsWritten(boolean pushdown) throws Exception {
+    assertRejectedAtPreparation(pushdown, "SELECT DISTINCT cyl FROM mtcars ORDER BY mtcars.gear",
+        "ORDER BY key 'mtcars.gear' must appear in the select list of a DISTINCT query");
+    assertRejectedAtPreparation(pushdown, "SELECT DISTINCT cyl FROM (SELECT cyl, gear FROM mtcars) d ORDER BY d.gear",
+        "ORDER BY key 'd.gear' must appear in the select list of a DISTINCT query");
+    assertRejectedAtPreparation(pushdown, "SELECT DISTINCT m.cyl FROM mtcars m ORDER BY m.cyl + 1",
+        "ORDER BY key 'm.cyl + 1' must appear in the select list of a DISTINCT query");
+  }
+
+  /**
    * Keep plain queries unrestricted: without DISTINCT, ORDER BY may reference any
    * input column.
    *
@@ -509,9 +635,67 @@ class DistinctOrderByTest {
    *           if fixture setup or query execution fails
    */
   private static void assertRejectedAtExecution(boolean pushdown, String sql, String messageFragment) throws Exception {
-    try (Connection connection = connection(pushdown); PreparedStatement statement = connection.prepareStatement(sql)) {
+    assertRejectedAtExecutionState(pushdown, sql, "42000", messageFragment);
+  }
+
+  /**
+   * Assert that a prepared statement fails during execution with the expected
+   * SQLState and diagnostic fragment.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @param sql
+   *          query to prepare and execute
+   * @param state
+   *          expected SQLState
+   * @param messageFragment
+   *          diagnostic fragment that must be reported
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  private static void assertRejectedAtExecutionState(boolean pushdown, String sql, String state, String messageFragment)
+      throws Exception {
+    assertExecutionFailure(() -> connection(pushdown), sql, state, messageFragment);
+  }
+
+  /**
+   * Assert that a statement against the acme fixture fails during execution with
+   * SQLState 42000 and the expected diagnostic fragment.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @param sql
+   *          query to prepare and execute
+   * @param messageFragment
+   *          diagnostic fragment that must be reported
+   * @throws Exception
+   *           if fixture setup or query execution fails
+   */
+  private static void assertAcmeRejectedAtExecution(boolean pushdown, String sql, String messageFragment)
+      throws Exception {
+    assertExecutionFailure(() -> acmeConnection(pushdown), sql, "42000", messageFragment);
+  }
+
+  /**
+   * Assert that a statement opened on a supplied fixture connection fails during
+   * execution with the expected SQLState and diagnostic fragment.
+   *
+   * @param connections
+   *          supplier of the fixture connection
+   * @param sql
+   *          query to prepare and execute
+   * @param state
+   *          expected SQLState
+   * @param messageFragment
+   *          diagnostic fragment that must be reported
+   * @throws Exception
+   *           if the connection, preparation, or execution fails
+   */
+  private static void assertExecutionFailure(ConnectionSupplier connections, String sql, String state,
+      String messageFragment) throws Exception {
+    try (Connection connection = connections.get(); PreparedStatement statement = connection.prepareStatement(sql)) {
       SQLException failure = assertThrowsSyntax(statement::executeQuery);
-      assertEquals("42000", failure.getSQLState(), sql);
+      assertEquals(state, failure.getSQLState(), sql);
       assertTrue(rootMessage(failure).contains(messageFragment),
           "expected '" + messageFragment + "' in: " + rootMessage(failure));
     }
@@ -542,6 +726,20 @@ class DistinctOrderByTest {
   private static Connection connection(boolean pushdown) throws Exception {
     return DriverManager.getConnection(
         "jdbc:jparq:" + mtcarsDirectory + "?predicatePushdown=" + pushdown + "&projectionPushdown=" + pushdown);
+  }
+
+  /**
+   * Open a connection to the acme fixture with the requested pushdown settings.
+   *
+   * @param pushdown
+   *          whether predicate and projection pushdown are enabled
+   * @return an open connection to the fixture directory
+   * @throws Exception
+   *           if the connection cannot be opened
+   */
+  private static Connection acmeConnection(boolean pushdown) throws Exception {
+    return DriverManager.getConnection(
+        "jdbc:jparq:" + acmeDirectory + "?predicatePushdown=" + pushdown + "&projectionPushdown=" + pushdown);
   }
 
   /**
@@ -647,5 +845,20 @@ class DistinctOrderByTest {
      *           if the action fails
      */
     void run() throws SQLException;
+  }
+
+  /**
+   * A supplier of fixture connections that may fail to open.
+   */
+  @FunctionalInterface
+  private interface ConnectionSupplier {
+    /**
+     * Open the fixture connection.
+     *
+     * @return an open connection
+     * @throws Exception
+     *           if the connection cannot be opened
+     */
+    Connection get() throws Exception;
   }
 }

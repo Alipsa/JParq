@@ -1363,6 +1363,46 @@ public final class AggregateFunctions {
   }
 
   /**
+   * Reports whether an expression contains a window specification outside nested
+   * queries. A window function such as {@code SUM(x) OVER ()} computes its values
+   * across the rows a {@code DISTINCT} collapses, so per 7.13 SR 28 d) i) 7) the
+   * references within it remain references to the enclosing input table.
+   * Functions inside subqueries belong to the subquery's own scope and are
+   * outside this check.
+   *
+   * @param expression
+   *          expression to inspect, may be {@code null}
+   * @return true when an {@code OVER} window specification appears outside a
+   *         nested query
+   */
+  public static boolean containsWindowSpecification(Expression expression) {
+    if (expression == null) {
+      return false;
+    }
+    boolean[] found = new boolean[1];
+    expression.accept(new JSqlParserSupport.NamedArgumentVisitor() {
+      @Override
+      public <S> Void visit(AnalyticExpression analytic, S context) {
+        found[0] = true;
+        return null;
+      }
+
+      @Override
+      public <S> Void visit(Select select, S context) {
+        // Window functions inside subqueries are evaluated in the subquery's
+        // scope.
+        return null;
+      }
+
+      @Override
+      public <S> Void visit(ParenthesedSelect select, S context) {
+        return null;
+      }
+    });
+    return found[0];
+  }
+
+  /**
    * Collects the GROUPING() invocations within an expression without entering
    * nested query scopes.
    *

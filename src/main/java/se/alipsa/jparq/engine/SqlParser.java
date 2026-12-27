@@ -187,9 +187,13 @@ public final class SqlParser {
    *          when the ORDER BY references a simple column
    * @param projectionIndex
    *          selected output position, or -1 for an input expression
+   * @param source
+   *          the ORDER BY expression as written, before alias expansion and
+   *          qualifier stripping; used for DISTINCT validation and diagnostics,
+   *          and {@code null} when unavailable
    */
   public record OrderKey(String column, boolean asc, String qualifier, OrderByElement.NullOrdering nullOrdering,
-      Expression expression, int projectionIndex) {
+      Expression expression, int projectionIndex, Expression source) {
     /**
      * Creates an ordering key before its output position is resolved.
      *
@@ -206,7 +210,7 @@ public final class SqlParser {
      */
     public OrderKey(String column, boolean asc, String qualifier, OrderByElement.NullOrdering nullOrdering,
         Expression expression) {
-      this(column, asc, qualifier, nullOrdering, expression, -1);
+      this(column, asc, qualifier, nullOrdering, expression, -1, null);
     }
   }
 
@@ -3549,6 +3553,9 @@ public final class SqlParser {
     if (ob != null) {
       for (OrderByElement element : ob) {
         Expression expression = element.getExpression();
+        // 7.13 SR 28 d) validates the key as written; retain a copy of the
+        // original Column before qualifier stripping mutates it in place.
+        Expression source = expression instanceof Column reference ? copyColumn(reference) : expression;
         if (tableRefs.size() == 1 && expression instanceof Column) {
           stripQualifier(expression, qualifiers(tableRefs));
         }
@@ -3568,7 +3575,7 @@ public final class SqlParser {
           }
         }
         boolean asc = !element.isAscDescPresent() || element.isAsc();
-        orderKeys.add(new OrderKey(column, asc, qualifier, element.getNullOrdering(), evaluation));
+        orderKeys.add(new OrderKey(column, asc, qualifier, element.getNullOrdering(), evaluation, -1, source));
       }
     }
     boolean pendingWildcards = ps.getSelectItems().stream().anyMatch(
@@ -3628,6 +3635,12 @@ public final class SqlParser {
    * mixed wildcard exposes remain allowed. Unknown columns are left to schema
    * binding, which reports them separately.
    *
+   * <p>
+   * Keys are validated as written: alias expansion and qualifier stripping are
+   * binding mechanics that must not change the references a key makes, so an
+   * unqualified name that is not an input column denotes a result column or an
+   * unknown column rather than a hidden input reference.
+   *
    * @param select
    *          the query whose ORDER BY keys are validated
    * @param inputSchema
@@ -3635,12 +3648,17 @@ public final class SqlParser {
    *          schema knowledge
    * @param columnBinding
    *          canonical column resolver for joins, or null for a single input
+   * @param scopeColumns
+   *          resolver returning the normalized names a nested query scope
+   *          declares through its FROM inputs, or null when unknown; used to
+   *          classify correlated references inside nested queries
    * @throws IllegalArgumentException
    *           if a sort key references an input column that the select list does
    *           not expose, with SQLState 42000
    */
   public static void validateDistinctSortKeys(Select select, Schema inputSchema,
-      java.util.function.Function<Column, String> columnBinding) {
+      java.util.function.Function<Column, String> columnBinding,
+      java.util.function.Function<net.sf.jsqlparser.statement.select.Select, Set<String>> scopeColumns) {
     if (select == null || !select.distinct() || inputSchema == null) {
       return;
     }
@@ -3672,7 +3690,7 @@ public final class SqlParser {
     Set<String> violations = new LinkedHashSet<>();
     for (OrderKey key : keys) {
       String violation = distinctSortKeyViolation(key, select.expressions(), inputs, columnBinding,
-          wildcardProjectsAllInputs, wildcardQualifiers, outerQualifiers);
+          wildcardProjectsAllInputs, wildcardQualifiers, outerQualifiers, scopeColumns);
       if (violation != null) {
         violations.add(violation);
       }
@@ -3808,7 +3826,8 @@ public final class SqlParser {
       if (projectionIndex < 0 && evaluation != null && inputs != null) {
         evaluation = resolveOrderingAliases(evaluation, aliases, ambiguous, inputs);
       }
-      resolved.add(new OrderKey(column, key.asc(), qualifier, key.nullOrdering(), evaluation, projectionIndex));
+      resolved.add(
+          new OrderKey(column, key.asc(), qualifier, key.nullOrdering(), evaluation, projectionIndex, key.source()));
     }
     return List.copyOf(resolved);
   }
@@ -4003,12 +4022,19 @@ public final class SqlParser {
    *          the SQL identifier, or null for an absent qualifier
    * @return the identifier's comparison text, or null when absent
    */
-  private static String orderingIdentifier(String name) {
+  static String orderingIdentifier(String name) {
     Identifier identifier = Identifier.of(name);
     return identifier == null ? null : identifier.normalized();
   }
 
-  private static String extractQualifier(Column column) {
+  /**
+   * Returns the written qualifier of a column reference, preferring its alias.
+   *
+   * @param column
+   *          the column reference, may be unqualified
+   * @return the alias or fully qualified table name, or null when unqualified
+   */
+  static String extractQualifier(Column column) {
     Table table = column.getTable();
     if (table == null) {
       return null;
@@ -4017,6 +4043,19 @@ public final class SqlParser {
       return table.getAlias().getName();
     }
     return table.getFullyQualifiedName();
+  }
+
+  /**
+   * Copies a column reference so that later qualifier stripping cannot mutate the
+   * captured source text.
+   *
+   * @param column
+   *          the column reference to copy
+   * @return a copy retaining the qualifier and column name
+   */
+  private static Column copyColumn(Column column) {
+    Table table = column.getTable();
+    return table == null ? new Column(column.getColumnName()) : new Column(table, column.getColumnName());
   }
 
   /**
@@ -4036,21 +4075,27 @@ public final class SqlParser {
    *          normalized qualifiers of qualified wildcard select-list items
    * @param outerQualifiers
    *          normalized table names and aliases of the query's own inputs
+   * @param scopeColumns
+   *          resolver returning the normalized names a nested query scope
+   *          declares through its FROM inputs, or null when unknown
    * @return the offending sort key text, or null when the key is allowed
    */
   private static String distinctSortKeyViolation(OrderKey key, List<Expression> expressions, Set<String> inputs,
       java.util.function.Function<Column, String> columnBinding, boolean wildcardProjectsAllInputs,
-      Set<String> wildcardQualifiers, Set<String> outerQualifiers) {
+      Set<String> wildcardQualifiers, Set<String> outerQualifiers,
+      java.util.function.Function<net.sf.jsqlparser.statement.select.Select, Set<String>> scopeColumns) {
     if (key.projectionIndex() >= 0 || OrderingUtil.isPosition(key.column())) {
       return null;
     }
-    Expression expression = key.expression() != null ? key.expression() : sortKeyColumnReference(key);
+    // Validate the key as written: alias expansion and qualifier stripping are
+    // binding mechanics that must not change the references the key makes.
+    Expression expression = key.source() != null ? key.source() : sortKeyColumnReference(key);
     if (expression == null) {
       return null;
     }
     // 7.13 SR 28 d) i) 6): a key whose expression matches a derived column's
     // value expression as a whole is replaced by that column's name.
-    if (matchesSelectListExpression(expression, expressions, columnBinding)) {
+    if (matchesSelectListExpression(expression, expressions, columnBinding, outerQualifiers)) {
       return null;
     }
     // 7.13 SR 28 b: a sort key shall not contain a set function
@@ -4060,22 +4105,24 @@ public final class SqlParser {
     if (AggregateFunctions.containsSetFunctionSpecification(expression)) {
       return expression.toString();
     }
-    ColumnsUsed.ScopedReferences scoped = ColumnsUsed.referencesAcrossScopes(expression);
-    Set<String> nestedQualifiers = new LinkedHashSet<>();
-    for (String qualifier : scoped.nestedQualifiers()) {
-      addNormalizedQualifier(nestedQualifiers, qualifier);
+    // A window specification the select list does not expose as a whole
+    // computes its values from the rows DISTINCT collapses, so per
+    // 7.13 SR 28 d) i) 7) its references remain references to the input
+    // table.
+    if (AggregateFunctions.containsWindowSpecification(expression)) {
+      return expression.toString();
     }
-    for (ColumnsUsed.ScopedColumnReference reference : scoped.references()) {
+    List<ColumnsUsed.ScopedColumnReference> scoped = ColumnsUsed.referencesAcrossScopes(expression, inputs,
+        outerQualifiers, scopeColumns);
+    for (ColumnsUsed.ScopedColumnReference reference : scoped) {
       Column column = reference.column();
       String qualifier = orderingIdentifier(extractQualifier(column));
       if (reference.nested()) {
         // 7.13 SR 28 d) i) 7): a correlated reference inside a nested query
         // remains a reference to the enclosing query's table expression;
-        // references the nested query owns are its own.
-        if (qualifier == null || nestedQualifiers.contains(qualifier) || !outerQualifiers.contains(qualifier)) {
-          continue;
-        }
-        if (ColumnMappingUtil.containsEquivalentKey(inputs, Identifier.lookupKey(column.getColumnName()))) {
+        // references the nested query or its ancestors own are their own.
+        if (reference.resolution() == ColumnsUsed.Resolution.CORRELATED
+            && ColumnMappingUtil.containsEquivalentKey(inputs, Identifier.lookupKey(column.getColumnName()))) {
           return expression.toString();
         }
         continue;
@@ -4086,23 +4133,29 @@ public final class SqlParser {
         // schema binding.
         continue;
       }
-      if (qualifier == null && !wildcardQualifiers.isEmpty()) {
-        // An unqualified reference next to a qualified wildcard is ambiguous
-        // about input membership.
-        continue;
-      }
       if (qualifier == null) {
-        if (matchesSelectListExpression(column, expressions, columnBinding)) {
+        if (!wildcardQualifiers.isEmpty()) {
+          // An unqualified reference next to a qualified wildcard is ambiguous
+          // about input membership.
           continue;
         }
+        if (!ColumnMappingUtil.containsEquivalentKey(inputs, Identifier.lookupKey(column.getColumnName()))) {
+          // Not an input column: the name denotes a result column or an
+          // unknown column, so it is not a reference to the input table.
+          continue;
+        }
+        // 7.13 SR 28 d) i) 6): an unqualified reference that denotes an input
+        // column matches the select list only as its own expression.
+        if (matchesSelectListExpression(column, expressions, columnBinding, outerQualifiers)) {
+          continue;
+        }
+        return expression.toString();
       } else if (wildcardQualifiers.contains(qualifier)) {
         // The reference belongs to a qualified wildcard projection.
         continue;
-      }
-      // 7.13 SR 28 d) i) 6) replaces a sort key only as a whole: a qualified
-      // reference inside a larger key, and an unqualified reference that does
-      // not denote a result column, remain references to the input table.
-      if (ColumnMappingUtil.containsEquivalentKey(inputs, Identifier.lookupKey(column.getColumnName()))) {
+      } else if (ColumnMappingUtil.containsEquivalentKey(inputs, Identifier.lookupKey(column.getColumnName()))) {
+        // 7.13 SR 28 d) i) 6) replaces a sort key only as a whole: a qualified
+        // reference inside a larger key remains a reference to the input table.
         return expression.toString();
       }
     }
@@ -4113,7 +4166,10 @@ public final class SqlParser {
    * Tests whether an ordering expression denotes one of the select list
    * expressions. Qualified column references compare qualifiers as well as bound
    * names, so same-named columns of different join inputs stay distinct even when
-   * the resolver maps them to one canonical field.
+   * the resolver maps them to one canonical field. A key written with an explicit
+   * qualifier matches an unqualified select-list expression when that qualifier
+   * names one of the query's own inputs, and a join key with an unqualified side
+   * matches when the bound names agree.
    *
    * @param expression
    *          the ordering expression or column reference
@@ -4121,25 +4177,80 @@ public final class SqlParser {
    *          select list expressions
    * @param columnBinding
    *          canonical column resolver for joins, or null for a single input
+   * @param outerQualifiers
+   *          normalized table names and aliases of the query's own inputs
    * @return true when the select list exposes the same expression
    */
   private static boolean matchesSelectListExpression(Expression expression, List<Expression> expressions,
-      java.util.function.Function<Column, String> columnBinding) {
+      java.util.function.Function<Column, String> columnBinding, Set<String> outerQualifiers) {
     for (Expression selected : expressions) {
       if (selected == null) {
         continue;
       }
+      if (columnBinding == null && expression instanceof Column keyColumn
+          && selected instanceof Column selectedColumn) {
+        if (!Objects.equals(orderingIdentifier(keyColumn.getColumnName()),
+            orderingIdentifier(selectedColumn.getColumnName()))) {
+          continue;
+        }
+        if (!sameWrittenQualifier(keyColumn, selectedColumn, outerQualifiers)) {
+          continue;
+        }
+        return true;
+      }
       if (!sameOrderingExpression(expression, selected, columnBinding)) {
         continue;
       }
-      if (expression instanceof Column keyColumn && selected instanceof Column selectedColumn
-          && !Objects.equals(orderingIdentifier(extractQualifier(keyColumn)),
-              orderingIdentifier(extractQualifier(selectedColumn)))) {
+      if (columnBinding != null && expression instanceof Column keyColumn && selected instanceof Column selectedColumn
+          && !sameBoundQualifier(keyColumn, selectedColumn)) {
         continue;
       }
       return true;
     }
     return false;
+  }
+
+  /**
+   * Compares the qualifiers written on a single-input key and select-list
+   * expression. Equal qualifiers match; with exactly one side qualified, the key
+   * matches only when the qualifier names one of the query's own inputs.
+   *
+   * @param keyColumn
+   *          the key's column reference
+   * @param selectedColumn
+   *          the select-list expression's column reference
+   * @param outerQualifiers
+   *          normalized table names and aliases of the query's own inputs
+   * @return true when the written qualifiers are compatible
+   */
+  private static boolean sameWrittenQualifier(Column keyColumn, Column selectedColumn, Set<String> outerQualifiers) {
+    String keyQualifier = orderingIdentifier(extractQualifier(keyColumn));
+    String selectedQualifier = orderingIdentifier(extractQualifier(selectedColumn));
+    if (Objects.equals(keyQualifier, selectedQualifier)) {
+      return true;
+    }
+    if (keyQualifier == null) {
+      return outerQualifiers.contains(selectedQualifier);
+    }
+    return selectedQualifier == null && outerQualifiers.contains(keyQualifier);
+  }
+
+  /**
+   * Compares the qualifiers of a join key and select-list expression after the
+   * resolver bound both names. Bound names already distinguish the join inputs,
+   * so a mismatch matters only when both sides are qualified, keeping same-named
+   * columns of different inputs distinct.
+   *
+   * @param keyColumn
+   *          the key's column reference
+   * @param selectedColumn
+   *          the select-list expression's column reference
+   * @return true when the qualifiers are compatible
+   */
+  private static boolean sameBoundQualifier(Column keyColumn, Column selectedColumn) {
+    String keyQualifier = orderingIdentifier(extractQualifier(keyColumn));
+    String selectedQualifier = orderingIdentifier(extractQualifier(selectedColumn));
+    return keyQualifier == null || selectedQualifier == null || Objects.equals(keyQualifier, selectedQualifier);
   }
 
   /**

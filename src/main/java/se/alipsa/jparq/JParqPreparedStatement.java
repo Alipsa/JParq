@@ -3157,11 +3157,16 @@ public class JParqPreparedStatement implements PreparedStatement {
   private JoinRecordReader buildJoinReader(QueryCancellation cancellation) throws SQLException {
     JoinRecordReader joinReader = buildJoinReader(tableReferences, joinPredicates, cancellation);
     expandJoinQualifiedWildcards(joinReader);
+    // The joined schema is only known at execution, so the DISTINCT ORDER BY
+    // rule is enforced here rather than at prepare time; it applies only when
+    // an ORDER BY key exists (issue #631 tracks prepare-time checking).
     if (!parsedSelect.orderBy().isEmpty() || !parsedSelect.preOrderBy().isEmpty()) {
       ValueExpressionEvaluator binding = new ValueExpressionEvaluator(joinReader.schema(), null, List.of(),
           joinReader.qualifierColumnMapping(), joinReader.unqualifiedColumnMapping());
       parsedSelect = SqlParser.resolveInputOrdering(parsedSelect, joinReader.schema(), binding::resolveColumnName);
-      SqlParser.validateDistinctSortKeys(parsedSelect, joinReader.schema(), binding::resolveColumnName);
+      SubqueryExecutor scopeResolver = new SubqueryExecutor(stmt.getConn(), null, this::subqueryTableColumns);
+      SqlParser.validateDistinctSortKeys(parsedSelect, joinReader.schema(), binding::resolveColumnName,
+          scopeResolver::scopeColumns);
     }
     validateJoinOutputColumns(joinReader);
     return joinReader;
@@ -6567,12 +6572,13 @@ public class JParqPreparedStatement implements PreparedStatement {
       throws SQLException {
     validateAmbiguousColumns(select, schema, Map.of());
     ColumnRequirement requirement = requiredColumns(select, aggregatePlan, MaterializedNames.visibleColumns(schema));
-    collectSubqueryDependencies(select, schema, requirement.required(),
-        new SubqueryExecutor(stmt.getConn(), null, table -> subqueryTableColumns(table, ctes, configuration)));
+    SubqueryExecutor executor = new SubqueryExecutor(stmt.getConn(), null,
+        table -> subqueryTableColumns(table, ctes, configuration));
+    collectSubqueryDependencies(select, schema, requirement.required(), executor);
     SqlParser.TableReference baseRef = select.tableReferences().isEmpty() ? null : select.tableReferences().getFirst();
     validateRequiredColumns(schema, requirement.required(), referenceName(baseRef), select.labels(),
         select.columnNames(), requirement.referenced());
-    SqlParser.validateDistinctSortKeys(select, schema, null);
+    SqlParser.validateDistinctSortKeys(select, schema, null, executor::scopeColumns);
     return requirement.required();
   }
 

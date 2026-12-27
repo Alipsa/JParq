@@ -439,6 +439,19 @@ public final class SubqueryExecutor implements AutoCloseable {
   }
 
   /**
+   * Resolves the columns a nested query scope declares through its FROM inputs,
+   * so callers can classify references that cross query scope boundaries.
+   *
+   * @param select
+   *          nested query, possibly wrapped in parentheses
+   * @return normalized names declared by its FROM inputs, or null when unknown
+   */
+  public Set<String> scopeColumns(Select select) {
+    Select target = select instanceof ParenthesedSelect nested ? nested.getSelect() : select;
+    return target instanceof PlainSelect plain ? localColumns(plain) : null;
+  }
+
+  /**
    * Combines input names while retaining uncertainty from any join operand.
    *
    * @param first
