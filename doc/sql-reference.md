@@ -117,8 +117,10 @@ A `FETCH ... PERCENT` parameter accepts any non-negative numeric value, fraction
 ceiling formula above rounds it. PERCENT literals take the value of their literal type: an
 approximate numeric literal (text with an exponent) takes its approximate value, so a magnitude
 that underflows `DOUBLE`, such as `1e-400`, is the rounded zero (ISO/IEC 9075-2 5.3 GR 5) and
-behaves exactly like `0e0`, retaining no rows; an exact literal without an exponent parses exactly,
-so a decimal with hundreds of leading fractional zeros keeps its tiny nonzero value. A magnitude
+behaves like `0e0` (currently no rows instead of `2201W`,
+[#757](https://github.com/Alipsa/JParq/issues/757)); an exact literal without an exponent parses
+exactly, so a decimal with hundreds of leading fractional zeros keeps its tiny nonzero value. A
+magnitude
 that overflows `DOUBLE`, such as `1e400`, is an approximate numeric literal whose value violates the
 approximate range (ISO/IEC 9075-2 5.3 SR 23, NOTE 111) and is rejected as a syntax error (`42000`)
 at prepare time before this path sees it. Values outside (0, 100] clamp to the engine bounds without

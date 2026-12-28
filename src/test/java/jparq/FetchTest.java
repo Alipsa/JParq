@@ -255,13 +255,16 @@ public class FetchTest {
   /**
    * Verifies each PERCENT literal form takes its standard value: an approximate
    * numeric literal (text with an exponent) takes its approximate value, so a
-   * magnitude that underflows DOUBLE behaves exactly like zero and retains no
-   * rows (5.3 GR 5; 7.13 GR 7 b ii gives CEILING(0 * 32 / 100) = 0), while an
-   * exact decimal without an exponent with more than 324 leading fractional zeros
-   * keeps its exact nonzero value and retains a single row; a zero of any scale
-   * retains no rows. A magnitude that overflows DOUBLE never reaches this path:
-   * the approximate numeric literal is rejected as a syntax error at prepare time
-   * (5.3 SR 23, NOTE 111), covered by
+   * magnitude that underflows DOUBLE is the rounded zero of 5.3 GR 5 and gives
+   * FFRC = CEILING(0 * 32 / 100) = 0 (7.13 GR 7 b ii) exactly like a zero of any
+   * scale, while an exact decimal without an exponent with more than 324 leading
+   * fractional zeros keeps its exact nonzero value and retains a single row. The
+   * zero row count yields an empty result per the engine convention; the 7.13 GR
+   * 7 c data exception for a computed count below one is tracked engine-wide in
+   * [#757](https://github.com/Alipsa/JParq/issues/757), so flip these zero-count
+   * assertions to 2201W when it is fixed. A magnitude that overflows DOUBLE never
+   * reaches this path: the approximate numeric literal is rejected as a syntax
+   * error at prepare time (5.3 SR 23, NOTE 111), covered by
    * {@link #fetchPercentOverflowingLiteralRejected()}.
    *
    * @throws SQLException
@@ -300,10 +303,14 @@ public class FetchTest {
 
   /**
    * Verifies the classification of negative PERCENT literals: -1e-400 has the
-   * rounded zero value of 5.3 GR 5, the negated zero is not negative (7.13 GR 7
-   * c), and no rows are retained just as for -0e0, while a negative approximate
-   * value with a representable magnitude and a negative integer literal remain
-   * classified as 2201W.
+   * rounded zero value of 5.3 GR 5, the engine's non-negative check does not see
+   * a negative value, and the zero row count yields an empty result just as for
+   * -0e0 (the 7.13 GR 7 c data exception for a computed count below one is
+   * tracked engine-wide in [#757](https://github.com/Alipsa/JParq/issues/757)),
+   * while a negative approximate value with a representable magnitude and a
+   * negative integer literal are classified as 2201W; the standard reaches the
+   * same state for those because the CEILING of a negative percentage is below
+   * one (7.13 GR 7 b ii, GR 7 c).
    *
    * @throws SQLException
    *           if the query fails
