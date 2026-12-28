@@ -845,7 +845,8 @@ JDBC types for arithmetic are derived before rows are read, including through de
   the declared scale with half-up rounding, and a quotient that would lose leading significant digits raises
   `22003` instead of silently dropping them. A quotient with an unbounded decimal operand keeps the previous
   inference (#467), and so does a division with an approximate numeric literal such as `3.5e0` on either side;
-  typing the literal itself is #607.
+  typing the literal itself is #607. A division inside a `VALUES` row constructor keeps the constructor's
+  value-based column inference, so the declared quotient bounds do not survive that channel (#559).
 - Exact decimal arithmetic is bounded at 1000 exact digits (integer plus fractional digits) per operand
   ([#362](https://github.com/Alipsa/JParq/issues/362)), so a single extreme operand cannot rescale into multi-second,
   very large work. The bound covers:

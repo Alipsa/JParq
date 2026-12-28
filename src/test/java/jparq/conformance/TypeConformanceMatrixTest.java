@@ -424,12 +424,15 @@ class TypeConformanceMatrixTest {
 
   /**
    * Reports the policy bounds of the row-level quotient {@code {x} / 3} for an
-   * operand. The quotient policy reserves the left operand's scale plus four
-   * fractional digits and enough integer digits to hold the largest representable
-   * quotient: an exact integer operand declares its JDBC precision, so SMALLINT,
-   * INTEGER, and BIGINT operands report DECIMAL(9,4), DECIMAL(14,4), and
-   * DECIMAL(23,4), and a DECIMAL(5,2) operand reports DECIMAL(9,6). An
-   * approximate operand stays approximate, where no exact policy applies.
+   * operand. The quotient policy reserves the left operand's scale plus the
+   * greater of four fractional digits and the divisor's digit count plus one, and
+   * enough integer digits to hold the largest representable quotient; the
+   * single-digit divisor 3 reserves the plain four digits, the documented
+   * rounding boundary of the policy. An exact integer operand declares its JDBC
+   * precision, so SMALLINT, INTEGER, and BIGINT operands report DECIMAL(9,4),
+   * DECIMAL(14,4), and DECIMAL(23,4), and a DECIMAL(5,2) operand reports
+   * DECIMAL(9,6). An approximate operand stays approximate, where no exact policy
+   * applies.
    *
    * @param operand
    *          the operand
