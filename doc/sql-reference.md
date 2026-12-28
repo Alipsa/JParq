@@ -817,7 +817,10 @@ JDBC types for arithmetic are derived before rows are read, including through de
 - Integer literals that fit `INTEGER` return `Integer`; larger literals use `Long` or exact decimals. Decimal
   literals such as `1.5` are exact numeric literals (ISO/IEC 9075-2 5.3 SR 22); only a mantissa with an exponent,
   such as `3.5e0`, is an approximate numeric literal (SR 23), and its approximateness propagates through wrapping
-  expressions such as `(3.5e0 + 0)` and `COALESCE(3.5e0, 1)`.
+  expressions such as `(3.5e0 + 0)` and `COALESCE(3.5e0, 1)`. An approximate numeric literal whose value exceeds
+  the approximate range, overflowing to an infinity or underflowing to a signed zero, is rejected as out of range
+  (`22003`) at the literal itself, so `1e999999999` and `1e-400` fail; zero and in-range values stay valid
+  approximate values (#607).
 - Unary signs do not change a whole-number literal's declared integer family: `-7` and `+7` return `Integer` as
   `INTEGER` like `7`, and a literal beyond `INTEGER`, such as `-2147483648`, still uses `BIGINT`/`Long`. Columns
   and other non-literal operands keep the `BIGINT` promotion (`-cyl` returns `Long`), and a nested sign such as
@@ -849,10 +852,12 @@ JDBC types for arithmetic are derived before rows are read, including through de
   Per 6.27 general rule 5 b the quotient value is computed at those bounds: the division is performed directly to
   the declared scale with half-up rounding, and a quotient that would lose leading significant digits raises
   `22003` instead of silently dropping them. A quotient with an unbounded decimal operand keeps the previous
-  inference (#467), and so does a division with an approximate numeric literal — a mantissa with an exponent such
-  as `3.5e0` (5.3 SR 23) — on either side, seen through wrapping expressions such as `(3.5e0 + 0)`,
-  `COALESCE(3.5e0, 1)`, or `CASE` branches; a decimal-point literal such as `2.5` is exact (SR 22), so
-  `cyl / 2.5` returns `2.4000` as `DECIMAL(15,4)`. Typing the literal itself is #607. A division inside a `VALUES`
+  inference (#467). A division with an approximate numeric literal — a mantissa with an exponent such
+  as `3.5e0` (5.3 SR 23) — on either side produces an approximate numeric (`DOUBLE`) result because the literal
+  is typed as an approximate numeric value (#607), seen through wrapping expressions such as `(3.5e0 + 0)`,
+  `COALESCE(3.5e0, 1)`, or `CASE` branches; a decimal-point literal such as `2.5` is exact (SR 22) and keeps the
+  exact quotient policy, so
+  `cyl / 2.5` returns `2.4000` as `DECIMAL(15,4)`. A division inside a `VALUES`
   row constructor keeps the constructor's value-based column inference, so the declared quotient bounds do not
   survive that channel (#559).
 - Exact decimal arithmetic is bounded at 1000 exact digits (integer plus fractional digits) per operand

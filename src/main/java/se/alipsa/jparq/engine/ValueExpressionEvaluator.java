@@ -1449,18 +1449,7 @@ public final class ValueExpressionEvaluator {
     }
     NumericType leftType = numericType(left);
     NumericType rightType = numericType(right);
-    NumericType resultType;
-    if (op == Operation.DIV
-        && (NumericExpressionTypes.isApproximateOperand(left) || NumericExpressionTypes.isApproximateOperand(right))) {
-      // An operand deriving from an approximate numeric literal, including a
-      // wrapped operand such as (3.5e0 + 0), makes the quotient approximate
-      // (ISO/IEC 9075-2 6.27 SR 2 with 5.3 SR 23); typing the literal itself
-      // stays #607, so the exact policy declines the division and the value
-      // keeps the unknown-bounds inference, mirroring the metadata resolution.
-      resultType = new NumericType(Types.DECIMAL, 0, 0);
-    } else {
-      resultType = leftType == null || rightType == null ? null : leftType.arithmetic(rightType, op);
-    }
+    NumericType resultType = leftType == null || rightType == null ? null : leftType.arithmetic(rightType, op);
     return AggregateFunctions.calculate(leftVal, rightVal, op, resultType);
   }
 

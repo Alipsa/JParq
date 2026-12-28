@@ -196,6 +196,30 @@ class LiteralConverterTest {
     assertEquals(TemporalInterval.parse("2", "DAY"), LiteralConverter.toLiteral(intervalExpression));
   }
 
+  /**
+   * Keeps approximate numeric literals approximate: a mantissa with an exponent
+   * has an approximate numeric value (ISO/IEC 9075-2 5.3 SR 23), so it converts
+   * to a Double instead of an exact decimal, while a literal without an exponent
+   * stays exact. A value beyond the approximate range overflows to an infinity or
+   * underflows to a signed zero and is rejected as out of range (22003) instead
+   * of leaking a value that no longer represents the literal (#607).
+   */
+  @Test
+  void convertsApproximateNumericLiterals() {
+    assertEquals(Double.valueOf(3.5), LiteralConverter.toLiteral(new DoubleValue("3.5e0")));
+    assertEquals(Double.valueOf(1000.0), LiteralConverter.toLiteral(new DoubleValue("1E3")));
+    assertEquals(Double.valueOf(0.0), LiteralConverter.toLiteral(new DoubleValue("0e2000")));
+    for (String text : new String[]{
+        "1e999999999", "1e400", "1e-999999999", "1e-400"
+    }) {
+      var failure = assertThrows(IllegalArgumentException.class,
+          () -> LiteralConverter.toLiteral(new DoubleValue(text)), text);
+      var classified = assertInstanceOf(SQLDataException.class, failure.getCause(), text);
+      assertEquals("22003", classified.getSQLState(), text);
+      assertTrue(failure.getMessage().contains("approximate numeric literal out of range"), failure.getMessage());
+    }
+  }
+
   @Test
   void convertsSignedAndTemporalLiterals() {
     SignedExpression negativeNumber = new SignedExpression();

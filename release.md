@@ -6,8 +6,9 @@
   declarations at any expression depth instead of data-dependent `DECIMAL(0,0)` bounds or value-inferred
   precision and scale (#382). The #381 policy extends from aggregate operands to row-level, window-operand, and
   scalar-subquery-operand divisions: `CAST(mpg AS DECIMAL(10,1)) / 3` reports `DECIMAL(14,5)` and `7 / 2` returns
-  `3.5000` as `DECIMAL(14,4)`, with or without rows, while quotients with an unbounded decimal operand or an
-  approximate numeric literal keep value inference (#467, #607). The quotient scale reserves the left operand's
+  `3.5000` as `DECIMAL(14,4)`, with or without rows, while quotients with an unbounded decimal operand keep
+  value inference (#467), and quotients with an approximate numeric literal produce DOUBLE results (#607). The
+  quotient scale reserves the left operand's
   scale plus the greater of four fractional digits and the divisor's digit count plus one, and a whole-number
   divisor counts its normalized JDBC capacity — `INTEGER` 10 digits, `BIGINT` 19 digits — because columns, casts,
   expressions, and whole-number literals all carry that capacity as their declaration. A small ratio keeps its
@@ -23,10 +24,15 @@
   `SUM(cyl / 7)` grouped by `gear` returns `16.0004`, `7.9996`, and `4.2857` where the exact sums are `16`, `8`,
   and `30/7`. Chained divisions round at each step: `1 / 7 / 7` returns `0.02041429` instead of `0.02040816...`.
   An approximate numeric literal is a mantissa with an exponent, such as `3.5e0` (ISO/IEC 9075-2 5.3 SR 23), and
-  its approximateness propagates through the expressions that wrap it, so `cyl / (3.5e0 + 0)`,
-  `cyl / COALESCE(3.5e0, 1)`, and `(cyl * 1e0) / 3` also keep value inference, while a decimal-point literal such
-  as `2.5` is an exact numeric literal (5.3 SR 22) and keeps the exact policy: `cyl / 2.5` returns `2.4000` as
-  `DECIMAL(15,4)`. A unary sign does not change a whole-number literal's declared digit count or integer family,
+  is typed as an approximate numeric value (#607); its approximateness propagates through the expressions that
+  wrap it, so `cyl / (3.5e0 + 0)`, `cyl / COALESCE(3.5e0, 1)`, and `(cyl * 1e0) / 3` produce DOUBLE results, while
+  a decimal-point literal such as `2.5` is an exact numeric literal (5.3 SR 22) and keeps the exact policy:
+  `cyl / 2.5` returns `2.4000` as
+  `DECIMAL(15,4)`. An approximate numeric literal whose value exceeds the approximate range, overflowing to an
+  infinity or underflowing to a signed zero, is rejected as out of range (`22003`) at the literal, so
+  `SELECT 1e999999999` and `SELECT 1e-400` fail instead of returning a value that no longer represents the literal;
+  zero and in-range values stay valid approximate values (#607). A unary sign does not change a whole-number
+  literal's declared digit count or integer family,
   so `-7` returns `Integer` as `INTEGER` like `7` — replacing the #232 promotion of signed whole-number literals,
   while `-cyl` and nested signs such as `-(-7)` keep the BIGINT promotion — and `1 / -(30000)` reserves the
   five-digit capacity of its divisor like `1 / -30000`. A quotient padded beyond the 1000 exact digits only by

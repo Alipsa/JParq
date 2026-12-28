@@ -1348,12 +1348,11 @@ class AggregateDivisionBoundsTest {
   }
 
   /**
-   * Checks that an approximate numeric literal declines the exact quotient
-   * policy: the literal keeps its unknown inference (ISO/IEC 9075-2 6.27 SR 2
-   * with 5.3 SR 23), the quotient declares unknown decimal bounds and keeps the
-   * value inference of the main branch, and typing the literal itself stays #607.
-   * An aggregate over the declined quotient infers its bounds from the returned
-   * values, which is the declined state's correct declaration.
+   * Checks that an approximate numeric literal makes the quotient approximate
+   * (ISO/IEC 9075-2 6.27 SR 2 with 5.3 SR 23): the literal is typed as an
+   * approximate numeric value (#607), so the quotient promotes to DOUBLE and
+   * reports a DOUBLE column instead of the exact quotient policy's decimal
+   * bounds. An aggregate over the approximate quotient is DOUBLE as well.
    *
    * @param prepared
    *          whether to use a prepared statement
@@ -1364,37 +1363,37 @@ class AggregateDivisionBoundsTest {
   @ValueSource(booleans = {
       false, true
   })
-  void approximateLiteralDivisorDeclinesTheExactPolicy(boolean prepared) throws SQLException {
+  void approximateLiteralDivisorYieldsDouble(boolean prepared) throws SQLException {
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
       try (ResultSet result = query(connection, "SELECT cyl / 3.5e0 b FROM mtcars LIMIT 1", prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 0, 0);
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
         assertTrue(result.next());
-        assertEquals(new BigDecimal("1.714285714285714"), result.getObject(1));
+        assertEquals(Double.valueOf(1.7142857142857142), result.getObject(1));
         assertFalse(result.next());
       }
       try (ResultSet result = query(connection, "SELECT 3.5e0 / cyl b FROM mtcars LIMIT 1", prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 0, 0);
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
         assertTrue(result.next());
-        assertEquals(new BigDecimal("0.5833333333333333"), result.getObject(1));
+        assertEquals(Double.valueOf(0.5833333333333334), result.getObject(1));
         assertFalse(result.next());
       }
       try (ResultSet result = query(connection, "SELECT MIN(cyl / 3.5e0) s FROM mtcars", prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 16, 15);
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
         assertTrue(result.next());
-        assertEquals(new BigDecimal("1.142857142857143"), result.getObject(1));
+        assertEquals(Double.valueOf(1.1428571428571428), result.getObject(1));
         assertFalse(result.next());
       }
     }
   }
 
   /**
-   * Checks that an operand deriving from an approximate numeric literal declines
-   * the exact quotient policy even when the literal is wrapped: parentheses, a
-   * unary sign, the arithmetic operators, and the result branches of CASE,
-   * COALESCE, IFNULL, and NULLIF all propagate the approximateness, because the
-   * operand's value still comes from the literal (ISO/IEC 9075-2 6.27 SR 2 with
-   * 5.3 SR 23, #382 review). The declined quotient keeps the unknown decimal
-   * bounds and the value inference of the main branch.
+   * Checks that an operand deriving from an approximate numeric literal makes the
+   * quotient approximate even when the literal is wrapped: parentheses, a unary
+   * sign, the arithmetic operators, and the result branches of CASE, COALESCE,
+   * IFNULL, and NULLIF all propagate the approximateness, because the operand's
+   * value still comes from the literal (ISO/IEC 9075-2 6.27 SR 2 with 5.3 SR 23,
+   * #382 review). The literal is typed as an approximate numeric value (#607), so
+   * the quotient promotes to DOUBLE.
    *
    * @param prepared
    *          whether to use a prepared statement
@@ -1405,42 +1404,181 @@ class AggregateDivisionBoundsTest {
   @ValueSource(booleans = {
       false, true
   })
-  void wrappedApproximateOperandsDeclineTheExactPolicy(boolean prepared) throws SQLException {
+  void wrappedApproximateOperandsYieldDouble(boolean prepared) throws SQLException {
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
       try (ResultSet result = query(connection,
           "SELECT cyl / (3.5e0 + 0) b, cyl / COALESCE(3.5e0, 1) c, (cyl * 1e0) / 3 d FROM mtcars LIMIT 1", prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 0, 0);
-        assertDecimalBounds(result.getMetaData(), 2, 0, 0);
-        assertDecimalBounds(result.getMetaData(), 3, 0, 0);
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(2));
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(3));
         assertTrue(result.next());
-        assertEquals(new BigDecimal("1.714285714285714"), result.getObject(1));
-        assertEquals(new BigDecimal("1.714285714285714"), result.getObject(2));
-        assertEquals(new BigDecimal("2"), result.getObject(3));
+        assertEquals(Double.valueOf(1.7142857142857142), result.getObject(1));
+        assertEquals(Double.valueOf(1.7142857142857142), result.getObject(2));
+        assertEquals(Double.valueOf(2.0), result.getObject(3));
         assertFalse(result.next());
       }
       try (ResultSet result = query(connection,
           "SELECT CASE WHEN cyl > 5 THEN 3.5e0 ELSE 1 END / 2 b FROM mtcars LIMIT 1", prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 0, 0);
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
         assertTrue(result.next());
-        assertEquals(new BigDecimal("1.75"), result.getObject(1));
+        assertEquals(Double.valueOf(1.75), result.getObject(1));
         assertFalse(result.next());
       }
       try (ResultSet result = query(connection, "SELECT cyl / NULLIF(3.5e0, 0) b FROM mtcars LIMIT 1", prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 0, 0);
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
         assertTrue(result.next());
-        assertEquals(new BigDecimal("1.714285714285714"), result.getObject(1));
+        assertEquals(Double.valueOf(1.7142857142857142), result.getObject(1));
         assertFalse(result.next());
       }
       try (ResultSet result = query(connection, "SELECT cyl / IFNULL(3.5e0, 1) b FROM mtcars LIMIT 1", prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 0, 0);
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
         assertTrue(result.next());
-        assertEquals(new BigDecimal("1.714285714285714"), result.getObject(1));
+        assertEquals(Double.valueOf(1.7142857142857142), result.getObject(1));
         assertFalse(result.next());
       }
       try (ResultSet result = query(connection, "SELECT MIN(cyl / (3.5e0 + 0)) s FROM mtcars", prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 16, 15);
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
         assertTrue(result.next());
-        assertEquals(new BigDecimal("1.142857142857143"), result.getObject(1));
+        assertEquals(Double.valueOf(1.1428571428571428), result.getObject(1));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * Checks that an approximate numeric literal keeps the quotient approximate
+   * through the query contexts that carry declarations and values: derived
+   * tables, CTEs, scalar subqueries, window functions, LATERAL, VALUES-derived
+   * tables, set operations, grouped and empty aggregates, and recursive CTEs
+   * (ISO/IEC 9075-2 6.27 SR 2 with 5.3 SR 23, #607).
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void approximateLiteralDivisionKeepsDoubleThroughQueryContexts(boolean prepared) throws SQLException {
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
+      try (ResultSet result = query(connection, "SELECT b FROM (SELECT cyl / 3.5e0 b FROM mtcars) d LIMIT 1",
+          prepared)) {
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
+        assertTrue(result.next());
+        assertEquals(Double.valueOf(1.7142857142857142), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "WITH c AS (SELECT cyl / 3.5e0 b FROM mtcars) SELECT b FROM c LIMIT 1",
+          prepared)) {
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
+        assertTrue(result.next());
+        assertEquals(Double.valueOf(1.7142857142857142), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT cyl / (SELECT MAX(3.5e0) FROM mtcars) b FROM mtcars LIMIT 1",
+          prepared)) {
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
+        assertTrue(result.next());
+        assertEquals(Double.valueOf(1.7142857142857142), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT (SELECT MAX(cyl) FROM mtcars) / 3.5e0 b", prepared)) {
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
+        assertTrue(result.next());
+        assertEquals(Double.valueOf(2.2857142857142856), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT MAX(cyl / 3.5e0) OVER () b FROM mtcars LIMIT 1", prepared)) {
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
+        assertTrue(result.next());
+        assertEquals(Double.valueOf(2.2857142857142856), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT g.b FROM (SELECT cyl x FROM mtcars LIMIT 1) t,"
+          + " LATERAL (SELECT t.x / 3.5e0 b FROM mtcars) g LIMIT 1", prepared)) {
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
+        assertTrue(result.next());
+        assertEquals(Double.valueOf(1.7142857142857142), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT v / 3.5e0 b FROM (VALUES (4)) t(v)", prepared)) {
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
+        assertTrue(result.next());
+        assertEquals(Double.valueOf(1.1428571428571428), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT cyl / 3.5e0 b FROM mtcars LIMIT 1 UNION ALL SELECT 2 / 3.5e0",
+          prepared)) {
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
+        assertTrue(result.next());
+        assertEquals(Double.valueOf(1.7142857142857142), result.getObject(1));
+        assertTrue(result.next());
+        assertEquals(Double.valueOf(0.5714285714285714), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection,
+          "SELECT gear, AVG(cyl / 3.5e0) s FROM mtcars GROUP BY gear ORDER BY gear LIMIT 1", prepared)) {
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(2));
+        assertTrue(result.next());
+        assertEquals(Double.valueOf(2.133333333333333), result.getObject(2));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT AVG(cyl / 3.5e0) s FROM mtcars WHERE 1 = 0", prepared)) {
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
+        assertTrue(result.next());
+        assertNull(result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection,
+          "WITH RECURSIVE r(n, b) AS (SELECT 1, 3.5e0 UNION ALL SELECT n + 1, b / 2 FROM r WHERE n < 3)"
+              + " SELECT b FROM r ORDER BY n",
+          prepared)) {
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
+        assertTrue(result.next());
+        assertEquals(Double.valueOf(3.5), result.getObject(1));
+        assertTrue(result.next());
+        assertEquals(Double.valueOf(1.75), result.getObject(1));
+        assertTrue(result.next());
+        assertEquals(Double.valueOf(0.875), result.getObject(1));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * Checks that a correlated DOUBLE binding keeps the quotient approximate: the
+   * binding is inlined as an approximate numeric literal, so a division by the
+   * binding promotes to DOUBLE like a division by an approximate literal, while
+   * an exact decimal-point literal inside the same subquery keeps the exact
+   * quotient policy (ISO/IEC 9075-2 5.3 SR 23 with 6.27 SR 2, #607).
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void correlatedApproximateBindingKeepsTheQuotientApproximate(boolean prepared) throws SQLException {
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
+      try (ResultSet result = query(connection,
+          "SELECT t.gear, (SELECT MAX(cyl / t.mpg) FROM mtcars) x FROM mtcars t WHERE t.gear = 4 LIMIT 1", prepared)) {
+        assertEquals(Types.INTEGER, result.getMetaData().getColumnType(1));
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(2));
+        assertTrue(result.next());
+        assertEquals(4, result.getInt(1));
+        assertEquals(Double.valueOf(0.38095238095238093), result.getObject(2));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection,
+          "SELECT t.gear, (SELECT MAX(cyl / 2.5) FROM mtcars) x FROM mtcars t WHERE t.gear = 4 LIMIT 1", prepared)) {
+        assertEquals(Types.DECIMAL, result.getMetaData().getColumnType(2));
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("3.2000"), result.getObject(2));
         assertFalse(result.next());
       }
     }
@@ -1450,8 +1588,8 @@ class AggregateDivisionBoundsTest {
    * Checks that a decimal-point literal is an exact numeric literal (ISO/IEC
    * 9075-2 5.3 SR 22), not an approximate numeric literal, so it keeps the exact
    * quotient policy: the quotient reports the policy bounds of the operand
-   * declarations and the value is computed exactly instead of being declined
-   * (#382 review).
+   * declarations and the value is computed exactly; an approximate numeric
+   * literal instead promotes the quotient to DOUBLE (#607).
    *
    * @param prepared
    *          whether to use a prepared statement

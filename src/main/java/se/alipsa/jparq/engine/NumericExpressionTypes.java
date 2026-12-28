@@ -182,7 +182,14 @@ public final class NumericExpressionTypes {
           : decimal(new BigDecimal(integer));
     }
     if (expression instanceof DoubleValue literal) {
-      return decimal(new BigDecimal(literal.toString()));
+      String text = literal.toString();
+      // An approximate numeric literal (a mantissa with an exponent, ISO/IEC
+      // 9075-2 5.3 SR 23) has an approximate numeric type (#607); an exact
+      // numeric literal such as 2.5 (SR 22) keeps its decimal bounds.
+      if (text.indexOf('e') >= 0 || text.indexOf('E') >= 0) {
+        return NumericType.of(Types.DOUBLE, 0, 0);
+      }
+      return decimal(new BigDecimal(text));
     }
     if (expression instanceof CastExpression cast && cast.getColDataType() != null) {
       String name = cast.getColDataType().getDataType().replace(" ", "").toUpperCase(Locale.ROOT);
@@ -272,16 +279,6 @@ public final class NumericExpressionTypes {
       }
       if (left == null || right == null) {
         return null;
-      }
-      if (operation == Operation.DIV
-          && (isApproximateOperand(binary.getLeftExpression()) || isApproximateOperand(binary.getRightExpression()))) {
-        // An operand deriving from an approximate numeric literal makes the
-        // quotient approximate (ISO/IEC 9075-2 6.27 SR 2 with 5.3 SR 23),
-        // including a wrapped operand such as (3.5e0 + 0); typing the literal
-        // itself stays #607, so the exact quotient policy declines the division:
-        // the quotient keeps unknown decimal bounds and its value inference
-        // instead of being rounded at decimal bounds.
-        return new NumericType(Types.DECIMAL, 0, 0);
       }
       return left.arithmetic(right, operation);
     }
@@ -515,54 +512,6 @@ public final class NumericExpressionTypes {
       return Operation.DIV;
     }
     return expression instanceof Modulo ? Operation.MOD : null;
-  }
-
-  /**
-   * Reports whether an expression's numeric value derives from an approximate
-   * numeric literal, so arithmetic on it is approximate (ISO/IEC 9075-2 6.27 SR
-   * 2). An approximate numeric literal is a mantissa with an exponent, such as
-   * 3.5e0 (5.3 SR 23 with the approximate numeric literal production), while a
-   * decimal-point literal such as 2.5 is an exact numeric literal (5.3 SR 22) and
-   * keeps the exact quotient policy. Approximateness propagates through
-   * parentheses, a unary sign, the arithmetic operators, and the result branches
-   * of CASE, COALESCE, IFNULL, and NULLIF, whose values come from those operands;
-   * an exact cast and every other expression form defer to the resolved
-   * declaration. Typing the literal itself stays #607, so the exact quotient
-   * policy declines an approximate operand instead of rounding it at decimal
-   * bounds (#382 review).
-   *
-   * @param expression
-   *          candidate expression
-   * @return whether the expression derives from an approximate numeric literal
-   */
-  public static boolean isApproximateOperand(Expression expression) {
-    if (expression instanceof ParenthesedExpressionList<?> list && list.size() == 1) {
-      return isApproximateOperand(list.getFirst());
-    }
-    if (expression instanceof SignedExpression signed) {
-      return isApproximateOperand(signed.getExpression());
-    }
-    if (expression instanceof DoubleValue literal) {
-      String text = literal.toString();
-      return text.indexOf('e') >= 0 || text.indexOf('E') >= 0;
-    }
-    if (expression instanceof BinaryExpression binary) {
-      return isApproximateOperand(binary.getLeftExpression()) || isApproximateOperand(binary.getRightExpression());
-    }
-    if (expression instanceof CaseExpression choice) {
-      return ExpressionBranches.caseResults(choice).stream().anyMatch(NumericExpressionTypes::isApproximateOperand);
-    }
-    if (expression instanceof net.sf.jsqlparser.expression.Function function && function.getName() != null
-        && function.getParameters() != null && !function.getParameters().isEmpty()) {
-      String name = function.getName().toUpperCase(Locale.ROOT);
-      if ("NULLIF".equals(name)) {
-        return isApproximateOperand(function.getParameters().getFirst());
-      }
-      if ("COALESCE".equals(name) || "IFNULL".equals(name)) {
-        return function.getParameters().stream().anyMatch(NumericExpressionTypes::isApproximateOperand);
-      }
-    }
-    return false;
   }
 
   /**

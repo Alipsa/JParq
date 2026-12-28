@@ -148,7 +148,8 @@ class IntervalExpressionsTest {
   }
 
   /**
-   * Rejects huge exponents before decimal scaling can allocate or rescale them.
+   * Rejects extreme exponents at the approximate numeric literal itself, before
+   * any decimal scaling can allocate or rescale them (#607).
    *
    * @param expression
    *          arithmetic expression with an extreme exponent

@@ -3860,20 +3860,16 @@ public final class AggregateFunctions {
      * Reports the declared bounds of an exact quotient using the group's source
      * declarations, mirroring the metadata resolution so the reported type and the
      * computed value agree (#381, #382). An operand deriving from an approximate
-     * numeric literal - including a wrapped operand such as (3.5e0 + 0) - makes the
-     * quotient approximate (ISO/IEC 9075-2 6.27 SR 2 with 5.3 SR 23), so the policy
-     * declines it exactly as the metadata resolution does while the literal's own
-     * typing stays #607.
+     * numeric literal (ISO/IEC 9075-2 5.3 SR 23) is typed DOUBLE (#607), so
+     * divisionReport reports no exact bounds and the quotient falls through to the
+     * value evaluator's approximate arithmetic, exactly as the metadata resolution
+     * does.
      *
      * @param division
      *          the division expression
      * @return the quotient's declared bounds, or null when no policy applies
      */
     private NumericType quotientPolicy(BinaryExpression division) {
-      if (NumericExpressionTypes.isApproximateOperand(division.getLeftExpression())
-          || NumericExpressionTypes.isApproximateOperand(division.getRightExpression())) {
-        return null;
-      }
       NumericType left = declaredOperandType(division.getLeftExpression());
       NumericType right = declaredOperandType(division.getRightExpression());
       return left == null || right == null ? null : left.divisionReport(right);

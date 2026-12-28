@@ -193,7 +193,22 @@ public class LiteralConverter {
       return new BigDecimal(value);
     }
     if (e instanceof DoubleValue dv) {
-      return new BigDecimal(dv.toString());
+      String text = dv.toString();
+      // An approximate numeric literal (a mantissa with an exponent, ISO/IEC
+      // 9075-2 5.3 SR 23) has an approximate numeric value; an exact numeric
+      // literal such as 2.5 (SR 22) stays a DECIMAL (#607). A value beyond the
+      // approximate range overflows to infinity or underflows to a signed zero,
+      // and neither represents the literal, so like the exact-decimal bound
+      // rejects an extreme operand it is rejected as out of range instead of
+      // leaking an unclassified failure or silently dropping the value.
+      if (text.indexOf('e') >= 0 || text.indexOf('E') >= 0) {
+        double parsed = Double.parseDouble(text);
+        if (Double.isInfinite(parsed) || (parsed == 0.0 && new BigDecimal(text).signum() != 0)) {
+          throw SqlExceptions.numericRangeFailure("approximate numeric literal out of range: " + text);
+        }
+        return Double.valueOf(parsed);
+      }
+      return new BigDecimal(text);
     }
     if (e instanceof SignedExpression se) {
       return toSignedLiteral(se);
