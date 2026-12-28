@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -46,8 +47,8 @@ class AggregateDivisionBoundsTest {
    * The quotients of {@link #GROUPED_DIVISION} in gear order, at the declared
    * scale.
    */
-  private static final List<BigDecimal> GROUPED_QUOTIENTS = List.of(new BigDecimal("16.10667"),
-      new BigDecimal("24.53333"), new BigDecimal("21.38000"));
+  private static final List<BigDecimal> GROUPED_QUOTIENTS = List.of(new BigDecimal("16.106666666666666666667"),
+      new BigDecimal("24.533333333333333333333"), new BigDecimal("21.380000000000000000000"));
 
   @TempDir
   Path base;
@@ -84,7 +85,7 @@ class AggregateDivisionBoundsTest {
   void groupedQuotientsAreComputedAtDeclaredScale(boolean prepared) throws SQLException {
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection, GROUPED_DIVISION + " ORDER BY gear", prepared)) {
-      assertDecimalBounds(result.getMetaData(), 2, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 2, 49, 21);
       assertEquals(GROUPED_QUOTIENTS, values(result, 2));
       assertFalse(result.next());
     }
@@ -106,9 +107,9 @@ class AggregateDivisionBoundsTest {
   void exactQuotientValueIsComputedAtDeclaredScale(boolean prepared) throws SQLException {
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + base);
         ResultSet result = query(connection, "SELECT SUM(CAST(n AS DECIMAL(10,1))) / COUNT(*) s FROM o", prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 1, 49, 21);
       assertTrue(result.next());
-      assertEquals(new BigDecimal("1.40000"), result.getObject(1));
+      assertEquals(new BigDecimal("1.400000000000000000000"), result.getObject(1));
       assertFalse(result.next());
     }
   }
@@ -129,9 +130,9 @@ class AggregateDivisionBoundsTest {
   void integerOperandQuotientIsComputedAtDeclaredScale(boolean prepared) throws SQLException {
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + base);
         ResultSet result = query(connection, "SELECT SUM(n) / COUNT(*) s FROM o", prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 23, 4);
+      assertDecimalBounds(result.getMetaData(), 1, 39, 20);
       assertTrue(result.next());
-      assertEquals(new BigDecimal("1.4000"), result.getObject(1));
+      assertEquals(new BigDecimal("1.40000000000000000000"), result.getObject(1));
       assertFalse(result.next());
     }
   }
@@ -180,9 +181,9 @@ class AggregateDivisionBoundsTest {
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection,
             "SELECT SUM(CAST(1234567890123456789.1 AS DECIMAL(20,1))) / COUNT(*) s FROM mtcars", prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 43, 5);
+      assertDecimalBounds(result.getMetaData(), 1, 59, 21);
       assertTrue(result.next());
-      assertEquals(new BigDecimal("1234567890123456789.10000"), result.getObject(1));
+      assertEquals(new BigDecimal("1234567890123456789.100000000000000000000"), result.getObject(1));
       assertFalse(result.next());
     }
   }
@@ -203,7 +204,7 @@ class AggregateDivisionBoundsTest {
   void emptyGroupedInputReportsDeclaredBounds(boolean prepared) throws SQLException {
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection, EMPTY_GROUPED_DIVISION + " ORDER BY gear", prepared)) {
-      assertDecimalBounds(result.getMetaData(), 2, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 2, 49, 21);
       assertFalse(result.next());
     }
   }
@@ -224,7 +225,7 @@ class AggregateDivisionBoundsTest {
   void havingEliminatingAllGroupsReportsDeclaredBounds(boolean prepared) throws SQLException {
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection, GROUPED_DIVISION + " HAVING COUNT(*) > 100 ORDER BY gear", prepared)) {
-      assertDecimalBounds(result.getMetaData(), 2, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 2, 49, 21);
       assertFalse(result.next());
     }
   }
@@ -246,14 +247,14 @@ class AggregateDivisionBoundsTest {
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + base)) {
       try (ResultSet result = query(connection,
           "SELECT SUM(CAST(n AS DECIMAL(10,1))) / COUNT(*) s FROM o WHERE n IS NULL", prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+        assertDecimalBounds(result.getMetaData(), 1, 49, 21);
         assertTrue(result.next());
         assertNull(result.getObject(1));
         assertFalse(result.next());
       }
       try (ResultSet result = query(connection, "SELECT SUM(CAST(n AS DECIMAL(10,1))) / COUNT(*) s FROM o WHERE 1 = 0",
           prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+        assertDecimalBounds(result.getMetaData(), 1, 49, 21);
         assertTrue(result.next());
         assertNull(result.getObject(1));
         assertFalse(result.next());
@@ -279,7 +280,7 @@ class AggregateDivisionBoundsTest {
         ResultSet result = query(connection,
             "SELECT SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(CAST(mpg AS DECIMAL(10,1))) s FROM mtcars WHERE mpg IS NULL",
             prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 1, 49, 21);
       assertTrue(result.next());
       assertNull(result.getObject(1));
       assertFalse(result.next());
@@ -303,22 +304,22 @@ class AggregateDivisionBoundsTest {
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
       try (ResultSet result = query(connection,
           "WITH c AS (" + GROUPED_DIVISION + ") SELECT c.s FROM c ORDER BY c.gear", prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+        assertDecimalBounds(result.getMetaData(), 1, 49, 21);
         assertEquals(GROUPED_QUOTIENTS, values(result, 1));
       }
       try (ResultSet result = query(connection, "SELECT d.s FROM (" + GROUPED_DIVISION + ") d ORDER BY d.gear",
           prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+        assertDecimalBounds(result.getMetaData(), 1, 49, 21);
         assertEquals(GROUPED_QUOTIENTS, values(result, 1));
       }
       try (ResultSet result = query(connection, "WITH c AS (" + EMPTY_GROUPED_DIVISION + ") SELECT c.s FROM c",
           prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+        assertDecimalBounds(result.getMetaData(), 1, 49, 21);
         assertFalse(result.next());
       }
       try (ResultSet result = query(connection,
           "SELECT s FROM (SELECT SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*) s FROM mtcars WHERE 1 = 0) d", prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+        assertDecimalBounds(result.getMetaData(), 1, 49, 21);
         assertTrue(result.next());
         assertNull(result.getObject(1));
         assertFalse(result.next());
@@ -344,16 +345,17 @@ class AggregateDivisionBoundsTest {
       try (ResultSet result = query(connection,
           "SELECT s FROM (SELECT SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*) s FROM mtcars GROUP BY gear UNION ALL SELECT SUM(CAST(disp AS DECIMAL(12,1))) / COUNT(*) s FROM mtcars GROUP BY gear) q ORDER BY 1",
           prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 35, 5);
+        assertDecimalBounds(result.getMetaData(), 1, 51, 21);
         assertEquals(
-            List.of(new BigDecimal("16.10667"), new BigDecimal("21.38000"), new BigDecimal("24.53333"),
-                new BigDecimal("123.01667"), new BigDecimal("202.48000"), new BigDecimal("326.30000")),
+            List.of(new BigDecimal("16.106666666666666666667"), new BigDecimal("21.380000000000000000000"),
+                new BigDecimal("24.533333333333333333333"), new BigDecimal("123.016666666666666666667"),
+                new BigDecimal("202.480000000000000000000"), new BigDecimal("326.300000000000000000000")),
             values(result, 1));
       }
       try (ResultSet result = query(connection,
           "SELECT s FROM (SELECT SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*) s FROM mtcars WHERE 1 = 0 GROUP BY gear UNION ALL SELECT SUM(CAST(disp AS DECIMAL(12,1))) / COUNT(*) s FROM mtcars WHERE 1 = 0 GROUP BY gear) q",
           prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 35, 5);
+        assertDecimalBounds(result.getMetaData(), 1, 51, 21);
         assertFalse(result.next());
       }
     }
@@ -377,14 +379,14 @@ class AggregateDivisionBoundsTest {
       try (ResultSet result = query(connection,
           "SELECT q.s FROM (SELECT SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*) s FROM mtcars GROUP BY gear INTERSECT SELECT SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*) s FROM mtcars GROUP BY gear) q ORDER BY 1",
           prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 33, 5);
-        assertEquals(List.of(new BigDecimal("16.10667"), new BigDecimal("21.38000"), new BigDecimal("24.53333")),
-            values(result, 1));
+        assertDecimalBounds(result.getMetaData(), 1, 49, 21);
+        assertEquals(List.of(new BigDecimal("16.106666666666666666667"), new BigDecimal("21.380000000000000000000"),
+            new BigDecimal("24.533333333333333333333")), values(result, 1));
       }
       try (ResultSet result = query(connection,
           "SELECT q.s FROM (SELECT SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*) s FROM mtcars WHERE 1 = 0 GROUP BY gear INTERSECT SELECT SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*) s FROM mtcars WHERE 1 = 0 GROUP BY gear) q",
           prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+        assertDecimalBounds(result.getMetaData(), 1, 49, 21);
         assertFalse(result.next());
       }
     }
@@ -409,7 +411,7 @@ class AggregateDivisionBoundsTest {
             "WITH RECURSIVE r(gear, s) AS (" + GROUPED_DIVISION
                 + " UNION ALL SELECT r2.gear, r2.s FROM r r2 WHERE r2.gear < 3) SELECT r.s FROM r ORDER BY r.gear",
             prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 1, 49, 21);
       assertEquals(GROUPED_QUOTIENTS, values(result, 1));
     }
   }
@@ -440,9 +442,9 @@ class AggregateDivisionBoundsTest {
       try (ResultSet result = query(connection,
           "SELECT g.s FROM (SELECT 1 x) t, LATERAL (SELECT SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*) s FROM mtcars) g",
           prepared)) {
-        assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+        assertDecimalBounds(result.getMetaData(), 1, 49, 21);
         assertTrue(result.next());
-        assertEquals(new BigDecimal("20.09063"), result.getObject(1));
+        assertEquals(new BigDecimal("20.090625000000000000000"), result.getObject(1));
       }
       try (ResultSet result = query(connection,
           "SELECT g.s + 1 x FROM (SELECT 1 x) t, LATERAL (SELECT SUM(CAST(mpg AS DECIMAL(10,1))) s FROM mtcars) g",
@@ -522,6 +524,49 @@ class AggregateDivisionBoundsTest {
   }
 
   /**
+   * Pins the VALUES row-constructor deviation: a division inside a row
+   * constructor is computed at the policy scale, but the constructor re-infers
+   * the column type from the row values, so the declared quotient bounds do not
+   * survive the VALUES channel. The row inference is a separate deviation from
+   * the quotient policy, related to #559, and out of scope for #382.
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void valuesRowConstructorReinfersQuotientColumnBounds(boolean prepared) throws SQLException {
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
+      try (ResultSet result = query(connection, "SELECT x FROM (VALUES (7 / 2)) v(x)", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 5, 4);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("3.5000"), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT x FROM (VALUES (7 / 2), (2 / 30000)) v(x)", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 7, 6);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("3.500000"), result.getObject(1));
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("0.000067"), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT x FROM (VALUES (1 / 3), (20 / 3)) v(x)", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 5, 4);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("0.3333"), result.getObject(1));
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("6.6667"), result.getObject(1));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
    * Checks that quotients used in predicates, join conditions, and DISTINCT keep
    * their significant digits: the divisor's declared digit count extends the
    * quotient scale, so dividing by a large literal or a large bound parameter
@@ -572,6 +617,128 @@ class AggregateDivisionBoundsTest {
         assertEquals(32L, result.getLong(1));
         assertFalse(result.next());
       }
+    }
+  }
+
+  /**
+   * Checks that every integer-family divisor reserves its declared capacity as
+   * fractional digits, so a quotient used in a predicate keeps its significant
+   * digits and the predicate keeps every row: an expression divisor, a cast
+   * divisor, a ten-digit literal, and a bound parameter all reserve capacity
+   * digits rather than a smaller count (ISO/IEC 9075-2 6.27 SR 1d with GR 5b,
+   * #382 review).
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void integerFamilyDivisorsKeepEveryRow(boolean prepared) throws SQLException {
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
+      try (ResultSet result = query(connection, "SELECT COUNT(*) FROM mtcars WHERE cyl / (hp * 1000) > 0", prepared)) {
+        assertTrue(result.next());
+        assertEquals(32L, result.getLong(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT COUNT(*) FROM mtcars WHERE cyl / (100000 + 0) > 0", prepared)) {
+        assertTrue(result.next());
+        assertEquals(32L, result.getLong(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT COUNT(*) FROM mtcars WHERE cyl / CAST(100000 AS INTEGER) > 0",
+          prepared)) {
+        assertTrue(result.next());
+        assertEquals(32L, result.getLong(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT COUNT(*) FROM mtcars WHERE cyl / 1000000000 > 0", prepared)) {
+        assertTrue(result.next());
+        assertEquals(32L, result.getLong(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT 1 / 999999999 a, 1 / 1000000000 b", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 20, 10);
+        assertDecimalBounds(result.getMetaData(), 2, 21, 11);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("1.0E-9"), result.getObject(1));
+        assertEquals(new BigDecimal("1.00E-9"), result.getObject(2));
+        assertFalse(result.next());
+      }
+    }
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
+        PreparedStatement statement = connection.prepareStatement("SELECT COUNT(*) FROM mtcars WHERE cyl / ? > 0")) {
+      // A bound integer divisor declares its ten-digit capacity, so the quotient
+      // of 6 / 1000000000 keeps nine fractional digits instead of rounding to
+      // zero and dropping every row from the predicate.
+      statement.setObject(1, Integer.valueOf(1000000000));
+      try (ResultSet result = statement.executeQuery()) {
+        assertTrue(result.next());
+        assertEquals(32L, result.getLong(1));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * Checks that a signed literal divisor reserves the digit count of its
+   * magnitude, so the sign of an operand does not change the quotient bounds or
+   * round a small ratio to zero (#382 review).
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void signedDivisorsKeepTheDigitCountOfTheirMagnitude(boolean prepared) throws SQLException {
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
+        ResultSet result = query(connection, "SELECT 1 / 30000 a, 1 / -30000 b, -1 / 30000 c, -7 / 2 d", prepared)) {
+      assertDecimalBounds(result.getMetaData(), 1, 16, 6);
+      assertDecimalBounds(result.getMetaData(), 2, 16, 6);
+      assertDecimalBounds(result.getMetaData(), 3, 16, 6);
+      assertDecimalBounds(result.getMetaData(), 4, 14, 4);
+      assertTrue(result.next());
+      assertEquals(new BigDecimal("0.000033"), result.getObject(1));
+      assertEquals(new BigDecimal("-0.000033"), result.getObject(2));
+      assertEquals(new BigDecimal("-0.000033"), result.getObject(3));
+      assertEquals(new BigDecimal("-3.5000"), result.getObject(4));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Checks that the quotient bounds are monotone in the divisor declaration: a
+   * SMALLINT divisor reserves five digits and the narrower quotient stays
+   * strictly inside the bounds of an INTEGER quotient, which reserves the
+   * ten-digit capacity (ISO/IEC 9075-2 6.27 SR 1d, #382 review).
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void narrowerDivisorDeclarationGivesNarrowerBounds(boolean prepared) throws SQLException {
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
+        ResultSet small = query(connection, "SELECT CAST(cyl AS SMALLINT) / CAST(7 AS SMALLINT) s FROM mtcars LIMIT 1",
+            prepared);
+        ResultSet wide = query(connection, "SELECT cyl / hp s FROM mtcars LIMIT 1", prepared)) {
+      assertDecimalBounds(small.getMetaData(), 1, 11, 6);
+      assertDecimalBounds(wide.getMetaData(), 1, 21, 11);
+      assertTrue(small.next());
+      assertEquals(new BigDecimal("0.857143"), small.getObject(1));
+      assertTrue(wide.next());
+      assertEquals(new BigDecimal("0.05454545455"), wide.getObject(1));
     }
   }
 
@@ -633,9 +800,9 @@ class AggregateDivisionBoundsTest {
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection, "SELECT (SELECT SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*) FROM mtcars) s",
             prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 1, 49, 21);
       assertTrue(result.next());
-      assertEquals(new BigDecimal("20.09063"), result.getObject(1));
+      assertEquals(new BigDecimal("20.090625000000000000000"), result.getObject(1));
       assertFalse(result.next());
     }
   }
@@ -645,7 +812,7 @@ class AggregateDivisionBoundsTest {
    * wrapper: ROUND leaves the operand without declared bounds, so the quotient
    * policy cannot apply and the bounds stay unknown. The standard ties ROUND's
    * result type to its argument, which would declare DECIMAL(29,1) here and make
-   * the quotient DECIMAL(33,5); that fix is tracked in #424, not #381. The
+   * the quotient DECIMAL(49,21); that fix is tracked in #424, not #381. The
    * assertion pins the current unknown-bounds declaration until then.
    *
    * @param prepared
@@ -709,22 +876,22 @@ class AggregateDivisionBoundsTest {
     String cte = "WITH a AS (SELECT gear, CAST(mpg AS DECIMAL(10,1)) \"V\" FROM mtcars)";
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection, cte + " SELECT SUM(a.\"V\") / COUNT(*) s FROM a", prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 1, 49, 21);
       assertTrue(result.next());
-      assertEquals(new BigDecimal("20.09063"), result.getObject(1));
+      assertEquals(new BigDecimal("20.090625000000000000000"), result.getObject(1));
       assertFalse(result.next());
     }
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection, cte + " SELECT SUM(\"V\") / COUNT(*) s FROM a", prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 1, 49, 21);
       assertTrue(result.next());
-      assertEquals(new BigDecimal("20.09063"), result.getObject(1));
+      assertEquals(new BigDecimal("20.090625000000000000000"), result.getObject(1));
       assertFalse(result.next());
     }
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection,
             cte + " SELECT gear, SUM(\"V\") / COUNT(*) s FROM a GROUP BY gear ORDER BY gear", prepared)) {
-      assertDecimalBounds(result.getMetaData(), 2, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 2, 49, 21);
       assertEquals(GROUPED_QUOTIENTS, values(result, 2));
       assertFalse(result.next());
     }
@@ -750,25 +917,25 @@ class AggregateDivisionBoundsTest {
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection, ctes + " SELECT SUM(a.v) / COUNT(*) s FROM a JOIN b ON a.gear = b.gear",
             prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 1, 49, 21);
       assertTrue(result.next());
-      assertEquals(new BigDecimal("20.09063"), result.getObject(1));
+      assertEquals(new BigDecimal("20.090625000000000000000"), result.getObject(1));
       assertFalse(result.next());
     }
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection, ctes + " SELECT SUM(b.v) / COUNT(*) s FROM b JOIN a ON a.gear = b.gear",
             prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 33, 7);
+      assertDecimalBounds(result.getMetaData(), 1, 49, 23);
       assertTrue(result.next());
-      assertEquals(new BigDecimal("3.6875000"), result.getObject(1));
+      assertEquals(new BigDecimal("3.68750000000000000000000"), result.getObject(1));
       assertFalse(result.next());
     }
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection, ctes + " SELECT SUM(a.v) / COUNT(*) s FROM b JOIN a ON a.gear = b.gear",
             prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 1, 49, 21);
       assertTrue(result.next());
-      assertEquals(new BigDecimal("20.09063"), result.getObject(1));
+      assertEquals(new BigDecimal("20.090625000000000000000"), result.getObject(1));
       assertFalse(result.next());
     }
   }
@@ -825,17 +992,17 @@ class AggregateDivisionBoundsTest {
         ResultSet result = query(connection, "SELECT " + quotient + " s, (" + quotient + ") + 0 t," + " -(" + quotient
             + ") u, CAST(" + quotient + " AS DECIMAL(12,6)) c," + " COALESCE(" + quotient + ", 0) d FROM mtcars",
             prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 33, 5);
-      assertDecimalBounds(result.getMetaData(), 2, 34, 5);
-      assertDecimalBounds(result.getMetaData(), 3, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 1, 49, 21);
+      assertDecimalBounds(result.getMetaData(), 2, 50, 21);
+      assertDecimalBounds(result.getMetaData(), 3, 49, 21);
       assertDecimalBounds(result.getMetaData(), 4, 12, 6);
-      assertDecimalBounds(result.getMetaData(), 5, 33, 5);
+      assertDecimalBounds(result.getMetaData(), 5, 49, 21);
       assertTrue(result.next());
-      assertEquals(new BigDecimal("20.09063"), result.getObject(1));
-      assertEquals(new BigDecimal("20.09063"), result.getObject(2));
-      assertEquals(new BigDecimal("-20.09063"), result.getObject(3));
-      assertEquals(new BigDecimal("20.090630"), result.getObject(4));
-      assertEquals(new BigDecimal("20.09063"), result.getObject(5));
+      assertEquals(new BigDecimal("20.090625000000000000000"), result.getObject(1));
+      assertEquals(new BigDecimal("20.090625000000000000000"), result.getObject(2));
+      assertEquals(new BigDecimal("-20.090625000000000000000"), result.getObject(3));
+      assertEquals(new BigDecimal("20.090625"), result.getObject(4));
+      assertEquals(new BigDecimal("20.090625000000000000000"), result.getObject(5));
       assertFalse(result.next());
     }
   }
@@ -860,8 +1027,8 @@ class AggregateDivisionBoundsTest {
         ResultSet result = query(connection,
             "SELECT gear, " + quotient + " s, (" + quotient + ") + 0 t" + " FROM mtcars GROUP BY gear ORDER BY gear",
             prepared)) {
-      assertDecimalBounds(result.getMetaData(), 2, 33, 5);
-      assertDecimalBounds(result.getMetaData(), 3, 34, 5);
+      assertDecimalBounds(result.getMetaData(), 2, 49, 21);
+      assertDecimalBounds(result.getMetaData(), 3, 50, 21);
       List<BigDecimal> plain = new ArrayList<>();
       List<BigDecimal> wrapped = new ArrayList<>();
       while (result.next()) {
@@ -891,8 +1058,11 @@ class AggregateDivisionBoundsTest {
   void havingWrappedQuotientFiltersLikePlainQuotient(boolean prepared) throws SQLException {
     String quotient = "SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)";
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
-      assertEquals(List.of(3, 4, 5), havingGears(connection, quotient + " > 16.106667", prepared));
-      assertEquals(List.of(3, 4, 5), havingGears(connection, "(" + quotient + ") + 0 > 16.106667", prepared));
+      // The grouped quotient is 16.106666666666666666667 at the declared scale;
+      // a threshold one digit below its last digit keeps gear 3 on both sides.
+      assertEquals(List.of(3, 4, 5), havingGears(connection, quotient + " > 16.106666666666666666", prepared));
+      assertEquals(List.of(3, 4, 5),
+          havingGears(connection, "(" + quotient + ") + 0 > 16.106666666666666666", prepared));
     }
   }
 
@@ -915,7 +1085,7 @@ class AggregateDivisionBoundsTest {
         ResultSet result = query(connection,
             "SELECT JSON_ARRAY(SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)) s FROM mtcars", prepared)) {
       assertTrue(result.next());
-      assertEquals("[20.09063]", result.getObject(1));
+      assertEquals("[20.090625000000000000000]", result.getObject(1));
       assertFalse(result.next());
     }
   }
@@ -939,24 +1109,24 @@ class AggregateDivisionBoundsTest {
     String quotient = "SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)";
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection, "SELECT (" + quotient + ") / 3 s FROM mtcars WHERE 1 = 0", prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 37, 9);
+      assertDecimalBounds(result.getMetaData(), 1, 53, 25);
       assertTrue(result.next());
       assertNull(result.getObject(1));
       assertFalse(result.next());
     }
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection, "SELECT (" + quotient + ") / 3 s FROM mtcars", prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 37, 9);
+      assertDecimalBounds(result.getMetaData(), 1, 53, 25);
       assertTrue(result.next());
-      assertEquals(new BigDecimal("6.696876667"), result.getObject(1));
+      assertEquals(new BigDecimal("6.6968750000000000000000000"), result.getObject(1));
       assertFalse(result.next());
     }
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection,
             "SELECT gear, (" + quotient + ") / 3 s FROM mtcars GROUP BY gear ORDER BY gear", prepared)) {
-      assertDecimalBounds(result.getMetaData(), 2, 37, 9);
-      assertEquals(List.of(new BigDecimal("5.368890000"), new BigDecimal("8.177776667"), new BigDecimal("7.126666667")),
-          values(result, 2));
+      assertDecimalBounds(result.getMetaData(), 2, 53, 25);
+      assertEquals(List.of(new BigDecimal("5.3688888888888888888890000"), new BigDecimal("8.1777777777777777777776667"),
+          new BigDecimal("7.1266666666666666666666667")), values(result, 2));
       assertFalse(result.next());
     }
   }
@@ -1005,8 +1175,8 @@ class AggregateDivisionBoundsTest {
   /**
    * Checks that a quotient of two aggregate quotients composes the policy on the
    * bounded inner quotients: the outer division declares bounds from the inner
-   * quotients' declared types — the divisor quotient's 33 declared digits extend
-   * the scale to 39 — and computes at those bounds (ISO/IEC 9075-2 6.27 SR 1d,
+   * quotients' declared types — the divisor quotient's 49 declared digits extend
+   * the scale to 71 — and computes at those bounds (ISO/IEC 9075-2 6.27 SR 1d,
    * #381 review finding 1, #382 review).
    *
    * @param prepared
@@ -1024,16 +1194,17 @@ class AggregateDivisionBoundsTest {
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection, "SELECT (" + inner + ") / (" + other + ") s FROM mtcars WHERE 1 = 0",
             prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 73, 39);
+      assertDecimalBounds(result.getMetaData(), 1, 121, 71);
       assertTrue(result.next());
       assertNull(result.getObject(1));
       assertFalse(result.next());
     }
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
         ResultSet result = query(connection, "SELECT (" + inner + ") / (" + other + ") s FROM mtcars", prepared)) {
-      assertDecimalBounds(result.getMetaData(), 1, 73, 39);
+      assertDecimalBounds(result.getMetaData(), 1, 121, 71);
       assertTrue(result.next());
-      assertEquals(new BigDecimal("0.087077265647221356882610285652368246401"), result.getObject(1));
+      assertEquals(new BigDecimal("0.08707724397610759707981742086657366147011417968062196096490634015521935"),
+          result.getObject(1));
       assertFalse(result.next());
     }
   }
@@ -1055,9 +1226,13 @@ class AggregateDivisionBoundsTest {
   void havingWrappedAggregateQuotientComparesBoundedValue(boolean prepared) throws SQLException {
     String quotient = "SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)";
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
-      // 16.10667 / 3 is exactly 5.368890000 at the declared scale, while the
-      // DECIMAL64 division 16.106666... / 3 stays below the threshold.
-      assertEquals(List.of(3, 4, 5), havingGears(connection, "(" + quotient + ") / 3 > 5.3688899", prepared));
+      // The bounded quotient is 5.3688888888888888888890000 at the declared
+      // scale 25, one unit above a threshold at its last digit's scale; the
+      // predicate compares the bounded value, so gear 3 survives. The former
+      // DECIMAL64 gap is subsumed: the scale-25 quotient carries more digits
+      // than the approximate inference, and both exceed the exact 241.6 / 45.
+      assertEquals(List.of(3, 4, 5),
+          havingGears(connection, "(" + quotient + ") / 3 > 5.3688888888888888888889999", prepared));
     }
   }
 
@@ -1090,6 +1265,164 @@ class AggregateDivisionBoundsTest {
       assertDecimalBounds(result.getMetaData(), 1, 33, 5);
       assertTrue(result.next());
       assertEquals(new BigDecimal("321.45000"), result.getObject(1));
+    }
+  }
+
+  /**
+   * Checks that the reserved quotient scale stays inside the engine's exact-digit
+   * bound: every chained division divides at its own declared scale, and the cap
+   * keeps a long chain inside the bound instead of raising the bound's overflow
+   * for a quotient that lost no leading digit, while a wide declared pair
+   * composes to bounds that hold the full quotient (#382 review). Each step
+   * rounds at its own scale, so the chain keeps the exact quotient's leading
+   * digits and is checked within 10^-50 rather than digit for digit.
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void chainedDivisionStaysInsideTheExactDigitBound(boolean prepared) throws SQLException {
+    StringBuilder chain = new StringBuilder("SELECT 1");
+    for (int step = 0; step < 30; step++) {
+      chain.append(" / CAST(3 AS DECIMAL(38,37))");
+    }
+    chain.append(" s");
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
+        ResultSet result = query(connection, chain.toString(), prepared)) {
+      assertDecimalBounds(result.getMetaData(), 1, 2120, 1000);
+      assertTrue(result.next());
+      BigDecimal quotient = assertInstanceOf(BigDecimal.class, result.getObject(1));
+      BigDecimal exact = BigDecimal.ONE.divide(BigDecimal.valueOf(3).pow(30), 1000, RoundingMode.HALF_UP);
+      assertTrue(quotient.subtract(exact).abs().compareTo(BigDecimal.ONE.movePointLeft(50)) < 0,
+          "chained quotient drifted from the exact value: " + quotient);
+      assertFalse(result.next());
+    }
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
+        ResultSet result = query(connection, "SELECT CAST(1 AS DECIMAL(38,18)) / CAST(3 AS DECIMAL(38,18)) s",
+            prepared)) {
+      assertDecimalBounds(result.getMetaData(), 1, 95, 57);
+      assertTrue(result.next());
+      assertEquals(BigDecimal.ONE.divide(BigDecimal.valueOf(3), 57, RoundingMode.HALF_UP), result.getObject(1));
+      assertFalse(result.next());
+    }
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
+        ResultSet result = query(connection, "SELECT CAST(1 AS DECIMAL(600,300)) / CAST(3 AS DECIMAL(600,300)) + 0 s",
+            prepared)) {
+      assertDecimalBounds(result.getMetaData(), 1, 1502, 901);
+      assertTrue(result.next());
+      assertEquals(BigDecimal.ONE.divide(BigDecimal.valueOf(3), 901, RoundingMode.HALF_UP), result.getObject(1));
+      assertFalse(result.next());
+    }
+  }
+
+  /**
+   * Checks that an aggregate quotient with a large integer divisor keeps every
+   * group: the divisor product reserves the nineteen-digit capacity of its
+   * integer family, so the quotient scale keeps the significant digits of a ratio
+   * below one part in a hundred thousand and the predicate keeps all three gears
+   * (#382 review).
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void havingQuotientWithLargeIntegerDivisorKeepsEveryGroup(boolean prepared) throws SQLException {
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
+      assertEquals(List.of(3, 4, 5), havingGears(connection, "SUM(cyl) / (COUNT(*) * 100000) > 0", prepared));
+    }
+  }
+
+  /**
+   * Checks that an approximate numeric literal declines the exact quotient
+   * policy: the literal keeps its unknown inference (ISO/IEC 9075-2 6.27 SR 2
+   * with 5.3 SR 23), the quotient declares unknown decimal bounds and keeps the
+   * value inference of the main branch, and typing the literal itself stays #607.
+   * An aggregate over the declined quotient infers its bounds from the returned
+   * values, which is the declined state's correct declaration.
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void approximateLiteralDivisorDeclinesTheExactPolicy(boolean prepared) throws SQLException {
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
+      try (ResultSet result = query(connection, "SELECT cyl / 3.5e0 b FROM mtcars LIMIT 1", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 0, 0);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("1.714285714285714"), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT 3.5e0 / cyl b FROM mtcars LIMIT 1", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 0, 0);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("0.5833333333333333"), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT MIN(cyl / 3.5e0) s FROM mtcars", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 16, 15);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("1.142857142857143"), result.getObject(1));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * Checks that the aggregate argument channel resolves a quotient argument
+   * through the same policy as a plain projection: MIN and MAX of a quotient
+   * report the plain quotient's declared bounds instead of re-deriving the
+   * operand types through the argument schema (#382 review).
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void minMaxArgumentChannelMatchesPlainQuotientBounds(boolean prepared) throws SQLException {
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
+      try (ResultSet result = query(connection, "SELECT MIN(cyl / 3) s FROM mtcars", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 14, 4);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("1.3333"), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT MIN(cyl / hp) s FROM mtcars", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 21, 11);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("0.02388059701"), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT MIN(3 / cyl) s FROM mtcars", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 21, 11);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("0.37500000000"), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT MAX(CAST(mpg AS DECIMAL(10,1)) / 3) s FROM mtcars", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 14, 5);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("11.30000"), result.getObject(1));
+        assertFalse(result.next());
+      }
     }
   }
 

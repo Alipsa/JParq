@@ -6,6 +6,7 @@ import java.sql.SQLDataException;
 import java.sql.Types;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
+import se.alipsa.jparq.engine.NumericCasts;
 import se.alipsa.jparq.engine.Operation;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
 
@@ -134,17 +135,20 @@ public record NumericType(int jdbcType, int precision, int scale) {
    * Reports the implementation-defined decimal bounds of an exact quotient.
    * ISO/IEC 9075-2 6.27 SR 1d leaves the precision and scale of division
    * implementation-defined; this policy reserves the left operand's scale plus
-   * the greater of four fractional digits and the divisor's declared digit count
-   * plus one, and enough integer digits to hold the largest representable
-   * quotient. The divisor term keeps a small ratio's significant digits: a
-   * divisor declaring 100000 reserves seven fractional digits, so 4 / 100000 is
-   * 0.0000400 rather than 0.0000, while the normalized JDBC capacity of a column
-   * or whole-number expression declares no digits and keeps the plain increment.
-   * Every exact division with known operand bounds receives them, so the declared
-   * type is a fixed function of the operand declarations rather than of the
-   * returned rows (#381, #382). Per 6.27 general rule 5 b the quotient value is
-   * computed at these bounds and raises a numeric value out of range exception
-   * when it would lose leading significant digits.
+   * the greater of four fractional digits and the divisor's digit count plus one,
+   * and enough integer digits to hold the largest representable quotient. The
+   * divisor term keeps a small ratio's significant digits: a divisor declaring
+   * 100000 reserves seven fractional digits, so 4 / 100000 is 0.0000400 rather
+   * than 0.0000, and every divisor - decimal, column, cast, expression, or
+   * literal - reserves the fractional digits its smallest nonzero ratio needs, so
+   * an in-range quotient never rounds to zero. The reserved scale stays within
+   * the engine's exact-digit bound, so a chained division keeps its intermediate
+   * values inside that bound instead of raising the bound's overflow for a value
+   * that lost no leading digit. Every exact division with known operand bounds
+   * receives them, so the declared type is a fixed function of the operand
+   * declarations rather than of the returned rows (#381, #382). Per 6.27 general
+   * rule 5 b the quotient value is computed at these bounds and raises a numeric
+   * value out of range exception when it would lose leading significant digits.
    *
    * @param other
    *          the right operand type
@@ -159,28 +163,33 @@ public record NumericType(int jdbcType, int precision, int scale) {
     if (jdbcType == Types.DECIMAL && precision == 0 || other.jdbcType() == Types.DECIMAL && other.precision() == 0) {
       return null;
     }
-    int quotientScale = scale + Math.max(DIVISION_SCALE_INCREMENT, divisorDigits(other) + 1);
+    int quotientScale = Math.min(scale + Math.max(DIVISION_SCALE_INCREMENT, divisorDigits(other) + 1),
+        NumericCasts.MAX_DECIMAL_DIGITS);
     int integerDigits = jdbcType == Types.DECIMAL ? precision - scale : jdbcPrecision(jdbcType, precision);
     return of(Types.DECIMAL, integerDigits + other.scale + quotientScale, quotientScale);
   }
 
   /**
-   * Reports the digit count a divisor declares for the quotient scale: a decimal
-   * operand's declared precision or an integer literal's digit count. The
-   * normalized JDBC capacity of INTEGER (10) and BIGINT (19) is a convention
-   * carried by columns and whole-number expressions rather than a declaration of
-   * the divisor's digits, so it counts as zero and integer averages keep the
-   * plain increment (#381).
+   * Reports the digit count a divisor contributes to the quotient scale: a
+   * decimal operand's declared precision, or an integer operand's digit count,
+   * with the normalized JDBC capacity of a whole-number type counting as the
+   * divisor's digits because columns, casts, expressions, and whole-number
+   * literals all carry that capacity as their declaration. A ten-digit divisor
+   * therefore reserves eleven fractional digits and keeps a ratio as small as
+   * 10^-10 instead of rounding it to zero (#382 review).
    *
    * @param other
    *          the right operand type
-   * @return the divisor's declared digit count, or zero
+   * @return the divisor's digit count
    */
   private static int divisorDigits(NumericType other) {
-    boolean normalizedCapacity = other.jdbcType == Types.INTEGER || other.jdbcType == Types.BIGINT;
-    return normalizedCapacity && other.precision == jdbcPrecision(other.jdbcType, other.precision)
-        ? 0
-        : other.precision;
+    return switch (other.jdbcType) {
+      case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT -> {
+        int capacity = jdbcPrecision(other.jdbcType, 0);
+        yield other.precision <= 0 || other.precision >= capacity ? capacity : other.precision;
+      }
+      default -> other.precision;
+    };
   }
 
   /**

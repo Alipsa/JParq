@@ -378,8 +378,8 @@ class AggregateResultClausesTest {
                 : statement.executeQuery(sql + bounds)) {
           var metadata = result.getMetaData();
           assertEquals(Types.DECIMAL, metadata.getColumnType(2), bounds);
-          assertEquals(33, metadata.getPrecision(2), bounds);
-          assertEquals(5, metadata.getScale(2), bounds);
+          assertEquals(49, metadata.getPrecision(2), bounds);
+          assertEquals(21, metadata.getScale(2), bounds);
         }
       }
     }

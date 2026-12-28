@@ -3859,13 +3859,20 @@ public final class AggregateFunctions {
     /**
      * Reports the declared bounds of an exact quotient using the group's source
      * declarations, mirroring the metadata resolution so the reported type and the
-     * computed value agree (#381, #382).
+     * computed value agree (#381, #382). An approximate numeric literal operand
+     * makes the quotient approximate (ISO/IEC 9075-2 6.27 SR 2 with 5.3 SR 23), so
+     * the policy declines it exactly as the metadata resolution does while the
+     * literal's own typing stays #607.
      *
      * @param division
      *          the division expression
      * @return the quotient's declared bounds, or null when no policy applies
      */
     private NumericType quotientPolicy(BinaryExpression division) {
+      if (NumericExpressionTypes.isApproximateLiteral(division.getLeftExpression())
+          || NumericExpressionTypes.isApproximateLiteral(division.getRightExpression())) {
+        return null;
+      }
       NumericType left = declaredOperandType(division.getLeftExpression());
       NumericType right = declaredOperandType(division.getRightExpression());
       return left == null || right == null ? null : left.divisionReport(right);

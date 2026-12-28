@@ -821,25 +821,31 @@ JDBC types for arithmetic are derived before rows are read, including through de
 - JDBC precision is 10 for `INTEGER` and 19 for `BIGINT`; literal-specific digit bounds are kept internally for
   decimal arithmetic.
 - Exact division reports the implementation-defined bounds of ISO/IEC 9075-2 6.27 SR 1d: the quotient scale is the
-  left operand's scale plus the greater of four fractional digits and the divisor's declared digit count plus one,
-  and the precision reserves the left operand's integer digits plus the right operand's scale, so
-  `SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)` reports `DECIMAL(33,5)` and `CAST(mpg AS DECIMAL(10,1)) / 3` reports
+  left operand's scale plus the greater of four fractional digits and the divisor's digit count plus one, and the
+  precision reserves the left operand's integer digits plus the right operand's scale, so
+  `SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)` reports `DECIMAL(49,21)` and `CAST(mpg AS DECIMAL(10,1)) / 3` reports
   `DECIMAL(14,5)`, with or without rows, including HAVING-eliminated
   groups and materialization through CTEs, derived tables, and set operations
   ([#381](https://github.com/Alipsa/JParq/issues/381),
-  [#382](https://github.com/Alipsa/JParq/issues/382)). The divisor term keeps a small ratio's significant digits:
-  `2 / 30000` is `0.000067` as `DECIMAL(16,6)`, and `cyl / 100000 > 0` keeps every row. The normalized JDBC capacity
-  of `INTEGER` and `BIGINT` columns and whole-number expressions declares no digits, so integer averages such as
-  `SUM(n) / COUNT(*)` keep the plain increment. The bounds remain implementation-defined, so a single-digit divisor
-  keeps the plain four-digit increment and its quotients round at that scale: `1 / 3` returns `0.3333`, and per-row
-  rounding accumulates in aggregates, so `SUM(cyl / 7)` grouped by `gear` returns `16.0004` where the exact sum is
-  `16`. The policy applies at any expression depth — as a whole
+  [#382](https://github.com/Alipsa/JParq/issues/382)). The divisor's digit count is its declared precision, and a
+  whole-number type counts its normalized JDBC capacity — `INTEGER` 10 digits, `BIGINT` 19 digits — because columns,
+  casts, expressions, and whole-number literals all carry that capacity as their declaration. The divisor term keeps
+  a small ratio's significant digits: `2 / 30000` is `0.000067` as `DECIMAL(16,6)`, `cyl / 1000000000 > 0` keeps
+  every row, and integer averages such as `SUM(n) / COUNT(*)` report `DECIMAL(39,20)`. The digit count plus one
+  reserves enough fractional digits that every nonzero quotient of the declared bounds keeps at least one
+  significant digit at the declared scale, so an in-range quotient never rounds to zero. The bounds remain
+  implementation-defined, so a single-digit divisor keeps the plain four-digit increment and its quotients round at
+  that scale: `1 / 3` returns `0.3333`, and per-row rounding accumulates in aggregates, so `SUM(cyl / 7)` grouped by
+  `gear` returns `16.0004` where the exact sum is `16`. The reserved scale is capped at the engine's 1000 exact
+  digits, so a chained division keeps its intermediates inside that bound instead of raising its overflow for a
+  value that lost no leading digit. The policy applies at any expression depth — as a whole
   projection, a `HAVING` or `ORDER BY` operand, a window or scalar-subquery operand, or nested inside a wider
   expression — because the declared type of a division depends on its operands, not on its position.
   Per 6.27 general rule 5 b the quotient value is computed at those bounds: the division is performed directly to
   the declared scale with half-up rounding, and a quotient that would lose leading significant digits raises
-  `22003` instead of silently dropping them. A quotient with an unbounded decimal or approximate operand keeps the
-  previous inference (#467).
+  `22003` instead of silently dropping them. A quotient with an unbounded decimal operand keeps the previous
+  inference (#467), and so does a division with an approximate numeric literal such as `3.5e0` on either side;
+  typing the literal itself is #607.
 - Exact decimal arithmetic is bounded at 1000 exact digits (integer plus fractional digits) per operand
   ([#362](https://github.com/Alipsa/JParq/issues/362)), so a single extreme operand cannot rescale into multi-second,
   very large work. The bound covers:

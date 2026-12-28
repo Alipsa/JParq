@@ -410,7 +410,9 @@ class ArithmeticResultTypeTest {
 
   /**
    * Reports whole-number type precision while retaining narrower literal bounds
-   * internally for decimal arithmetic, and documents unary-sign promotion.
+   * internally for decimal arithmetic, and keeps signed literals interchangeable
+   * with their unsigned forms because a sign does not change a literal's declared
+   * digits (#382 review).
    *
    * @param pushdown
    *          whether both pushdown settings are enabled
@@ -427,9 +429,11 @@ class ArithmeticResultTypeTest {
         var result = statement.executeQuery("SELECT 1, 2147483648, -1, +1, 1.5, n, l FROM o WHERE id = 0")) {
       assertEquals(Types.INTEGER, result.getMetaData().getColumnType(1));
       assertEquals(10, result.getMetaData().getPrecision(1));
-      for (int column : List.of(2, 3, 4)) {
-        assertEquals(Types.BIGINT, result.getMetaData().getColumnType(column));
-        assertEquals(19, result.getMetaData().getPrecision(column));
+      assertEquals(Types.BIGINT, result.getMetaData().getColumnType(2));
+      assertEquals(19, result.getMetaData().getPrecision(2));
+      for (int column : List.of(3, 4)) {
+        assertEquals(Types.INTEGER, result.getMetaData().getColumnType(column));
+        assertEquals(10, result.getMetaData().getPrecision(column));
       }
       assertEquals(2, result.getMetaData().getPrecision(5));
       assertEquals(1, result.getMetaData().getScale(5));

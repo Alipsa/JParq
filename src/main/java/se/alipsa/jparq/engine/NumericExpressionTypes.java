@@ -204,9 +204,15 @@ public final class NumericExpressionTypes {
         return NumericType.of(Types.BIGINT, 0, 0);
       }
       NumericType operand = resolve(signed.getExpression(), columns, scalarSchemas, scalarNumbers, columnSchemas);
-      return operand == null
-          ? null
-          : operand.jdbcType() == Types.DECIMAL ? operand : operand.arithmetic(operand, Operation.ADD);
+      if (operand == null) {
+        return null;
+      }
+      // A sign does not change a literal's declared digit count, so a negative
+      // literal keeps the bounds of its digits and stays interchangeable with
+      // its positive form as a quotient operand (#382 review).
+      return operand.jdbcType() == Types.DECIMAL || signed.getExpression() instanceof LongValue
+          ? operand
+          : operand.arithmetic(operand, Operation.ADD);
     }
     if (expression instanceof net.sf.jsqlparser.expression.Function function && function.getName() != null) {
       if (CorrelatedBindings.matches(function)) {
@@ -261,6 +267,15 @@ public final class NumericExpressionTypes {
       }
       if (left == null || right == null) {
         return null;
+      }
+      if (operation == Operation.DIV
+          && (isApproximateLiteral(binary.getLeftExpression()) || isApproximateLiteral(binary.getRightExpression()))) {
+        // An approximate numeric literal makes the quotient approximate (ISO/IEC
+        // 9075-2 6.27 SR 2 with 5.3 SR 23); typing the literal itself stays #607,
+        // so the exact quotient policy declines the division: the quotient keeps
+        // unknown decimal bounds and its value inference instead of being rounded
+        // at decimal bounds.
+        return new NumericType(Types.DECIMAL, 0, 0);
       }
       return left.arithmetic(right, operation);
     }
@@ -494,6 +509,26 @@ public final class NumericExpressionTypes {
       return Operation.DIV;
     }
     return expression instanceof Modulo ? Operation.MOD : null;
+  }
+
+  /**
+   * Reports whether an expression is an approximate numeric literal, seen through
+   * parentheses and a sign. A scientific-notation literal such as 3.5e0 is an
+   * approximate numeric literal (ISO/IEC 9075-2 5.3 SR 23) even while #607 still
+   * resolves it to decimal bounds, so the exact quotient policy must decline it.
+   *
+   * @param expression
+   *          candidate expression
+   * @return whether the expression is an approximate numeric literal
+   */
+  public static boolean isApproximateLiteral(Expression expression) {
+    if (expression instanceof ParenthesedExpressionList<?> list && list.size() == 1) {
+      return isApproximateLiteral(list.getFirst());
+    }
+    if (expression instanceof SignedExpression signed) {
+      return isApproximateLiteral(signed.getExpression());
+    }
+    return expression instanceof DoubleValue;
   }
 
   /**

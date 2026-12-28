@@ -401,12 +401,13 @@ class TypeConformanceMatrixTest {
   /**
    * Reports the policy bounds of the aggregate quotient {@code SUM({x}) /
    * COUNT(*)} for an operand. The quotient policy reserves the left operand's
-   * scale plus four fractional digits and enough integer digits to hold the
-   * largest representable quotient. SUM of an exact integer operand declares
-   * BIGINT, so the bounds are DECIMAL(23,4); SUM of DECIMAL(5,2) declares
-   * DECIMAL(24,2), so the bounds are DECIMAL(28,6); SUM of an approximate operand
-   * stays approximate, where no exact policy applies and the division keeps its
-   * approximate inference.
+   * scale plus the greater of four fractional digits and the divisor's digit
+   * count plus one, where COUNT(*) declares the nineteen-digit capacity of
+   * BIGINT, and enough integer digits to hold the largest representable quotient.
+   * SUM of an exact integer operand declares BIGINT, so the bounds are
+   * DECIMAL(39,20); SUM of DECIMAL(5,2) declares DECIMAL(24,2), so the bounds are
+   * DECIMAL(44,22); SUM of an approximate operand stays approximate, where no
+   * exact policy applies and the division keeps its approximate inference.
    *
    * @param operand
    *          the operand
@@ -415,8 +416,8 @@ class TypeConformanceMatrixTest {
    */
   private static QuotientBounds quotientBounds(Operand operand) {
     return switch (operand.name()) {
-      case "SMALLINT", "INTEGER", "BIGINT" -> new QuotientBounds(Types.DECIMAL, 23, 4);
-      case "DECIMAL" -> new QuotientBounds(Types.DECIMAL, 28, 6);
+      case "SMALLINT", "INTEGER", "BIGINT" -> new QuotientBounds(Types.DECIMAL, 39, 20);
+      case "DECIMAL" -> new QuotientBounds(Types.DECIMAL, 44, 22);
       default -> new QuotientBounds(Types.DOUBLE, 0, 0);
     };
   }

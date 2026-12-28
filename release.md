@@ -6,11 +6,17 @@
   declarations at any expression depth instead of data-dependent `DECIMAL(0,0)` bounds or value-inferred
   precision and scale (#382). The #381 policy extends from aggregate operands to row-level, window-operand, and
   scalar-subquery-operand divisions: `CAST(mpg AS DECIMAL(10,1)) / 3` reports `DECIMAL(14,5)` and `7 / 2` returns
-  `3.5000` as `DECIMAL(14,4)`, with or without rows and in every query context, while quotients with an unbounded
-  decimal or approximate operand keep value inference (#467). The quotient scale reserves the left operand's
-  scale plus the greater of four fractional digits and the divisor's declared digit count plus one, so a small
-  ratio keeps its significant digits: `2 / 30000` returns `0.000067` as `DECIMAL(16,6)`, and `cyl / 100000 > 0`
-  keeps every row in the predicate.
+  `3.5000` as `DECIMAL(14,4)`, with or without rows, while quotients with an unbounded decimal operand or an
+  approximate numeric literal keep value inference (#467, #607). The quotient scale reserves the left operand's
+  scale plus the greater of four fractional digits and the divisor's digit count plus one, and a whole-number
+  divisor counts its normalized JDBC capacity — `INTEGER` 10 digits, `BIGINT` 19 digits — because columns, casts,
+  expressions, and whole-number literals all carry that capacity as their declaration. A small ratio keeps its
+  significant digits: `2 / 30000` returns `0.000067` as `DECIMAL(16,6)`, `cyl / 1000000000 > 0` keeps every row
+  in the predicate, and the reserved digit count plus one keeps at least one significant digit of every nonzero
+  quotient of the declared bounds at the declared scale, so an in-range quotient never rounds to zero. The
+  reserved scale is capped at the engine's 1000 exact digits, so a chained division stays inside that bound
+  instead of raising its overflow. Divisions inside a `VALUES` row constructor keep the row constructor's
+  value-based column inference, so their declared bounds do not survive that channel (#559).
   The bounds remain implementation-defined (ISO/IEC 9075-2 6.27 SR 1d), so single-digit divisors keep the plain
   four-digit increment and their quotients round at that scale: `1 / 3` now returns `0.3333` instead of
   `0.333333333333333`, `1 / 3 * 100` is `33.3300`, and per-row rounding accumulates in aggregates, so
@@ -20,9 +26,10 @@
 - **Behavior change:** Aggregate decimal division now reports declared quotient policy bounds instead of unknown
   `DECIMAL(0,0)` bounds on empty or filtered inputs, so metadata is available independently of row values (#381).
   Per ISO/IEC 9075-2 6.27 SR 1d the quotient bounds are implementation-defined: the scale is the left operand's
-  scale plus the quotient policy's fractional-digit increment (four for the usual `COUNT(*)` divisor; see the
-  #382 entry above) and the precision reserves the left operand's integer digits plus the right
-  operand's scale, so `SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)` reports `DECIMAL(33,5)` with or without rows,
+  scale plus the quotient policy's fractional-digit increment (see the #382 entry above; the usual `COUNT(*)`
+  divisor reserves twenty fractional digits through the nineteen-digit capacity of `BIGINT`) and the precision
+  reserves the left operand's integer digits plus the right operand's scale, so
+  `SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)` reports `DECIMAL(49,21)` with or without rows,
   including HAVING-eliminated groups and materialization through CTEs, derived tables, and set operations. The
   policy applies when either operand of a division contains an ordinary aggregate call, including quotients nested
   inside wider expressions and operands wrapping aggregates, because the declared type of a division depends on its
