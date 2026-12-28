@@ -523,11 +523,11 @@ SELECT a FROM employees e(a, b, c);                                 -- Parquet t
 ### Scalar subqueries
 
 - A scalar subquery must return exactly one column and at most one row. An empty one-column result is NULL.
-- Violations raise `SQLSyntaxErrorException` with SQLState `42000` in scalar expressions and `HAVING`, including
-  empty results with multiple columns.
-- Failures in select-list scalar subqueries keep this classification when reported by `ResultSet.next()` or
-  getters. Evaluation can be deferred until iteration or value access, so a successful `executeQuery()` does not
-  guarantee that a scalar subquery is valid.
+- Column counts are validated during planning in every scalar position, including select lists, comparison
+  operands, `CASE` branches, arithmetic, function arguments, `BETWEEN`, `HAVING`, and `ORDER BY`, before
+  predicate pushdown, empty grouping, or an empty projection can skip evaluation. Violations raise
+  `SQLSyntaxErrorException` with SQLState `42000`, even when the subquery result is empty.
+- Row-count violations remain runtime checks raised while the query executes.
 
 ### Predicate subqueries
 
