@@ -7,7 +7,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 import net.sf.jsqlparser.expression.AnyComparisonExpression;
+import net.sf.jsqlparser.expression.BinaryExpression;
 import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.expression.RowConstructor;
+import net.sf.jsqlparser.expression.operators.relational.Between;
+import net.sf.jsqlparser.expression.operators.relational.ExistsExpression;
 import net.sf.jsqlparser.expression.operators.relational.ExpressionList;
 import net.sf.jsqlparser.expression.operators.relational.InExpression;
 import net.sf.jsqlparser.schema.Table;
@@ -23,14 +27,17 @@ import net.sf.jsqlparser.statement.select.SetOperationList;
 import net.sf.jsqlparser.statement.select.Values;
 import net.sf.jsqlparser.statement.select.WithItem;
 
-/** Validates scalar predicate subquery degrees without executing their rows. */
-public final class PredicateSubqueryValidation {
+/** Validates scalar subquery degrees without executing their rows. */
+public final class SubqueryDegreeValidation {
   /** Prevents utility class instantiation. */
-  private PredicateSubqueryValidation() {
+  private SubqueryDegreeValidation() {
   }
 
   /**
-   * Checks predicate subqueries before filtering or grouping can skip them.
+   * Checks scalar subquery degrees before filtering, grouping, or an empty
+   * projection can skip their evaluation. Covers the select list, WHERE, HAVING,
+   * GROUP BY, ORDER BY, and every join ON condition, including the outer-join
+   * conditions the parser keeps out of the WHERE clause.
    *
    * @param query
    *          outer query plan
@@ -45,11 +52,31 @@ public final class PredicateSubqueryValidation {
     expressions.add(query.having());
     expressions.addAll(query.groupByExpressions());
     query.orderBy().forEach(key -> expressions.add(key.expression()));
+    query.tableReferences().forEach(reference -> collectJoinConditions(reference, expressions));
     visitExpressions(expressions, columns, Map.of());
   }
 
   /**
-   * Visits predicates in a lexical scope, including unevaluated CASE branches.
+   * Collects the ON conditions of a join reference and of its nested join group.
+   * The parser folds inner join conditions into the WHERE clause; outer-join and
+   * grouped conditions stay here and need explicit checking.
+   *
+   * @param reference
+   *          join reference whose conditions are collected
+   * @param expressions
+   *          collected expressions, modified in place
+   */
+  private static void collectJoinConditions(SqlParser.TableReference reference, List<Expression> expressions) {
+    if (reference.joinCondition() != null) {
+      expressions.add(reference.joinCondition());
+    }
+    reference.joinGroup().forEach(nested -> collectJoinConditions(nested, expressions));
+  }
+
+  /**
+   * Visits expressions in a lexical scope, including CASE branches that are never
+   * evaluated. Every subquery in a scalar position must have degree one (7.15 SR
+   * 2); table subqueries and row subqueries keep their position-specific rules.
    *
    * @param expressions
    *          expressions in the current scope
@@ -63,21 +90,142 @@ public final class PredicateSubqueryValidation {
     var visitor = new JSqlParserSupport.NamedArgumentVisitor() {
       @Override
       public <S> Void visit(InExpression in, S context) {
-        if (in.getRightExpression() instanceof Select nested
-            && !(ExpressionEvaluator.unwrapParenthesis(in.getLeftExpression()) instanceof ExpressionList<?>)) {
+        Expression right = in.getRightExpression();
+        boolean rowPredicand = isRowValue(in.getLeftExpression());
+        if (right instanceof Select nested && !rowPredicand) {
+          // A scalar predicand matches a one-column table subquery; row-value
+          // predicands keep their runtime degree rules (issue 388).
           requireSingleColumn(nested, columns, ctes);
         }
-        return super.visit(in, context);
+        if (in.getLeftExpression() != null) {
+          in.getLeftExpression().accept(this, context);
+        }
+        if (right instanceof Select nested) {
+          visitSelect(nested, columns, ctes);
+        } else if (right instanceof ExpressionList<?> list) {
+          for (Expression element : list) {
+            Select nestedElement = rowSubquery(element);
+            if (nestedElement != null) {
+              if (!rowPredicand) {
+                requireSingleColumn(nestedElement, columns, ctes);
+              }
+              visitSelect(nestedElement, columns, ctes);
+            } else if (element != null) {
+              element.accept(this, context);
+            }
+          }
+        } else if (right != null) {
+          right.accept(this, context);
+        }
+        return null;
+      }
+
+      @Override
+      protected <S> Void visitBinaryExpression(BinaryExpression binary, S context) {
+        // A subquery opposite a row value is a row subquery (7.15 SR 3,
+        // 8.2 SR 1): its degree belongs to runtime row-value evaluation, not
+        // the scalar rule (issue 388). The row value itself is still visited.
+        Expression left = binary.getLeftExpression();
+        Expression right = binary.getRightExpression();
+        if (isRowValue(left)) {
+          Select nested = rowSubquery(right);
+          if (nested != null) {
+            left.accept(this, context);
+            visitSelect(nested, columns, ctes);
+            return null;
+          }
+        } else if (isRowValue(right)) {
+          Select nested = rowSubquery(left);
+          if (nested != null) {
+            visitSelect(nested, columns, ctes);
+            right.accept(this, context);
+            return null;
+          }
+        }
+        return super.visitBinaryExpression(binary, context);
+      }
+
+      @Override
+      public <S> Void visit(Between between, S context) {
+        if (isRowValue(between.getLeftExpression())) {
+          // Row subqueries between row bounds keep their runtime degree rules
+          // (issue 388); visit the bound interiors without a degree check.
+          Expression start = between.getBetweenExpressionStart();
+          Select startSubquery = rowSubquery(start);
+          if (startSubquery != null) {
+            visitSelect(startSubquery, columns, ctes);
+          } else if (start != null) {
+            start.accept(this, context);
+          }
+          Expression end = between.getBetweenExpressionEnd();
+          Select endSubquery = rowSubquery(end);
+          if (endSubquery != null) {
+            visitSelect(endSubquery, columns, ctes);
+          } else if (end != null) {
+            end.accept(this, context);
+          }
+          if (between.getLeftExpression() != null) {
+            between.getLeftExpression().accept(this, context);
+          }
+          return null;
+        }
+        return super.visit(between, context);
       }
 
       @Override
       public <S> Void visit(AnyComparisonExpression any, S context) {
         requireSingleColumn(any.getSelect(), columns, ctes);
-        return visit(any.getSelect(), context);
+        visitSelect(any.getSelect(), columns, ctes);
+        return null;
+      }
+
+      @Override
+      public <S> Void visit(ExistsExpression exists, S context) {
+        // EXISTS tests row existence, so any degree is legal; validate the
+        // subquery interior without a degree check.
+        Expression right = exists.getRightExpression();
+        if (right instanceof Select nested) {
+          visitSelect(nested, columns, ctes);
+        } else if (right != null) {
+          right.accept(this, context);
+        }
+        return null;
+      }
+
+      @Override
+      public <S> Void visit(net.sf.jsqlparser.expression.Function function, S context) {
+        if (!"ARRAY".equalsIgnoreCase(function.getName())) {
+          return super.visit(function, context);
+        }
+        // ARRAY(<table subquery>) collects the subquery's rows into an array;
+        // 6.38 SR 3a requires degree one there. Keep the runtime ARRAY wording
+        // in the diagnostic, and visit the interior and any value arguments
+        // normally.
+        List<Expression> parameters = new ArrayList<>();
+        if (function.getParameters() != null) {
+          parameters.addAll(function.getParameters());
+        }
+        if (function.getNamedParameters() != null) {
+          parameters.addAll(function.getNamedParameters());
+        }
+        if (function.getChainedParameters() != null) {
+          parameters.addAll(function.getChainedParameters());
+        }
+        for (Expression parameter : parameters) {
+          if (parameter instanceof Select nested) {
+            requireArraySingleColumn(nested, columns, ctes);
+            visitSelect(nested, columns, ctes);
+          } else if (parameter != null) {
+            parameter.accept(this, context);
+          }
+        }
+        return null;
       }
 
       @Override
       public <S> Void visit(Select nested, S context) {
+        // Every remaining expression position is a scalar subquery.
+        requireSingleColumn(nested, columns, ctes);
         visitSelect(nested, columns, ctes);
         return null;
       }
@@ -167,7 +315,7 @@ public final class PredicateSubqueryValidation {
    * Rejects a known non-scalar degree; unresolved sources retain runtime checks.
    *
    * @param select
-   *          predicate subquery
+   *          subquery whose degree is checked
    * @param columns
    *          source schema resolver
    * @param ctes
@@ -181,6 +329,59 @@ public final class PredicateSubqueryValidation {
     if (count != null && count != 1) {
       throw SqlExceptions.syntaxFailure("Subquery must return exactly one column: " + SqlExceptions.describe(select));
     }
+  }
+
+  /**
+   * Rejects a known non-scalar degree inside an ARRAY subquery, keeping the
+   * runtime ARRAY wording for a consistent diagnostic (6.38 SR 3a).
+   *
+   * @param select
+   *          subquery whose degree is checked
+   * @param columns
+   *          source schema resolver
+   * @param ctes
+   *          visible CTE declarations
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when the degree differs from one
+   */
+  private static void requireArraySingleColumn(Select select, Function<Table, Set<String>> columns,
+      Map<Identifier, WithItem<?>> ctes) {
+    Integer count = degree(select, columns, ctes);
+    if (count != null && count != 1) {
+      throw SqlExceptions
+          .syntaxFailure("ARRAY subquery must return exactly one column: " + SqlExceptions.describe(select));
+    }
+  }
+
+  /**
+   * Identifies row value constructors and parenthesized row lists, whose opposite
+   * subquery is a row subquery rather than a scalar one (7.15 SR 3). The parser
+   * represents an explicit ROW(...) constructor (7.1 Format) as an ordinary
+   * function call in comparison operands, so both shapes count.
+   *
+   * @param expression
+   *          operand to inspect, or null
+   * @return whether the operand is a row value
+   */
+  private static boolean isRowValue(Expression expression) {
+    Expression unwrapped = ExpressionEvaluator.unwrapParenthesis(expression);
+    return unwrapped instanceof ExpressionList<?> || unwrapped instanceof RowConstructor<?>
+        || unwrapped instanceof net.sf.jsqlparser.expression.Function function
+            && "ROW".equalsIgnoreCase(function.getName());
+  }
+
+  /**
+   * Resolves a row subquery opposite a row value: a query primary that the parser
+   * may wrap in parentheses or a single-element list (7.13 Format), so
+   * {@code ((SELECT a, b))} still denotes one subquery.
+   *
+   * @param expression
+   *          operand to inspect, or null
+   * @return the subquery, or null when the operand is not a subquery
+   */
+  private static Select rowSubquery(Expression expression) {
+    Expression unwrapped = ExpressionEvaluator.unwrapParenthesis(expression);
+    return unwrapped instanceof Select select ? select : null;
   }
 
   /**

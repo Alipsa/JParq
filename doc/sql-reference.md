@@ -523,11 +523,19 @@ SELECT a FROM employees e(a, b, c);                                 -- Parquet t
 ### Scalar subqueries
 
 - A scalar subquery must return exactly one column and at most one row. An empty one-column result is NULL.
-- Violations raise `SQLSyntaxErrorException` with SQLState `42000` in scalar expressions and `HAVING`, including
-  empty results with multiple columns.
-- Failures in select-list scalar subqueries keep this classification when reported by `ResultSet.next()` or
-  getters. Evaluation can be deferred until iteration or value access, so a successful `executeQuery()` does not
-  guarantee that a scalar subquery is valid.
+- Column counts are checked before any row is read in the scalar positions of a query plan, including select lists,
+  comparison operands, `CASE` branches, arithmetic, function arguments, `BETWEEN`, join `ON` conditions, `HAVING`,
+  and `ORDER BY`, so predicate pushdown, empty grouping, or an empty projection cannot skip the check. Violations
+  raise `SQLSyntaxErrorException` with SQLState `42000`, even when the subquery result is empty.
+- `ARRAY(<table subquery>)` requires degree one as well (6.38 SR 3a) and reports the same `42000` classification
+  when the degree is known; an unresolvable wildcard degree defers to the runtime check.
+- A subquery opposite a row value — a parenthesized column list or an explicit `ROW(...)` constructor — is a row
+  subquery and keeps the runtime row-value rules tracked in #388. Parentheses around the subquery itself, as in
+  `((SELECT a, b))`, do not change this.
+- Statements with `?` parameters, set operations, and correlated `LATERAL` bodies validate when the statement is
+  executed rather than when it is prepared; both moments precede reading any row. Subqueries inside named `WINDOW`
+  definitions are not validated (#638).
+- Row-count violations remain runtime checks raised while the query executes.
 
 ### Predicate subqueries
 

@@ -567,10 +567,11 @@ class SqlExceptionsTest {
         // a nested aggregate over an outer value fails at preparation
         Arguments.of("SELECT o.cyl FROM mtcars o CROSS JOIN LATERAL (SELECT SUM(SUM(o.cyl)) AS s FROM mtcars a"
             + " WHERE a.cyl = o.cyl) l", "42000"),
-        // an ARRAY subquery projecting several outer columns fails at evaluation;
-        // the missing top-level classification is issue #389
+        // an ARRAY subquery projecting several outer columns fails when the
+        // LATERAL body prepares, classified 42000; unresolvable ARRAY degrees
+        // remain the issue #389 classification gap
         Arguments.of("SELECT o.cyl FROM mtcars o CROSS JOIN LATERAL (SELECT ARRAY(SELECT o.cyl, o.mpg) AS x FROM"
-            + " mtcars a WHERE a.cyl = o.cyl) l", null),
+            + " mtcars a WHERE a.cyl = o.cyl) l", "42000"),
         // an NTILE bucket reading an outer value below zero fails at evaluation;
         // the missing top-level classification is issue #583
         Arguments.of("SELECT o.cyl FROM mtcars o CROSS JOIN LATERAL (SELECT NTILE(o.cyl - 100) OVER (ORDER BY"
@@ -618,10 +619,9 @@ class SqlExceptionsTest {
    *          failing correlated LATERAL query
    * @param state
    *          expected top-level SQLState, or null pinning a known classification
-   *          gap (issue #389 for the ARRAY case, issue #416 for the
-   *          EXISTS-with-LATERAL case, issue #583 for the NTILE case, issue #586
-   *          for the NTH_VALUE case, issue #590 for the LAG case, issue #591 for
-   *          the ROWS and RANGE frame offset cases)
+   *          gap (issue #416 for the EXISTS-with-LATERAL case, issue #583 for the
+   *          NTILE case, issue #586 for the NTH_VALUE case, issue #590 for the
+   *          LAG case, issue #591 for the ROWS and RANGE frame offset cases)
    * @throws Exception
    *           if fixture lookup or connection setup fails
    */
