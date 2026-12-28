@@ -7,7 +7,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 import net.sf.jsqlparser.expression.AnyComparisonExpression;
+import net.sf.jsqlparser.expression.BinaryExpression;
 import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.expression.RowConstructor;
+import net.sf.jsqlparser.expression.operators.relational.Between;
 import net.sf.jsqlparser.expression.operators.relational.ExistsExpression;
 import net.sf.jsqlparser.expression.operators.relational.ExpressionList;
 import net.sf.jsqlparser.expression.operators.relational.InExpression;
@@ -32,7 +35,9 @@ public final class SubqueryDegreeValidation {
 
   /**
    * Checks scalar subquery degrees before filtering, grouping, or an empty
-   * projection can skip their evaluation.
+   * projection can skip their evaluation. Covers the select list, WHERE, HAVING,
+   * GROUP BY, ORDER BY, and every join ON condition, including the outer-join
+   * conditions the parser keeps out of the WHERE clause.
    *
    * @param query
    *          outer query plan
@@ -47,13 +52,31 @@ public final class SubqueryDegreeValidation {
     expressions.add(query.having());
     expressions.addAll(query.groupByExpressions());
     query.orderBy().forEach(key -> expressions.add(key.expression()));
+    query.tableReferences().forEach(reference -> collectJoinConditions(reference, expressions));
     visitExpressions(expressions, columns, Map.of());
+  }
+
+  /**
+   * Collects the ON conditions of a join reference and of its nested join group.
+   * The parser folds inner join conditions into the WHERE clause; outer-join and
+   * grouped conditions stay here and need explicit checking.
+   *
+   * @param reference
+   *          join reference whose conditions are collected
+   * @param expressions
+   *          collected expressions, modified in place
+   */
+  private static void collectJoinConditions(SqlParser.TableReference reference, List<Expression> expressions) {
+    if (reference.joinCondition() != null) {
+      expressions.add(reference.joinCondition());
+    }
+    reference.joinGroup().forEach(nested -> collectJoinConditions(nested, expressions));
   }
 
   /**
    * Visits expressions in a lexical scope, including CASE branches that are never
    * evaluated. Every subquery in a scalar position must have degree one (7.15 SR
-   * 2); table subqueries keep their position-specific rules.
+   * 2); table subqueries and row subqueries keep their position-specific rules.
    *
    * @param expressions
    *          expressions in the current scope
@@ -68,8 +91,8 @@ public final class SubqueryDegreeValidation {
       @Override
       public <S> Void visit(InExpression in, S context) {
         Expression right = in.getRightExpression();
-        if (right instanceof Select nested
-            && !(ExpressionEvaluator.unwrapParenthesis(in.getLeftExpression()) instanceof ExpressionList<?>)) {
+        boolean rowPredicand = isRowValue(in.getLeftExpression());
+        if (right instanceof Select nested && !rowPredicand) {
           // A scalar predicand matches a one-column table subquery; row-value
           // predicands keep their runtime degree rules (issue 388).
           requireSingleColumn(nested, columns, ctes);
@@ -79,10 +102,61 @@ public final class SubqueryDegreeValidation {
         }
         if (right instanceof Select nested) {
           visitSelect(nested, columns, ctes);
+        } else if (right instanceof ExpressionList<?> list) {
+          for (Expression element : list) {
+            if (element instanceof Select nestedElement) {
+              if (!rowPredicand) {
+                requireSingleColumn(nestedElement, columns, ctes);
+              }
+              visitSelect(nestedElement, columns, ctes);
+            } else if (element != null) {
+              element.accept(this, context);
+            }
+          }
         } else if (right != null) {
           right.accept(this, context);
         }
         return null;
+      }
+
+      @Override
+      protected <S> Void visitBinaryExpression(BinaryExpression binary, S context) {
+        // A subquery opposite a row value is a row subquery (7.15 SR 3,
+        // 8.2 SR 1): its degree belongs to runtime row-value evaluation, not
+        // the scalar rule (issue 388). The row value itself is still visited.
+        if (isRowValue(binary.getLeftExpression()) && binary.getRightExpression() instanceof Select nested) {
+          binary.getLeftExpression().accept(this, context);
+          visitSelect(nested, columns, ctes);
+        } else if (isRowValue(binary.getRightExpression()) && binary.getLeftExpression() instanceof Select nested) {
+          visitSelect(nested, columns, ctes);
+          binary.getRightExpression().accept(this, context);
+        } else {
+          return super.visitBinaryExpression(binary, context);
+        }
+        return null;
+      }
+
+      @Override
+      public <S> Void visit(Between between, S context) {
+        if (isRowValue(between.getLeftExpression())) {
+          // Row subqueries between row bounds keep their runtime degree rules
+          // (issue 388); visit the bound interiors without a degree check.
+          if (between.getBetweenExpressionStart() instanceof Select nested) {
+            visitSelect(nested, columns, ctes);
+          } else if (between.getBetweenExpressionStart() != null) {
+            between.getBetweenExpressionStart().accept(this, context);
+          }
+          if (between.getBetweenExpressionEnd() instanceof Select nested) {
+            visitSelect(nested, columns, ctes);
+          } else if (between.getBetweenExpressionEnd() != null) {
+            between.getBetweenExpressionEnd().accept(this, context);
+          }
+          if (between.getLeftExpression() != null) {
+            between.getLeftExpression().accept(this, context);
+          }
+          return null;
+        }
+        return super.visit(between, context);
       }
 
       @Override
@@ -110,9 +184,10 @@ public final class SubqueryDegreeValidation {
         if (!"ARRAY".equalsIgnoreCase(function.getName())) {
           return super.visit(function, context);
         }
-        // ARRAY(subquery) collects the subquery's rows into an array, so its
-        // degree belongs to the runtime ARRAY validation rather than the scalar
-        // rule; visit the interior and any value arguments normally.
+        // ARRAY(<table subquery>) collects the subquery's rows into an array;
+        // 6.38 SR 3a requires degree one there. Keep the runtime ARRAY wording
+        // in the diagnostic, and visit the interior and any value arguments
+        // normally.
         List<Expression> parameters = new ArrayList<>();
         if (function.getParameters() != null) {
           parameters.addAll(function.getParameters());
@@ -125,6 +200,7 @@ public final class SubqueryDegreeValidation {
         }
         for (Expression parameter : parameters) {
           if (parameter instanceof Select nested) {
+            requireArraySingleColumn(nested, columns, ctes);
             visitSelect(nested, columns, ctes);
           } else if (parameter != null) {
             parameter.accept(this, context);
@@ -240,6 +316,41 @@ public final class SubqueryDegreeValidation {
     if (count != null && count != 1) {
       throw SqlExceptions.syntaxFailure("Subquery must return exactly one column: " + SqlExceptions.describe(select));
     }
+  }
+
+  /**
+   * Rejects a known non-scalar degree inside an ARRAY subquery, keeping the
+   * runtime ARRAY wording for a consistent diagnostic (6.38 SR 3a).
+   *
+   * @param select
+   *          subquery whose degree is checked
+   * @param columns
+   *          source schema resolver
+   * @param ctes
+   *          visible CTE declarations
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when the degree differs from one
+   */
+  private static void requireArraySingleColumn(Select select, Function<Table, Set<String>> columns,
+      Map<Identifier, WithItem<?>> ctes) {
+    Integer count = degree(select, columns, ctes);
+    if (count != null && count != 1) {
+      throw SqlExceptions
+          .syntaxFailure("ARRAY subquery must return exactly one column: " + SqlExceptions.describe(select));
+    }
+  }
+
+  /**
+   * Identifies row value constructors and parenthesized row lists, whose opposite
+   * subquery is a row subquery rather than a scalar one (7.15 SR 3).
+   *
+   * @param expression
+   *          operand to inspect, or null
+   * @return whether the operand is a row value
+   */
+  private static boolean isRowValue(Expression expression) {
+    Expression unwrapped = ExpressionEvaluator.unwrapParenthesis(expression);
+    return unwrapped instanceof ExpressionList<?> || unwrapped instanceof RowConstructor<?>;
   }
 
   /**

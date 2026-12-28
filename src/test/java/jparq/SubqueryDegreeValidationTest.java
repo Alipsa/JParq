@@ -1,6 +1,5 @@
 package jparq;
 
-import static jparq.support.QueryTestSupport.rootCause;
 import static jparq.support.QueryTestSupport.rows;
 import static jparq.support.QueryTestSupport.writeIntegerFixture;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -161,8 +160,45 @@ class SubqueryDegreeValidationTest {
   }
 
   /**
+   * Rejects invalid scalar subquery degrees in join ON conditions, including
+   * outer joins and nested join groups whose conditions the parser keeps out of
+   * the WHERE clause (issue 387 review).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void rejectsUnevaluatedJoinConditions(boolean predicate, boolean projection) throws Exception {
+    writeIntegerFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (String sql : List.of(
+          "SELECT a.n FROM o a LEFT JOIN o b ON a.n = b.n AND a.n = (SELECT n, n FROM o) WHERE a.n = 99",
+          "SELECT a.n FROM (SELECT n FROM o WHERE FALSE) a LEFT JOIN o b ON a.n = (SELECT n, n FROM o)",
+          "SELECT a.n FROM o a JOIN o b ON a.n = b.n AND a.n = (SELECT n, n FROM o) WHERE a.n = 99",
+          "SELECT a.n FROM o a RIGHT JOIN o b ON a.n = b.n AND a.n = (SELECT n, n FROM o) WHERE a.n = 99",
+          "SELECT a.n FROM o a FULL JOIN o b ON a.n = b.n AND a.n = (SELECT n, n FROM o) WHERE a.n = 99",
+          "SELECT x.n FROM (o a JOIN o b ON a.n = b.n AND a.n = (SELECT n, n FROM o)) x WHERE x.n = 99")) {
+        assertPrepareRejectsDegree(connection, sql);
+      }
+      // Degree-one ON subqueries keep outer joins working.
+      assertEquals(List.of(List.of(3)),
+          rows(connection,
+              "SELECT a.n FROM o a LEFT JOIN o b ON a.n = b.n AND a.n = (SELECT n FROM o WHERE n = 3) WHERE a.n = 3",
+              false));
+    }
+  }
+
+  /**
    * Keeps degree-one scalar subqueries working in every scalar position and
-   * leaves the row-cardinality and ARRAY degree checks at runtime.
+   * leaves the row-cardinality check at runtime.
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -202,8 +238,9 @@ class SubqueryDegreeValidationTest {
   }
 
   /**
-   * Keeps the row-collecting ARRAY subquery form on its runtime degree validation
-   * instead of the scalar rule.
+   * Keeps row subqueries opposite row values on their runtime degree rules:
+   * preparation must not apply the scalar degree rule to a row subquery (7.15 SR
+   * 3, 8.2 SR 1; row-value evaluation is issue 388).
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -216,20 +253,112 @@ class SubqueryDegreeValidationTest {
   @CsvSource({
       "true,true", "true,false", "false,true", "false,false"
   })
-  void defersArraySubqueryDegreesToRuntime(boolean predicate, boolean projection) throws Exception {
+  void preservesRowSubqueryDegrees(boolean predicate, boolean projection) throws Exception {
+    writeIntegerFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (String sql : List.of("SELECT n FROM o WHERE (n, n) = (SELECT n, n FROM o)",
+          "SELECT n FROM o WHERE (n, n) <> (SELECT n, n FROM o)",
+          "SELECT n FROM o WHERE (n, n) BETWEEN (SELECT 1, 1) AND (SELECT 3, 3)",
+          "SELECT n FROM o WHERE (n, n) IN ((SELECT n, n FROM o), (4, 4))",
+          "SELECT n FROM o WHERE (n, n) IN (SELECT n, n FROM o)",
+          "SELECT n FROM o WHERE (n, n) IS DISTINCT FROM (SELECT n, n FROM o)")) {
+        assertDoesNotThrow(() -> {
+          try (var ignored = connection.prepareStatement(sql)) {
+            // Row subqueries keep their runtime degree rules (issue 388).
+          }
+        }, sql);
+      }
+      // Row-value evaluation keeps its existing runtime behavior.
+      var error = assertThrows(SQLException.class,
+          () -> rows(connection, "SELECT n FROM o WHERE (n, n) = (SELECT n, n FROM o)", false));
+      assertEquals("42000", error.getSQLState());
+    }
+  }
+
+  /**
+   * Validates scalar subquery degrees before any row is read for statements whose
+   * planning is deferred to execution: bound parameters, set-operation branches,
+   * and correlated LATERAL bodies with an empty outer input.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void validatesDeferredStatementsBeforeReadingRows(boolean predicate, boolean projection) throws Exception {
+    writeIntegerFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      // Bound parameters re-plan at execution; validation still precedes rows.
+      try (var statement = connection.prepareStatement("SELECT n FROM o WHERE n = ? AND n = (SELECT n, n FROM o)")) {
+        statement.setInt(1, 99);
+        var error = assertThrows(SQLException.class, statement::executeQuery);
+        assertEquals("42000", error.getSQLState());
+        assertTrue(error.getMessage().contains("exactly one column"), error.getMessage());
+      }
+      // Set-operation branches validate when their components prepare.
+      try (var statement = connection
+          .prepareStatement("SELECT (SELECT n, n FROM o) FROM o WHERE FALSE UNION ALL SELECT 1")) {
+        var error = assertThrows(SQLException.class, statement::executeQuery);
+        assertEquals("42000", error.getSQLState());
+        assertTrue(error.getMessage().contains("exactly one column"), error.getMessage());
+      }
+      // A LATERAL body validates even when the outer input is empty.
+      try (var statement = connection.prepareStatement("SELECT l.x FROM (SELECT n FROM o WHERE FALSE) s"
+          + " CROSS JOIN LATERAL (SELECT (SELECT n, n FROM o) AS x, 1 AS y FROM o WHERE s.n > 10) l")) {
+        var error = assertThrows(SQLException.class, statement::executeQuery);
+        assertEquals("42000", error.getSQLState());
+        assertTrue(error.getMessage().contains("exactly one column"), error.getMessage());
+      }
+    }
+  }
+
+  /**
+   * Rejects multi-column ARRAY subqueries at prepare time: 6.38 SR 3a requires
+   * degree one inside an ARRAY table subquery, and the diagnostic keeps the
+   * runtime ARRAY wording. Unresolvable degrees stay deferred to runtime.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void rejectsArraySubqueryDegreesAtPrepareTime(boolean predicate, boolean projection) throws Exception {
     writeIntegerFixture(directory);
     String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
     try (var connection = DriverManager.getConnection(url)) {
       for (String sql : List.of("SELECT ARRAY(SELECT n, n FROM o) FROM o",
           "SELECT n FROM o WHERE n = ANY(ARRAY(SELECT n, n FROM o))")) {
-        try (var ignored = connection.prepareStatement(sql)) {
-          // ARRAY collects the subquery's rows, so preparation must not apply
-          // the scalar degree rule to it.
-        }
-        SQLException error = assertThrows(SQLException.class, () -> rows(connection, sql, false), sql);
-        assertTrue(rootCause(error).getMessage().contains("ARRAY subquery must return exactly one column"),
-            error.getMessage());
+        var error = assertThrows(SQLSyntaxErrorException.class, () -> {
+          try (var ignored = connection.prepareStatement(sql)) {
+            // The ARRAY subquery degree is a syntax rule, checked before rows.
+          }
+        }, sql);
+        assertEquals("42000", error.getSQLState(), sql);
+        assertTrue(error.getMessage().contains("ARRAY subquery must return exactly one column"), error.getMessage());
       }
+      // Degree-one ARRAY subqueries keep working in both positions.
+      assertEquals(List.of(List.of(1), List.of(1), List.of(2), List.of(3)),
+          rows(connection, "SELECT n FROM o WHERE n = ANY(ARRAY(SELECT n FROM o)) ORDER BY n", false));
+      // An unresolvable wildcard degree defers to the runtime ARRAY check.
+      assertDoesNotThrow(() -> {
+        try (var ignored = connection.prepareStatement("SELECT ARRAY(SELECT a.* FROM o a NATURAL JOIN o b) FROM o")) {
+          // Preparation must not reject a degree it cannot resolve.
+        }
+      });
     }
   }
 
