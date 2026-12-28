@@ -276,14 +276,17 @@ class JParqGetterConversionTest {
   }
 
   /**
-   * Converts and classifies LATERAL derived tables that materialize numeric
-   * expressions as VARCHAR.
+   * Converts LATERAL-materialized exact quotients with their declared bounds: the
+   * quotient declares its policy bounds (#382), so it needs no value inference
+   * and the LATERAL column keeps its DECIMAL declaration instead of materializing
+   * as VARCHAR text (#475 no longer applies to it). Non-numeric materialized text
+   * still fails the numeric getters.
    *
    * @throws SQLException
    *           if query execution fails
    */
   @Test
-  void convertsLateralMaterializedText() throws SQLException {
+  void convertsLateralMaterializedQuotient() throws SQLException {
     String sql = "SELECT x.v FROM (VALUES (1), (2)) AS a(n) "
         + "CROSS JOIN LATERAL (SELECT a.n / 1 AS v FROM (VALUES (1)) AS seed(z)) x ORDER BY x.v";
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
@@ -291,20 +294,11 @@ class JParqGetterConversionTest {
         var result = statement.executeQuery(sql)) {
       for (int expected = 1; expected <= 2; expected++) {
         assertTrue(result.next());
-        assertInstanceOf(String.class, result.getObject(1));
+        assertInstanceOf(BigDecimal.class, result.getObject(1));
         for (boolean byLabel : List.of(false, true)) {
           assertEquals(0,
               (byLabel ? result.getBigDecimal("v") : result.getBigDecimal(1)).compareTo(BigDecimal.valueOf(expected)));
-          if (expected == 1) {
-            assertTrue(byLabel ? result.getBoolean("v") : result.getBoolean(1));
-          } else {
-            // #475: the LATERAL table materializes the DECIMAL quotient as
-            // VARCHAR text '2', which is not a JDBC boolean form; the same
-            // expression outside LATERAL is DECIMAL and converts to true.
-            var failure = assertThrows(SQLDataException.class, () -> readBoolean(result, byLabel));
-            assertEquals("22018", failure.getSQLState());
-            assertTrue(failure.getMessage().contains("as BOOLEAN"), failure::getMessage);
-          }
+          assertTrue(byLabel ? result.getBoolean("v") : result.getBoolean(1));
           assertFalse(result.wasNull());
         }
       }

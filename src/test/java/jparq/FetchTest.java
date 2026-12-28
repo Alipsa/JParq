@@ -17,6 +17,7 @@ import java.sql.ResultSet;
 import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLSyntaxErrorException;
 import java.sql.Statement;
 import java.sql.Types;
 import java.util.ArrayList;
@@ -231,9 +232,7 @@ public class FetchTest {
 
   /**
    * Verifies the PERCENT value scales the cardinality with ceiling rounding and
-   * that counts above the cardinality clamp to the full result. A literal that
-   * overflows DOUBLE, such as 1e400, clamps to 100% like the bound-parameter
-   * path.
+   * that counts above the cardinality clamp to the full result.
    *
    * @param sql
    *          the query to execute
@@ -247,7 +246,6 @@ public class FetchTest {
       "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1 PERCENT ROWS ONLY | 1",
       "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 100 PERCENT ROWS ONLY | 32",
       "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 200 PERCENT ROWS ONLY | 32",
-      "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1e400 PERCENT ROWS ONLY | 32",
       "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 0 PERCENT ROWS ONLY | 0"
   })
   void fetchPercentCardinalityBoundaries(String sql, int expectedRows) throws SQLException {
@@ -255,42 +253,83 @@ public class FetchTest {
   }
 
   /**
-   * Verifies PERCENT literals parse exactly instead of through the engine's
-   * double parsing: a magnitude that underflows DOUBLE retains a single row like
-   * the same value bound as a parameter, an exact decimal with more than 324
-   * leading fractional zeros does the same, a huge magnitude clamps to the full
-   * result, and a zero of any scale retains no rows.
+   * Verifies each PERCENT literal form takes its standard value: an approximate
+   * numeric literal (text with an exponent) takes its approximate value, so a
+   * magnitude that underflows DOUBLE is the rounded zero of 5.3 GR 5 and gives
+   * FFRC = CEILING(0 * 32 / 100) = 0 (7.13 GR 7 b ii) exactly like a zero of any
+   * scale, while an exact decimal without an exponent with more than 324 leading
+   * fractional zeros keeps its exact nonzero value and retains a single row. The
+   * zero row count yields an empty result per the engine convention; the 7.13 GR
+   * 7 c data exception for a computed count below one is tracked engine-wide in
+   * [#757](https://github.com/Alipsa/JParq/issues/757), so flip these zero-count
+   * assertions to 2201W when it is fixed. A magnitude that overflows DOUBLE never
+   * reaches this path: the approximate numeric literal is rejected as a syntax
+   * error at prepare time (5.3 SR 23, NOTE 111), covered by
+   * {@link #fetchPercentOverflowingLiteralRejected()}.
    *
    * @throws SQLException
    *           if the query fails
    */
   @Test
-  void fetchPercentLiteralParsesExactly() throws SQLException {
-    assertEquals(1, countRows("SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1e-400 PERCENT ROWS ONLY"));
+  void fetchPercentLiteralTakesItsStandardValue() throws SQLException {
+    assertEquals(0, countRows("SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1e-400 PERCENT ROWS ONLY"));
     String tinyDecimal = "0." + "0".repeat(330) + "1";
     assertEquals(1,
         countRows("SELECT carb FROM mtcars ORDER BY carb FETCH FIRST " + tinyDecimal + " PERCENT ROWS ONLY"));
-    assertEquals(32, countRows("SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1e99999999 PERCENT ROWS ONLY"));
     assertEquals(0, countRows("SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 0E-99999999 PERCENT ROWS ONLY"));
   }
 
   /**
-   * Verifies a negative PERCENT literal is classified as 2201W even when its
-   * magnitude underflows DOUBLE, so -1e-400 is not silently read as zero.
+   * Verifies an overflowing approximate numeric literal in PERCENT position is
+   * rejected as a syntax error at prepare time: the 5.3 SR 23 Syntax Rule
+   * constrains the value of the literal wherever it appears, and NOTE 111 makes
+   * the overflow its only syntax error, so the exact-parse path never sees it and
+   * the clamp-to-full-result behavior does not apply (#607).
    *
    * @throws SQLException
    *           if the query fails
    */
   @Test
-  void fetchPercentNegativeLiteralUnderflowRejected() throws SQLException {
-    String sql = "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST -1e-400 PERCENT ROWS ONLY";
-    try (Connection connection = connect()) {
-      SQLException failure = assertThrows(SQLException.class, () -> {
-        try (PreparedStatement statement = connection.prepareStatement(sql)) {
-          statement.executeQuery();
-        }
-      }, sql);
-      assertEquals("2201W", failure.getSQLState(), sql);
+  void fetchPercentOverflowingLiteralRejected() throws SQLException {
+    for (String sql : new String[]{
+        "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1e400 PERCENT ROWS ONLY",
+        "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1e99999999 PERCENT ROWS ONLY",
+    }) {
+      try (Connection connection = connect()) {
+        assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(sql), sql);
+      }
+    }
+  }
+
+  /**
+   * Verifies the classification of negative PERCENT literals: -1e-400 has the
+   * rounded zero value of 5.3 GR 5, the engine's non-negative check does not see
+   * a negative value, and the zero row count yields an empty result just as for
+   * -0e0 (the 7.13 GR 7 c data exception for a computed count below one is
+   * tracked engine-wide in [#757](https://github.com/Alipsa/JParq/issues/757)),
+   * while a negative approximate value with a representable magnitude and a
+   * negative integer literal are classified as 2201W; the standard reaches the
+   * same state for those because the CEILING of a negative percentage is below
+   * one (7.13 GR 7 b ii, GR 7 c).
+   *
+   * @throws SQLException
+   *           if the query fails
+   */
+  @Test
+  void fetchPercentNegativeLiteralClassification() throws SQLException {
+    assertEquals(0, countRows("SELECT carb FROM mtcars ORDER BY carb FETCH FIRST -1e-400 PERCENT ROWS ONLY"));
+    for (String percentage : new String[]{
+        "-0.5e0", "-1.5e0", "-1"
+    }) {
+      String sql = "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST " + percentage + " PERCENT ROWS ONLY";
+      try (Connection connection = connect()) {
+        SQLException failure = assertThrows(SQLException.class, () -> {
+          try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.executeQuery();
+          }
+        }, sql);
+        assertEquals("2201W", failure.getSQLState(), sql);
+      }
     }
   }
 

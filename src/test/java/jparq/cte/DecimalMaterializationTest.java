@@ -142,7 +142,7 @@ class DecimalMaterializationTest {
   @ParameterizedTest
   @CsvSource(delimiter = '|', value = {
       "0.05 | 0.05 0.05 0.05 | 2 | 2", "amount * 3 | 0.03 0.06 0.09 | 13 | 2",
-      "amount / 3 | 0.003333333333333333 0.006666666666666667 0.01 | 18 | 18",
+      "amount / 3 | 0.003333 0.006667 0.010000 | 16 | 6",
       "CASE WHEN id > 1 THEN id * 10 ELSE 0.5 END | 0.5 20.0 30.0 | 20 | 1"
   })
   void computedCteDecimalsHaveSufficientBounds(String expression, String expectedValues, int precision, int scale)

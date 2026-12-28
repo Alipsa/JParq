@@ -114,12 +114,19 @@ a count below one is not raised (tracked in
 | Other expressions (bitwise NOT, arithmetic, subqueries, literal `NULL`) | `42000` |
 
 A `FETCH ... PERCENT` parameter accepts any non-negative numeric value, fractional included; the
-ceiling formula above rounds it. PERCENT literals parse exactly instead of through `DOUBLE`, so a
-magnitude that underflows or overflows `DOUBLE`, such as `1e-400` or `1e400`, keeps its exact
-value. Values outside (0, 100] clamp to the engine bounds without changing the result, for
-literals and parameters alike: a percentage at or above 100 retains the full result, and any
-positive percentage down to `1E-12` retains a single row. Invalid text is `22018`, and a negative
-or NULL value is `2201W`.
+ceiling formula above rounds it. PERCENT literals take the value of their literal type: an
+approximate numeric literal (text with an exponent) takes its approximate value, so a magnitude
+that underflows `DOUBLE`, such as `1e-400`, is the rounded zero (ISO/IEC 9075-2 5.3 GR 5) and
+behaves like `0e0` (currently no rows instead of `2201W`,
+[#757](https://github.com/Alipsa/JParq/issues/757)); an exact literal without an exponent parses
+exactly, so a decimal with hundreds of leading fractional zeros keeps its tiny nonzero value. A
+magnitude
+that overflows `DOUBLE`, such as `1e400`, is an approximate numeric literal whose value violates the
+approximate range (ISO/IEC 9075-2 5.3 SR 23, NOTE 111) and is rejected as a syntax error (`42000`)
+at prepare time before this path sees it. Values outside (0, 100] clamp to the engine bounds without
+changing the result, for literals and parameters alike: a percentage at or above 100 retains the
+full result, and any positive percentage down to `1E-12` retains a single row. Invalid text is
+`22018`, and a negative or NULL value is `2201W`.
 
 ### Joins
 
@@ -810,29 +817,59 @@ JDBC types for arithmetic are derived before rows are read, including through de
 | Whole numbers with `+`, `-`, `*`, `%`, unary sign | `BIGINT` (`Long`); overflow raises `22003` |
 | `REAL` or `DOUBLE` | `DOUBLE` (`Double`), using double arithmetic; finite operands whose result is not finite raise `22003` |
 | Exact decimals | `DECIMAL` (`BigDecimal`); declared bounds reserve carry and product digits |
-| Non-approximate division | `MathContext.DECIMAL64`, so `7 / 2` returns `3.5`. Quotients whose operands contain an aggregate — wherever the division appears — are computed at their declared policy bounds, independent of returned rows; row-level quotients infer precision and scale from the values at materialization, keeping value scales such as `3.5`. |
+| Non-approximate division | Exact quotients report the implementation-defined policy bounds of their operand declarations and are computed at the declared scale, so `7 / 2` returns `3.5000`; quotients with an unbounded or undeclared decimal operand use `MathContext.DECIMAL64` ([#467](https://github.com/Alipsa/JParq/issues/467)) |
 | NULL operand | NULL |
 | Division or remainder by zero | NULL |
 
 - Integer literals that fit `INTEGER` return `Integer`; larger literals use `Long` or exact decimals. Decimal
-  literals such as `1.5` are exact.
-- Unary signs promote whole-number literals to `BIGINT`, so `-1` and `+1` return `Long`.
+  literals such as `1.5` are exact numeric literals (ISO/IEC 9075-2 5.3 SR 22); only a mantissa with an exponent,
+  such as `3.5e0`, is an approximate numeric literal (SR 23), and its approximateness propagates through wrapping
+  expressions such as `(3.5e0 + 0)` and `COALESCE(3.5e0, 1)`. Per 5.3 SR 23 the value of an approximate numeric
+  literal must lie within the representable approximate range, and NOTE 111 makes an overflow beyond that range
+  the literal's only syntax error, so `1e999999999` is rejected with `42000` at prepare time, independent of
+  rows. Underflow is not a syntax error: the literal keeps the rounded zero value (5.3 GR 5), so `1e-400` returns
+  `0.0` as `DOUBLE`, and a signed zero such as `-0e0` keeps positive zero so grouping, `DISTINCT`, and `UNION` do
+  not split on the sign of a zero that compares equal; zero and in-range values stay valid approximate values
+  (#607).
+- Unary signs do not change a whole-number literal's declared integer family: `-7` and `+7` return `Integer` as
+  `INTEGER` like `7`, and a literal beyond `INTEGER`, such as `-2147483648`, still uses `BIGINT`/`Long`. Columns
+  and other non-literal operands keep the `BIGINT` promotion (`-cyl` returns `Long`), and a nested sign such as
+  `-(-7)` is ordinary arithmetic promotion (#382).
 - Whole-number grouping and `DISTINCT` keys compare equal across these Java representations.
 - JDBC precision is 10 for `INTEGER` and 19 for `BIGINT`; literal-specific digit bounds are kept internally for
   decimal arithmetic.
-- Aggregate division reports the implementation-defined bounds of ISO/IEC 9075-2 6.27 SR 1d: the quotient scale is
-  the left operand's scale plus four fractional digits, and the precision reserves the left operand's integer
-  digits plus the right operand's scale, so `SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)` reports `DECIMAL(33,5)`
-  with or without rows, including HAVING-eliminated groups and materialization through CTEs, derived tables, and
-  set operations ([#381](https://github.com/Alipsa/JParq/issues/381)). The policy applies when either operand of a
-  division contains an ordinary aggregate call — as a whole projection, a `HAVING` or `ORDER BY` operand, or nested
-  inside a wider expression — because the declared type of a division depends on its operands, not on its position.
-  Windowed aggregates and aggregates inside nested queries do not trigger it: they evaluate per row and keep value
-  inference. Per 6.27 general rule 5 b the quotient value is computed at those bounds: the division is performed
-  directly to the declared scale with
-  half-up rounding, and a quotient that would lose leading significant digits raises `22003` instead of silently
-  dropping them. Row-level division still infers bounds from values (#382), and a quotient with an
-  unbounded decimal or approximate operand keeps the previous inference (#467).
+- Exact division reports the implementation-defined bounds of ISO/IEC 9075-2 6.27 SR 1d: the quotient scale is the
+  left operand's scale plus the greater of four fractional digits and the divisor's digit count plus one, and the
+  precision reserves the left operand's integer digits plus the right operand's scale, so
+  `SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)` reports `DECIMAL(49,21)` and `CAST(mpg AS DECIMAL(10,1)) / 3` reports
+  `DECIMAL(14,5)`, with or without rows, including HAVING-eliminated
+  groups and materialization through CTEs, derived tables, and set operations
+  ([#381](https://github.com/Alipsa/JParq/issues/381),
+  [#382](https://github.com/Alipsa/JParq/issues/382)). The divisor's digit count is its declared precision, and a
+  whole-number type counts its normalized JDBC capacity — `INTEGER` 10 digits, `BIGINT` 19 digits — because columns,
+  casts, expressions, and whole-number literals all carry that capacity as their declaration. The divisor term keeps
+  a small ratio's significant digits: `2 / 30000` is `0.000067` as `DECIMAL(16,6)`, `cyl / 1000000000 > 0` keeps
+  every row, and integer averages such as `SUM(n) / COUNT(*)` report `DECIMAL(39,20)`. The digit count plus one
+  reserves enough fractional digits that every nonzero quotient of the declared bounds keeps at least one
+  significant digit at the declared scale, so an in-range quotient never rounds to zero. The bounds remain
+  implementation-defined, so a single-digit divisor keeps the plain four-digit increment and its quotients round at
+  that scale: `1 / 3` returns `0.3333`, and per-row rounding accumulates in aggregates, so `SUM(cyl / 7)` grouped by
+  `gear` returns `16.0004` where the exact sum is `16`. The reserved scale is capped at the engine's 1000 exact
+  digits, so a chained division keeps its intermediates inside that bound instead of raising its overflow for a
+  value that lost no leading digit. The policy applies at any expression depth — as a whole
+  projection, a `HAVING` or `ORDER BY` operand, a window or scalar-subquery operand, or nested inside a wider
+  expression — because the declared type of a division depends on its operands, not on its position.
+  Per 6.27 general rule 5 b the quotient value is computed at those bounds: the division is performed directly to
+  the declared scale with half-up rounding, and a quotient that would lose leading significant digits raises
+  `22003` instead of silently dropping them. A quotient with an unbounded decimal operand keeps the previous
+  inference (#467). A division with an approximate numeric literal — a mantissa with an exponent such
+  as `3.5e0` (5.3 SR 23) — on either side produces an approximate numeric (`DOUBLE`) result because the literal
+  is typed as an approximate numeric value (#607), seen through wrapping expressions such as `(3.5e0 + 0)`,
+  `COALESCE(3.5e0, 1)`, or `CASE` branches; a decimal-point literal such as `2.5` is exact (SR 22) and keeps the
+  exact quotient policy, so
+  `cyl / 2.5` returns `2.4000` as `DECIMAL(15,4)`. A division inside a `VALUES`
+  row constructor keeps the constructor's value-based column inference, so the declared quotient bounds do not
+  survive that channel (#559).
 - Exact decimal arithmetic is bounded at 1000 exact digits (integer plus fractional digits) per operand
   ([#362](https://github.com/Alipsa/JParq/issues/362)), so a single extreme operand cannot rescale into multi-second,
   very large work. The bound covers:
@@ -845,12 +882,17 @@ JDBC types for arithmetic are derived before rows are read, including through de
     `22003`; binary arithmetic additionally classifies any remaining `BigDecimal` failure as `22003`.
   - Zeros: a zero counts as one digit of magnitude, and a zero whose exponent exceeds the bound is replaced with
     plain zero so its exponent cannot expand results.
+  - Compaction: trailing zeros carry no exact digits, so an operand beyond the bound that fits once its trailing
+    zeros are stripped is compacted to its significant digits instead of rejected; a quotient padded to the
+    declared scale 1000 counts 1004 digits, but the scale-aligned step accepts the compacted value (#382).
   The bound is conservative about representations rather than per-operation cost, so cheap operations on expanded
-  operands such as `1e1500 * 2` are rejected as well. Extreme literals remain valid values on their own, so
-  `SELECT 1e999999999` still works. Because the bound is per operand, an intermediate result can exceed 1000 digits
-  and then fail as the next operand: `1e999 + 1e-1000` returns a value beyond the bound, and adding `1` to it raises
-  `22003`. Declared type precisions are not bounded yet, so `CAST(1 AS DECIMAL(1500,1200))` is a valid type whose
-  values cannot join arithmetic; capping them is tracked in [#671](https://github.com/Alipsa/JParq/issues/671).
+  operands such as `'1e1500' * 2` are rejected as well. An extreme exponent without quotes is an approximate
+  numeric literal, and its overflow is a syntax error rejected at prepare time (5.3 SR 23, NOTE 111, #607) rather
+  than a decimal-bound failure. Because the bound is per operand, an intermediate result can exceed 1000 digits
+  and then fail as the next operand: `'1e999' + '1e-1000'` returns a value beyond the bound, and adding `1` to it
+  raises `22003`. Declared type precisions are not bounded yet, so `CAST(1 AS DECIMAL(1500,1200))` is a valid type
+  whose values cannot join arithmetic; the maximum the engine applies should equal the maximum `getTypeInfo`
+  advertises for `DECIMAL`, and reconciling the two is tracked in [#775](https://github.com/Alipsa/JParq/issues/775).
 - Unary signs and binary arithmetic accept numeric text and trim surrounding whitespace, as numeric `CAST` does.
   Invalid or non-finite text raises `SQLDataException` with SQLState `22018`. Text outside the `DOUBLE` range raises
   `22003` when converted for floating-point arithmetic. Unsupported operand types for unary signs and binary

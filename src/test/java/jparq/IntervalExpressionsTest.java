@@ -148,20 +148,41 @@ class IntervalExpressionsTest {
   }
 
   /**
-   * Rejects huge exponents before decimal scaling can allocate or rescale them.
+   * Rejects overflowing scaling exponents at prepare time, before any decimal
+   * scaling can allocate or rescale them: the 5.3 SR 23 Syntax Rule makes the
+   * overflow of an approximate numeric literal its only syntax error (NOTE 111),
+   * rejected with 42000 (#607).
    *
    * @param expression
-   *          arithmetic expression with an extreme exponent
+   *          arithmetic expression with an overflowing exponent
    * @throws Exception
    *           if connection setup fails
    */
   @ParameterizedTest
   @ValueSource(strings = {
-      "INTERVAL '1' DAY * 1e-100000000", "INTERVAL '1' DAY / 1e100000000", "1e-100000000 * INTERVAL '1' DAY",
-      "INTERVAL '1' DAY * 1e100000000", "INTERVAL '1' DAY / 1e-100000000"
+      "INTERVAL '1' DAY / 1e100000000", "INTERVAL '1' DAY * 1e100000000"
   })
   void boundsScalingExponents(String expression) throws Exception {
-    assertTimeout(Duration.ofSeconds(5), () -> assertState("22003", expression));
+    assertTimeout(Duration.ofSeconds(5), () -> assertState("42", expression));
+  }
+
+  /**
+   * Keeps underflowing scaling exponents cheap: underflow is not a syntax error
+   * (NOTE 111) and the literal keeps the rounded zero value (5.3 GR 5), so the
+   * interval arithmetic sees a plain zero operand instead of an extreme exponent
+   * — a zero interval for the products and the interval division by zero error
+   * for the quotient (#607).
+   *
+   * @throws Exception
+   *           if connection setup fails
+   */
+  @Test
+  void underflowScalingExponentsStayCheap() throws Exception {
+    assertTimeout(Duration.ofSeconds(5), () -> {
+      assertEquals("0", queryText("INTERVAL '1' DAY * 1e-100000000"));
+      assertEquals("0", queryText("1e-100000000 * INTERVAL '1' DAY"));
+      assertState("22012", "INTERVAL '1' DAY / 1e-100000000");
+    });
   }
 
   /**

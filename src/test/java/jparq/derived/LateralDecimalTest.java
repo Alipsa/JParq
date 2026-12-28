@@ -76,7 +76,8 @@ class LateralDecimalTest {
   /**
    * Retains the decimal declaration of a LATERAL arithmetic projection even when
    * the initial NULL correlation probe produces no value (#475, fixed shape).
-   * Division and ARRAY projections remain open in #475 and #480.
+   * ROUND projections remain open in #475, and ARRAY projections in #480; LATERAL
+   * division reports the quotient policy bounds of #382.
    *
    * @throws Exception
    *           if execution fails

@@ -241,7 +241,8 @@ class CaseNumericTypeTest {
   }
 
   /**
-   * Keeps branch evaluation lazy and retains unbounded division values.
+   * Keeps branch evaluation lazy and computes exact division branches at their
+   * declared policy scale (#382).
    *
    * @param pushdown
    *          whether predicate and projection pushdown are enabled
@@ -283,7 +284,7 @@ class CaseNumericTypeTest {
       for (String sql : boundaries("SELECT CASE WHEN id = 1 THEN 1 / 3 ELSE 1 END AS k, id" + INPUT)) {
         try (var result = statement.executeQuery(sql + " ORDER BY id")) {
           assertTrue(result.next(), sql);
-          assertEquals(new BigDecimal("0.3333333333333333"), result.getObject(1), sql);
+          assertEquals(new BigDecimal("0.3333"), result.getObject(1), sql);
           for (int id = 2; id <= 3; id++) {
             assertTrue(result.next(), sql);
             assertEquals(0, BigDecimal.ONE.compareTo(assertInstanceOf(BigDecimal.class, result.getObject(1))), sql);

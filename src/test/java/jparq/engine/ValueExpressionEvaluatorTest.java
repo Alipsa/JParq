@@ -309,15 +309,16 @@ class ValueExpressionEvaluatorTest {
   }
 
   /**
-   * Preserves numeric, NULL, and interval values under unary signs.
+   * Preserves numeric, NULL, and interval values under unary signs; a
+   * whole-number literal keeps its Integer representation (#382 review).
    *
    * @throws Exception
    *           if expression parsing fails
    */
   @Test
   void evaluatesSignedOperands() throws Exception {
-    assertEquals(-2L, eval("-2", nullNoteRecord));
-    assertEquals(2L, eval("+2", nullNoteRecord));
+    assertEquals(-2, eval("-2", nullNoteRecord));
+    assertEquals(2, eval("+2", nullNoteRecord));
     assertNull(eval("-NULL", nullNoteRecord));
     assertEquals(TemporalInterval.parse("-2", "DAY"), eval("-INTERVAL '2 days'", nullNoteRecord));
     assertEquals(TemporalInterval.parse("2", "DAY"), eval("+INTERVAL '2 days'", nullNoteRecord));

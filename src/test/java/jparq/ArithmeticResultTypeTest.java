@@ -102,8 +102,8 @@ class ArithmeticResultTypeTest {
       check(connection, "-r", Types.DOUBLE, -0.5);
       check(connection, "d / 2", Types.DOUBLE, 0.05);
       check(connection, "n * 1.5", Types.DECIMAL, new BigDecimal("10.5"));
-      check(connection, "7 / 2", Types.DECIMAL, new BigDecimal("3.5"));
-      check(connection, "1 / 3", Types.DECIMAL, new BigDecimal("0.3333333333333333"));
+      check(connection, "7 / 2", Types.DECIMAL, new BigDecimal("3.5000"));
+      check(connection, "1 / 3", Types.DECIMAL, new BigDecimal("0.3333"));
       check(connection, "n / 0", Types.DECIMAL, null);
       check(connection, "n % 0", Types.BIGINT, null);
       check(connection, "NULL + n", Types.BIGINT, null);
@@ -123,6 +123,16 @@ class ArithmeticResultTypeTest {
       check(connection, "2147483648", Types.BIGINT, 2147483648L);
       check(connection, "-9223372036854775808", Types.BIGINT, Long.MIN_VALUE);
       check(connection, "1", Types.INTEGER, 1);
+      // A unary sign does not change a whole-number literal's declared integer
+      // family: -7 keeps the INTEGER bounds of its digits and returns Integer
+      // like 7 (#382 review).
+      check(connection, "-7", Types.INTEGER, -7);
+      check(connection, "+7", Types.INTEGER, 7);
+      check(connection, "-(30000)", Types.INTEGER, -30000);
+      // A literal beyond INTEGER keeps the BIGINT family under its sign, and a
+      // nested sign is ordinary arithmetic promotion (#232).
+      check(connection, "-2147483648", Types.BIGINT, -2147483648L);
+      check(connection, "-(-7)", Types.BIGINT, 7L);
     }
   }
 
@@ -333,8 +343,10 @@ class ArithmeticResultTypeTest {
   }
 
   /**
-   * Preserves DECIMAL64 division text and scale across materialization
-   * boundaries.
+   * Preserves declared-scale division text and scale across materialization
+   * boundaries: every exact quotient is computed at its declared policy scale
+   * (#382), and materialization keeps that scale instead of re-inferring it from
+   * the values.
    *
    * @param pushdown
    *          whether both pushdown settings are enabled
@@ -361,10 +373,10 @@ class ArithmeticResultTypeTest {
             assertTrue(result.next(), sql);
             assertEquals(expected, result.getObject(1), sql);
             assertEquals(expected.toString(), result.getString(1), sql);
-            assertTrue(result.getMetaData().getPrecision(1) <= 38, sql);
+            assertEquals(expected.scale(), result.getMetaData().getScale(1), sql);
             assertFalse(result.next(), sql);
           }
-          try (var result = statement.executeQuery("SELECT CAST(x AS VARCHAR(30)) FROM (" + sql + ") v")) {
+          try (var result = statement.executeQuery("SELECT CAST(x AS VARCHAR(60)) FROM (" + sql + ") v")) {
             assertTrue(result.next(), sql);
             assertEquals(expected.toString(), result.getString(1), sql);
           }
@@ -408,7 +420,10 @@ class ArithmeticResultTypeTest {
 
   /**
    * Reports whole-number type precision while retaining narrower literal bounds
-   * internally for decimal arithmetic, and documents unary-sign promotion.
+   * internally for decimal arithmetic, and keeps signed literals interchangeable
+   * with their unsigned forms because a sign does not change a literal's declared
+   * digits, so a signed whole-number literal also keeps the Integer
+   * representation of its declared family (#382 review).
    *
    * @param pushdown
    *          whether both pushdown settings are enabled
@@ -425,9 +440,11 @@ class ArithmeticResultTypeTest {
         var result = statement.executeQuery("SELECT 1, 2147483648, -1, +1, 1.5, n, l FROM o WHERE id = 0")) {
       assertEquals(Types.INTEGER, result.getMetaData().getColumnType(1));
       assertEquals(10, result.getMetaData().getPrecision(1));
-      for (int column : List.of(2, 3, 4)) {
-        assertEquals(Types.BIGINT, result.getMetaData().getColumnType(column));
-        assertEquals(19, result.getMetaData().getPrecision(column));
+      assertEquals(Types.BIGINT, result.getMetaData().getColumnType(2));
+      assertEquals(19, result.getMetaData().getPrecision(2));
+      for (int column : List.of(3, 4)) {
+        assertEquals(Types.INTEGER, result.getMetaData().getColumnType(column));
+        assertEquals(10, result.getMetaData().getPrecision(column));
       }
       assertEquals(2, result.getMetaData().getPrecision(5));
       assertEquals(1, result.getMetaData().getScale(5));
@@ -436,8 +453,8 @@ class ArithmeticResultTypeTest {
       assertTrue(result.next());
       assertEquals(1, result.getObject(1));
       assertEquals(2147483648L, result.getObject(2));
-      assertEquals(-1L, result.getObject(3));
-      assertEquals(1L, result.getObject(4));
+      assertEquals(-1, result.getObject(3));
+      assertEquals(1, result.getObject(4));
       assertFalse(result.next());
     }
   }

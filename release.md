@@ -2,20 +2,66 @@
 
 ### 1.4.0
 
+- **Behavior change:** Exact decimal division now reports the declared quotient policy bounds of the operand
+  declarations at any expression depth instead of data-dependent `DECIMAL(0,0)` bounds or value-inferred
+  precision and scale (#382). The #381 policy extends from aggregate operands to row-level, window-operand, and
+  scalar-subquery-operand divisions: `CAST(mpg AS DECIMAL(10,1)) / 3` reports `DECIMAL(14,5)` and `7 / 2` returns
+  `3.5000` as `DECIMAL(14,4)`, with or without rows, while quotients with an unbounded decimal operand keep
+  value inference (#467), and quotients with an approximate numeric literal produce DOUBLE results (#607). The
+  quotient scale reserves the left operand's
+  scale plus the greater of four fractional digits and the divisor's digit count plus one, and a whole-number
+  divisor counts its normalized JDBC capacity — `INTEGER` 10 digits, `BIGINT` 19 digits — because columns, casts,
+  expressions, and whole-number literals all carry that capacity as their declaration. A small ratio keeps its
+  significant digits: `2 / 30000` returns `0.000067` as `DECIMAL(16,6)`, `cyl / 1000000000 > 0` keeps every row
+  in the predicate, and the reserved digit count plus one keeps at least one significant digit of every nonzero
+  quotient of the declared bounds at the declared scale, so an in-range quotient never rounds to zero. The
+  reserved scale is capped at the engine's 1000 exact digits, so a chained division stays inside that bound
+  instead of raising its overflow. Divisions inside a `VALUES` row constructor keep the row constructor's
+  value-based column inference, so their declared bounds do not survive that channel (#559).
+  The bounds remain implementation-defined (ISO/IEC 9075-2 6.27 SR 1d), so single-digit divisors keep the plain
+  four-digit increment and their quotients round at that scale: `1 / 3` now returns `0.3333` instead of
+  `0.333333333333333`, `1 / 3 * 100` is `33.3300`, and per-row rounding accumulates in aggregates, so
+  `SUM(cyl / 7)` grouped by `gear` returns `16.0004`, `7.9996`, and `4.2857` where the exact sums are `16`, `8`,
+  and `30/7`. Chained divisions round at each step: `1 / 7 / 7` returns `0.02041429` instead of `0.02040816...`.
+  An approximate numeric literal is a mantissa with an exponent, such as `3.5e0` (ISO/IEC 9075-2 5.3 SR 23), and
+  is typed as an approximate numeric value (#607); its approximateness propagates through the expressions that
+  wrap it, so `cyl / (3.5e0 + 0)`, `cyl / COALESCE(3.5e0, 1)`, and `(cyl * 1e0) / 3` produce DOUBLE results, while
+  a decimal-point literal such as `2.5` is an exact numeric literal (5.3 SR 22) and keeps the exact policy:
+  `cyl / 2.5` returns `2.4000` as
+  `DECIMAL(15,4)`. Per ISO/IEC 9075-2 5.3 SR 23 the value of an approximate numeric literal must lie within the
+  representable approximate range, and NOTE 111 makes an overflow beyond that range the literal's only syntax
+  error, so `SELECT 1e999999999` and `SELECT 1e400 FROM t WHERE 1 = 0` are rejected with `42000` at prepare time,
+  independent of rows. Underflow is not a syntax error: the literal keeps the rounded zero value (5.3 GR 5), so
+  `SELECT 1e-400` returns `0.0` as DOUBLE, and a signed zero such as `-0e0` keeps positive zero so grouping,
+  DISTINCT, and UNION do not split on the sign of a zero that compares equal; zero and in-range values stay valid
+  approximate values (#607). Signed zeros that arithmetic produces, such as `mpg * 0`, still split grouping keys
+  and remain tracked in #696. A unary sign does not change a whole-number
+  literal's declared digit count or integer family,
+  so `-7` returns `Integer` as `INTEGER` like `7` — replacing the #232 promotion of signed whole-number literals,
+  while `-cyl` and nested signs such as `-(-7)` keep the BIGINT promotion — and `1 / -(30000)` reserves the
+  five-digit capacity of its divisor like `1 / -30000`. A quotient padded beyond the 1000 exact digits only by
+  trailing zeros is compacted to its significant digits instead of raising `22003`, so
+  `CAST(1000 AS DECIMAL(600,500)) / CAST(0.5 AS DECIMAL(600,500)) + 0` returns `2000`; a quotient that would lose
+  leading significant digits still raises `22003` (6.27 general rule 5 b). The declared quotient bounds can exceed
+  the 38-digit precision that `DatabaseMetaData.getTypeInfo` advertises for `DECIMAL`: `SUM(cyl) / COUNT(*)`
+  reports `DECIMAL(39,20)` and returns `6.18750000000000000000`; reconciling the advertised and applied maximums
+  is tracked in #775.
+
 - **Behavior change:** Aggregate decimal division now reports declared quotient policy bounds instead of unknown
   `DECIMAL(0,0)` bounds on empty or filtered inputs, so metadata is available independently of row values (#381).
   Per ISO/IEC 9075-2 6.27 SR 1d the quotient bounds are implementation-defined: the scale is the left operand's
-  scale plus four fractional digits and the precision reserves the left operand's integer digits plus the right
-  operand's scale, so `SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)` reports `DECIMAL(33,5)` with or without rows,
+  scale plus the quotient policy's fractional-digit increment (see the #382 entry above; the usual `COUNT(*)`
+  divisor reserves twenty fractional digits through the nineteen-digit capacity of `BIGINT`) and the precision
+  reserves the left operand's integer digits plus the right operand's scale, so
+  `SUM(CAST(mpg AS DECIMAL(10,1))) / COUNT(*)` reports `DECIMAL(49,21)` with or without rows,
   including HAVING-eliminated groups and materialization through CTEs, derived tables, and set operations. The
   policy applies when either operand of a division contains an ordinary aggregate call, including quotients nested
   inside wider expressions and operands wrapping aggregates, because the declared type of a division depends on its
-  operands rather than its position; windowed aggregates and aggregates inside nested queries keep value inference.
+  operands rather than its position.
   Per 6.27 general rule 5 b the quotient value is computed at those bounds: the division is performed directly to
   the declared scale with half-up rounding, and a quotient that would lose leading significant digits raises `22003`
-  instead of silently dropping them. Row-level division still infers bounds
-  from values (#382), and quotients with unbounded decimal or approximate operands keep the previous inference
-  (#467).
+  instead of silently dropping them. Quotients with unbounded decimal or approximate operands keep the previous
+  inference (#467).
 
 - **Behavior change:** Reject comparisons and subtraction between datetime values with different primary
   datetime fields with SQLState `42000` instead of implicitly converting one side. `DATE` paired with `TIME`
@@ -410,7 +456,7 @@
 
 - **Behavior change:** CASE branches built from numeric literals, columns, casts, arithmetic, aggregates, COALESCE, ABS, and ROUND derive a common result type before reading rows (#236). Coerce selected values and grouped aggregate projections to that type so JDBC metadata matches `getObject()`. Preserve declared decimal bounds through derived tables, CTEs, and set operations, including empty results. Ignore untyped NULL branches during type derivation and keep branch evaluation lazy; unbounded decimal expressions retain value-specific scales. Decimal equality keys ignore scale in DISTINCT, GROUP BY, window PARTITION BY, and set operations without changing output values. Scalar subquery and remaining numeric function typing is completed in #319.
 
-- **Behavior change:** arithmetic derives JDBC types and decimal bounds from operands before rows are read (#232). Whole-number addition, subtraction, multiplication, remainder, and unary signs return BIGINT/`Long`, with overflow raising SQLState `22003`; REAL/DOUBLE operands produce DOUBLE/`Double` using double arithmetic. Exact decimal arithmetic and non-approximate division return DECIMAL/`BigDecimal`. Unsigned integer literals fitting INTEGER return `Integer`, and larger literals use `Long` or exact decimal values; unary signs promote whole-number literals to BIGINT/`Long`. Whole-number grouping and DISTINCT keys compare equally across Java integer representations. Whole-number metadata reports standard type precision, with literal-specific digit bounds retained internally for decimal arithmetic. Exact division keeps unknown bounds until materialization infers them, preserving value scales without padding. Derived tables, CTEs, and aggregate expressions retain these types even for empty results; computed aliases no longer inherit unrelated source bounds. Division or remainder by zero continues to return NULL.
+- **Behavior change:** arithmetic derives JDBC types and decimal bounds from operands before rows are read (#232). Whole-number addition, subtraction, multiplication, remainder, and unary signs return BIGINT/`Long`, with overflow raising SQLState `22003`; REAL/DOUBLE operands produce DOUBLE/`Double` using double arithmetic. Exact decimal arithmetic and non-approximate division return DECIMAL/`BigDecimal`. Unsigned integer literals fitting INTEGER return `Integer`, and larger literals use `Long` or exact decimal values; unary signs promote whole-number literals to BIGINT/`Long` (since 1.4.0 a signed whole-number literal keeps its literal integer family, so `-7` returns `Integer` as `INTEGER`; see #382). Whole-number grouping and DISTINCT keys compare equally across Java integer representations. Whole-number metadata reports standard type precision, with literal-specific digit bounds retained internally for decimal arithmetic. Exact division keeps unknown bounds until materialization infers them, preserving value scales without padding. Derived tables, CTEs, and aggregate expressions retain these types even for empty results; computed aliases no longer inherit unrelated source bounds. Division or remainder by zero continues to return NULL.
 
 - Support arithmetic and scalar functions over aggregate results in SELECT, HAVING, and ORDER BY, with or without GROUP BY (#231). Discover aggregate operands below scalar wrappers, including aggregates used only for filtering or ordering. Preserve typed values, NULLs, aliases, and aggregate query cardinality, and reject ungrouped SELECT columns before reading input. SELECT expressions remain deferred until HAVING or output needs them. Computed arithmetic output metadata derives numeric types from operand declarations; other scalar wrappers use observed result types. Validate HAVING operands against grouping keys and SELECT aliases, retain SQLState `42000` for grouped syntax rejections, and reject unsupported grouped windows during preparation. Preserve input-row scope for subqueries inside aggregate arguments. Support grouped ORDER BY subqueries with grouped correlation validation and evaluate sort keys once per group. Bind whole IN, EXISTS, and quantified comparison predicates in grouped scalars so predicate subqueries retain their set semantics and UNKNOWN results inside CASE, SELECT, HAVING, and ORDER BY. Validate HAVING subquery correlations before reading groups, including empty input, while preserving deferred SELECT alias evaluation; scalar and predicate subqueries share the same ungrouped-column diagnostic. The separate binding failure for direct correlated scalar-subquery aggregate arguments remains tracked in #307.
 

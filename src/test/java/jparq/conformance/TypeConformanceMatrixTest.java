@@ -72,20 +72,21 @@ import se.alipsa.jparq.engine.PadSpaceCollation;
  * </ol>
  *
  * <p>
- * The AGG_QUOTIENT shape ({@code SUM({x}) / COUNT(*)}) is the one exception to
- * the operand's declared type: 6.27 SR 1d leaves the precision and scale of
- * division implementation-defined, so its metadata is checked against JParq's
- * quotient policy bounds of #381 (6.27 general rule 5 b requires the value to
- * be representable in the declared type), and a UNION ALL combination keeps the
- * common scale while its precision stays implementation-defined (§9.5 SR 3c).
+ * The quotient shapes ({@code SUM({x}) / COUNT(*)} and {@code {x} / 3}) are the
+ * exceptions to the operand's declared type: 6.27 SR 1d leaves the precision
+ * and scale of division implementation-defined, so their metadata is checked
+ * against JParq's quotient policy bounds of #381 and #382 (6.27 general rule 5
+ * b requires the value to be representable in the declared type), and a UNION
+ * ALL combination keeps the common scale while its precision stays
+ * implementation-defined (§9.5 SR 3c).
  *
  * <p>
  * Standard rules (ISO/IEC 9075-2 2011-12 working draft): MAX/MIN §10.9 SR 5f;
- * CASE and COALESCE §6.12 SR 1 and SR 5 with §9.5; aggregate division §6.27 GR
- * 5b and SR 1d; ABS §6.28 SR 11; window aggregates §6.10 SR 12; LAG §6.10 SR 7j
- * v; FIRST_VALUE §6.10 SR 8c; scalar subqueries §7.15 SR 5; derived tables,
- * CTEs and LATERAL §7.6 SR 14 and SR 16; UNION ALL §7.13 SR 21b with §9.5;
- * datetime type lengths §6.1 SR 37.
+ * CASE and COALESCE §6.12 SR 1 and SR 5 with §9.5; division §6.27 GR 5b and SR
+ * 1d; ABS §6.28 SR 11; window aggregates §6.10 SR 12; LAG §6.10 SR 7j v;
+ * FIRST_VALUE §6.10 SR 8c; scalar subqueries §7.15 SR 5; derived tables, CTEs
+ * and LATERAL §7.6 SR 14 and SR 16; UNION ALL §7.13 SR 21b with §9.5; datetime
+ * type lengths §6.1 SR 37.
  *
  * <p>
  * Known deviations are listed with their issue numbers in
@@ -111,6 +112,7 @@ class TypeConformanceMatrixTest {
       new Operand("DECIMAL", "CAST(mpg AS DECIMAL(5,2))", Types.DECIMAL, 2, 5, true),
       new Operand("REAL", "CAST(mpg AS REAL)", Types.REAL, -1, -1, true),
       new Operand("DOUBLE", "mpg", Types.DOUBLE, -1, -1, true),
+      new Operand("APPROX_LITERAL", "3.5e0", Types.DOUBLE, -1, -1, true),
       new Operand("VARCHAR", "CAST(model AS VARCHAR(10))", Types.VARCHAR, -1, 10, false),
       new Operand("BOOLEAN", "(cyl > 4)", Types.BOOLEAN, -1, -1, false),
       new Operand("DATE", "CAST('2020-01-02' AS DATE)", Types.DATE, -1, 10, false),
@@ -122,6 +124,7 @@ class TypeConformanceMatrixTest {
       new Shape("CASE", "CASE WHEN cyl > 0 THEN {x} END", false, false, true),
       new Shape("COALESCE", "COALESCE({x}, {x})", false, false, true), new Shape("ABS", "ABS({x})", false, true, false),
       new Shape("AGG_QUOTIENT", "SUM({x}) / COUNT(*)", true, true, false, true),
+      new Shape("ROW_QUOTIENT", "{x} / 3", false, true, false, true),
       new Shape("WINDOW_MAX", "MAX({x}) OVER (PARTITION BY gear)", false, false, false),
       new Shape("FIRST_VALUE", "FIRST_VALUE({x}) OVER (ORDER BY model)", false, false, false),
       new Shape("LAG", "LAG({x}) OVER (ORDER BY model)", false, false, false),
@@ -156,7 +159,7 @@ class TypeConformanceMatrixTest {
 
   /**
    * An expression shape whose declared type is the operand's declared type, or,
-   * for a quotient shape, the aggregate quotient policy bounds.
+   * for a quotient shape, the quotient policy bounds.
    *
    * @param name
    *          case identifier part
@@ -169,8 +172,9 @@ class TypeConformanceMatrixTest {
    * @param combination
    *          whether the declared type comes from §9.5 data type combination
    * @param quotient
-   *          whether the declared type is the aggregate quotient policy of
-   *          {@link #quotientBounds(Operand)} (#381)
+   *          whether the declared type is the quotient policy of
+   *          {@link #quotientBounds(Operand)} or
+   *          {@link #rowQuotientBounds(Operand)} (#381, #382)
    */
   private record Shape(String name, String template, boolean aggregate, boolean numericOnly, boolean combination,
       boolean quotient) {
@@ -353,11 +357,11 @@ class TypeConformanceMatrixTest {
   }
 
   /**
-   * Compares the metadata of an aggregate quotient case with the quotient policy
-   * bounds of its operand. ISO/IEC 9075-2 6.27 SR 1d leaves the precision and
-   * scale of division implementation-defined and general rule 5 b requires the
-   * quotient value to be representable in the declared result type, so the bounds
-   * are JParq's quotient policy of #381 and the check is a policy regression
+   * Compares the metadata of a quotient case with the quotient policy bounds of
+   * its operand. ISO/IEC 9075-2 6.27 SR 1d leaves the precision and scale of
+   * division implementation-defined and general rule 5 b requires the quotient
+   * value to be representable in the declared result type, so the bounds are
+   * JParq's quotient policy of #381 and #382 and the check is a policy regression
    * check rather than a standard conformance check. A UNION ALL combination keeps
    * the common scale (§9.5 SR 3c) but leaves the precision
    * implementation-defined, like every other combination.
@@ -372,7 +376,9 @@ class TypeConformanceMatrixTest {
    */
   private static List<String> quotientProblems(Case c, Operand operand, QueryResult result) {
     List<String> problems = new ArrayList<>();
-    QuotientBounds bounds = quotientBounds(operand);
+    QuotientBounds bounds = c.shape().name().equals("ROW_QUOTIENT")
+        ? rowQuotientBounds(operand)
+        : quotientBounds(operand);
     boolean combined = c.context() == Context.UNION_ALL;
     if (combined) {
       boolean exact = EXACT_NUMERIC.contains(operand.jdbcType()) && EXACT_NUMERIC.contains(result.jdbcType());
@@ -396,12 +402,13 @@ class TypeConformanceMatrixTest {
   /**
    * Reports the policy bounds of the aggregate quotient {@code SUM({x}) /
    * COUNT(*)} for an operand. The quotient policy reserves the left operand's
-   * scale plus four fractional digits and enough integer digits to hold the
-   * largest representable quotient. SUM of an exact integer operand declares
-   * BIGINT, so the bounds are DECIMAL(23,4); SUM of DECIMAL(5,2) declares
-   * DECIMAL(24,2), so the bounds are DECIMAL(28,6); SUM of an approximate operand
-   * stays approximate, where no exact policy applies and the division keeps its
-   * approximate inference.
+   * scale plus the greater of four fractional digits and the divisor's digit
+   * count plus one, where COUNT(*) declares the nineteen-digit capacity of
+   * BIGINT, and enough integer digits to hold the largest representable quotient.
+   * SUM of an exact integer operand declares BIGINT, so the bounds are
+   * DECIMAL(39,20); SUM of DECIMAL(5,2) declares DECIMAL(24,2), so the bounds are
+   * DECIMAL(44,22); SUM of an approximate operand stays approximate, where no
+   * exact policy applies and the division keeps its approximate inference.
    *
    * @param operand
    *          the operand
@@ -410,8 +417,35 @@ class TypeConformanceMatrixTest {
    */
   private static QuotientBounds quotientBounds(Operand operand) {
     return switch (operand.name()) {
-      case "SMALLINT", "INTEGER", "BIGINT" -> new QuotientBounds(Types.DECIMAL, 23, 4);
-      case "DECIMAL" -> new QuotientBounds(Types.DECIMAL, 28, 6);
+      case "SMALLINT", "INTEGER", "BIGINT" -> new QuotientBounds(Types.DECIMAL, 39, 20);
+      case "DECIMAL" -> new QuotientBounds(Types.DECIMAL, 44, 22);
+      default -> new QuotientBounds(Types.DOUBLE, 0, 0);
+    };
+  }
+
+  /**
+   * Reports the policy bounds of the row-level quotient {@code {x} / 3} for an
+   * operand. The quotient policy reserves the left operand's scale plus the
+   * greater of four fractional digits and the divisor's digit count plus one, and
+   * enough integer digits to hold the largest representable quotient; the
+   * single-digit divisor 3 reserves the plain four digits, the documented
+   * rounding boundary of the policy. An exact integer operand declares its JDBC
+   * precision, so SMALLINT, INTEGER, and BIGINT operands report DECIMAL(9,4),
+   * DECIMAL(14,4), and DECIMAL(23,4), and a DECIMAL(5,2) operand reports
+   * DECIMAL(9,6). An approximate operand stays approximate, where no exact policy
+   * applies.
+   *
+   * @param operand
+   *          the operand
+   * @return the expected bounds, with a precision or scale of 0 where the value
+   *         is not checked
+   */
+  private static QuotientBounds rowQuotientBounds(Operand operand) {
+    return switch (operand.name()) {
+      case "SMALLINT" -> new QuotientBounds(Types.DECIMAL, 9, 4);
+      case "INTEGER" -> new QuotientBounds(Types.DECIMAL, 14, 4);
+      case "BIGINT" -> new QuotientBounds(Types.DECIMAL, 23, 4);
+      case "DECIMAL" -> new QuotientBounds(Types.DECIMAL, 9, 6);
       default -> new QuotientBounds(Types.DOUBLE, 0, 0);
     };
   }

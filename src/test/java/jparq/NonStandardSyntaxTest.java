@@ -15,12 +15,13 @@ import java.sql.SQLSyntaxErrorException;
 import org.junit.jupiter.api.Test;
 
 /**
- * Verifies that JParq rejects the query syntax shapes ISO/IEC 9075-2 forbids
- * but the relaxed JSqlParser 5.4.334 grammar accepts — FROM-first query
+ * Verifies that JParq rejects the query syntax ISO/IEC 9075-2 forbids — the
+ * shapes the relaxed JSqlParser 5.4.334 grammar accepts (FROM-first query
  * specifications, doubled unary signs, the {@code ==} comparison operator,
- * chained IS tests, and non-value operands of IS NULL tests — in every query
- * scope, including VALUES rows in FROM position, and that the legal neighbors
- * of those shapes still run.
+ * chained IS tests, and non-value operands of IS NULL tests) and the literals
+ * whose value violates their Syntax Rule (approximate numeric literals that
+ * overflow the approximate range) — in every query scope, including VALUES rows
+ * in FROM position, and that the legal neighbors of those shapes still run.
  */
 class NonStandardSyntaxTest {
 
@@ -185,6 +186,48 @@ class NonStandardSyntaxTest {
     }) {
       assertRejected(sql);
     }
+  }
+
+  /**
+   * Rejects approximate numeric literals that overflow the approximate range at
+   * prepare time; the 5.3 SR 23 Syntax Rule requires the value of an
+   * &lt;approximate numeric literal&gt; to be no greater than the maximum value
+   * representable in the approximate numeric types, and NOTE 111 makes that
+   * overflow the literal's only syntax error, so the rejection does not depend on
+   * rows — {@code WHERE 1 = 0} fails like any other invalid syntax.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void rejectsOverflowingApproximateLiterals() throws SQLException {
+    for (String sql : new String[]{
+        "SELECT 1e400", "SELECT 1e400 FROM mtcars", "SELECT 1e400 FROM mtcars WHERE 1 = 0", "SELECT 1e999999999",
+        "SELECT 1e2000 / 0", "SELECT -1e400", "SELECT 1e999 + 1e-1000", "SELECT SUM(1e400) FROM mtcars",
+        "SELECT b FROM (SELECT 1e400 b FROM mtcars) d LIMIT 1", "SELECT x FROM (VALUES (1e400)) v(x)",
+        "SELECT cyl FROM mtcars WHERE cyl / 1e400 > 0", "WITH c AS (SELECT 1e400 AS n FROM mtcars) SELECT * FROM c",
+        "SELECT (SELECT 1e400 FROM mtcars) AS n", "SELECT carb FROM mtcars ORDER BY 1e400",
+    }) {
+      assertRejected(sql);
+    }
+  }
+
+  /**
+   * Runs the approximate numeric literals that stay valid: in-range values, zeros
+   * at any exponent, and underflowing literals, whose value is the rounded zero
+   * (5.3 GR 5; NOTE 111 makes underflow no syntax error).
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void acceptsValidApproximateLiterals() throws SQLException {
+    try (Connection connection = connect()) {
+      assertDoesNotThrow(() -> connection
+          .prepareStatement("SELECT 1e308, 1e-320, 0e2000, 1e-400, -0e0, 3.5e0, 2.5 FROM mtcars WHERE 1 = 0"));
+      assertDoesNotThrow(() -> connection.prepareStatement("SELECT 1e-400 FROM mtcars ORDER BY 1e308"));
+    }
+    assertEquals(1, countRows("SELECT 1e-400"));
   }
 
   /**

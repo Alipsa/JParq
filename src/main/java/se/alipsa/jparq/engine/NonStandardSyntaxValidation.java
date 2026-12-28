@@ -46,9 +46,10 @@ import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.Select;
 
 /**
- * Rejects query syntax that ISO/IEC 9075-2 forbids and that the JSqlParser 5.4
- * grammar rejected while parsing, which the relaxed Manticore grammar now
- * accepts:
+ * Rejects query syntax that ISO/IEC 9075-2 forbids: forms the JSqlParser 5.4
+ * grammar rejected while parsing that the relaxed Manticore grammar now
+ * accepts, and literals whose value violates the constraint their Syntax Rule
+ * states:
  *
  * <ul>
  * <li>FROM-first query specifications: the 7.12 &lt;query specification&gt;
@@ -63,6 +64,13 @@ import net.sf.jsqlparser.statement.select.Select;
  * expression&gt; Format has no exponentiation operator — exponentiation is the
  * POWER function — but the Manticore grammar parses {@code **} into an
  * Exponentiation node the evaluator does not support</li>
+ * <li>approximate numeric literals that overflow the approximate range: the 5.3
+ * SR 23 Syntax Rule requires the value of an &lt;approximate numeric
+ * literal&gt; to be no greater than the maximum and no less than the minimum
+ * value representable in the approximate numeric types, and NOTE 111 makes that
+ * overflow the literal's only syntax error, so {@code 1e400} is rejected with
+ * 42000 at prepare time whether or not rows exist; underflow to zero is not a
+ * syntax error (NOTE 111) and keeps the rounded zero value (5.3 GR 5)</li>
  * <li>chained IS tests: the 6.35 &lt;boolean test&gt; Format applies
  * {@code IS [ NOT ] <truth value>} to a &lt;boolean primary&gt;, and the 8.8
  * &lt;null predicate&gt; applies {@code IS [ NOT ] NULL} to a &lt;row value
@@ -121,6 +129,29 @@ final class NonStandardSyntaxValidation extends QueryScopeWalker {
   protected void checkSignedExpression(SignedExpression signed) {
     if (signed.getExpression() instanceof SignedExpression) {
       throw SqlExceptions.syntaxFailure("At most one sign may precede a numeric value; nest signs with parentheses");
+    }
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>
+   * The 5.3 SR 23 Syntax Rule requires the value of an &lt;approximate numeric
+   * literal&gt; to be no greater than the maximum and no less than the minimum
+   * value representable in the approximate numeric types, and NOTE 111 makes that
+   * overflow "the only syntax error" for the literal, so an overflowing literal
+   * is rejected with 42000 at prepare time: a Syntax Rule does not depend on
+   * rows, so {@code SELECT 1e400 FROM t WHERE 1 = 0} fails like any other invalid
+   * syntax. Underflow is not a syntax error (NOTE 111): the value is the closest
+   * member of the type obtained from the literal by rounding (5.3 GR 5), zero,
+   * and the literal stays valid. An exact numeric literal without an exponent (SR
+   * 22) is not approximate and keeps the exact decimal bounds.
+   */
+  @Override
+  protected void checkDoubleValue(DoubleValue literal) {
+    String text = literal.toString();
+    if ((text.indexOf('e') >= 0 || text.indexOf('E') >= 0) && Double.isInfinite(Double.parseDouble(text))) {
+      throw SqlExceptions.syntaxFailure("approximate numeric literal out of range: " + text);
     }
   }
 

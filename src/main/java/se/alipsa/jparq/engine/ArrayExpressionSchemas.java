@@ -223,11 +223,12 @@ public final class ArrayExpressionSchemas {
           return intervalResult(second, leftInterval);
         }
       }
-      NumericType left = NumericExpressionTypes.numeric(first);
-      NumericType right = NumericExpressionTypes.numeric(second);
-      NumericType result = left == null || right == null
-          ? NumericExpressionTypes.resolveWithSchemas(expression, columns, scalarSchemas)
-          : left.arithmetic(right, operation);
+      // Delegate the numeric result to the shared resolver instead of
+      // re-deriving operand types from value schemas: a literal divisor keeps
+      // its digit count rather than the normalized integer capacity, and an
+      // approximate literal divisor declines the exact quotient policy exactly
+      // as the projection channel does (#382 review).
+      NumericType result = NumericExpressionTypes.resolveWithSchemas(expression, columns, scalarSchemas);
       return result == null ? null : result.schema();
     }
     if (expression instanceof SignedExpression signed) {

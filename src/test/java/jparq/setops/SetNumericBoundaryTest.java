@@ -226,12 +226,14 @@ class SetNumericBoundaryTest {
       }
       String sql = "SELECT CAST(NULL AS INTEGER) AS n" + filter + " UNION ALL SELECT -1" + filter;
       try (var statement = connection.createStatement(); var result = statement.executeQuery(sql)) {
-        assertEquals(Types.BIGINT, result.getMetaData().getColumnType(1));
+        // A signed literal keeps the bounds of its digits, so the negative
+        // literal no longer widens the union to BIGINT (#382 review).
+        assertEquals(Types.INTEGER, result.getMetaData().getColumnType(1));
         if (!empty) {
           assertTrue(result.next());
           assertEquals(null, result.getObject(1));
           assertTrue(result.next());
-          assertEquals(-1L, result.getObject(1));
+          assertEquals(-1, result.getObject(1));
         }
         assertFalse(result.next());
       }

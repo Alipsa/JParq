@@ -195,8 +195,10 @@ class MinMaxEmptyInputTest {
   }
 
   /**
-   * An empty MIN over an unbounded decimal argument reports DECIMAL instead of
-   * OTHER, matching the argument's plain empty projection.
+   * An empty MIN over a decimal argument reports the argument's declared type
+   * instead of OTHER, matching the argument's plain empty projection: a division
+   * argument declares its quotient policy bounds (#382) and an unbounded decimal
+   * argument keeps its unknown bounds.
    *
    * @throws Exception
    *           if query execution fails
@@ -207,8 +209,8 @@ class MinMaxEmptyInputTest {
       try (var result = statement.executeQuery("SELECT MIN(cyl / 3) FROM mtcars WHERE cyl = 99")) {
         var meta = result.getMetaData();
         assertEquals(Types.DECIMAL, meta.getColumnType(1));
-        assertEquals(0, meta.getPrecision(1));
-        assertEquals(0, meta.getScale(1));
+        assertEquals(14, meta.getPrecision(1));
+        assertEquals(4, meta.getScale(1));
         assertTrue(result.next());
         assertNull(result.getObject(1));
       }
@@ -226,8 +228,10 @@ class MinMaxEmptyInputTest {
   }
 
   /**
-   * An empty MAX over an unbounded decimal argument reports DECIMAL instead of
-   * OTHER, matching the argument's plain empty projection.
+   * An empty MAX over a decimal argument reports the argument's declared type
+   * instead of OTHER, matching the argument's plain empty projection: a division
+   * argument declares its quotient policy bounds (#382) and an unbounded decimal
+   * argument keeps its unknown bounds.
    *
    * @throws Exception
    *           if query execution fails
@@ -238,8 +242,8 @@ class MinMaxEmptyInputTest {
       try (var result = statement.executeQuery("SELECT MAX(cyl / 3) FROM mtcars WHERE cyl = 99")) {
         var meta = result.getMetaData();
         assertEquals(Types.DECIMAL, meta.getColumnType(1));
-        assertEquals(0, meta.getPrecision(1));
-        assertEquals(0, meta.getScale(1));
+        assertEquals(14, meta.getPrecision(1));
+        assertEquals(4, meta.getScale(1));
         assertTrue(result.next());
         assertNull(result.getObject(1));
       }

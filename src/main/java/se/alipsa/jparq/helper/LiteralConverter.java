@@ -27,6 +27,7 @@ import net.sf.jsqlparser.expression.StringValue;
 import net.sf.jsqlparser.expression.TimeKeyExpression;
 import net.sf.jsqlparser.expression.TimeValue;
 import net.sf.jsqlparser.expression.TimestampValue;
+import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
 import org.apache.avro.Schema;
 import se.alipsa.jparq.engine.ArrayExpressionSchemas;
 import se.alipsa.jparq.engine.CorrelatedBindings;
@@ -68,7 +69,9 @@ public class LiteralConverter {
    *          trimmed), an interval, or NULL
    * @param expression
    *          the signed expression; diagnostics omit internal correlated bindings
-   * @return the signed value or NULL
+   * @return the signed value or NULL; a signed whole-number literal keeps
+   *         {@code Integer} when its value fits, and larger whole numbers use
+   *         {@code Long} (#382 review); a signed zero keeps positive zero
    * @throws IllegalArgumentException
    *           if conversion fails (SQLState 22018), BIGINT negation overflows
    *           (SQLState 22003), or the operand type is invalid (SQLState 42000)
@@ -89,16 +92,31 @@ public class LiteralConverter {
       try {
         if (value instanceof Double || value instanceof Float) {
           double number = ((Number) value).doubleValue();
-          return sign == '-' ? -number : number;
+          double signed = sign == '-' ? -number : number;
+          // A signed zero keeps positive zero: Java's -0.0 would split
+          // grouping, DISTINCT, and UNION results on the sign of a zero that
+          // compares equal (#696 tracks signed zeros in grouping keys).
+          return signed == 0.0 ? 0.0 : signed;
         }
         if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
           long number = ((Number) value).longValue();
+          long signed;
           try {
-            return sign == '-' ? Math.negateExact(number) : number;
+            signed = sign == '-' ? Math.negateExact(number) : number;
           } catch (ArithmeticException failure) {
             throw new IllegalArgumentException("BIGINT unary sign overflow",
                 new SQLDataException("BIGINT unary sign overflow", "22003", failure));
           }
+          // A unary sign does not change a whole-number literal's declared
+          // integer family: -7 keeps the INTEGER bounds of its digits and
+          // returns Integer like 7, so the reported type and getObject agree
+          // (#382 review). Column and other non-literal operands keep the
+          // BIGINT promotion of arithmetic (#232).
+          if (value instanceof Integer && signed >= Integer.MIN_VALUE && signed <= Integer.MAX_VALUE
+              && isWholeNumberLiteral(expression.getExpression())) {
+            return (int) signed;
+          }
+          return signed;
         }
         BigDecimal number = value instanceof CharSequence ? NumericCasts.toBigDecimal(value) : toBigDecimal(value);
         return sign == '-' ? number.negate() : number;
@@ -117,6 +135,22 @@ public class LiteralConverter {
   }
 
   /**
+   * Reports whether a signed expression's operand is a whole-number literal, seen
+   * through parentheses.
+   *
+   * @param operand
+   *          the operand of the signed expression
+   * @return whether the operand is a bare or parenthesized whole-number literal
+   */
+  private static boolean isWholeNumberLiteral(Expression operand) {
+    Expression inner = operand;
+    if (inner instanceof ParenthesedExpressionList<?> list && list.size() == 1) {
+      inner = list.getFirst();
+    }
+    return inner instanceof LongValue;
+  }
+
+  /**
    * Converts a JSqlParser Expression literal to a Java Object. String literals
    * decode SQL doubled apostrophes once, while dollar-quoted strings stay
    * literal.
@@ -126,8 +160,11 @@ public class LiteralConverter {
    * @return the corresponding Java Object
    * @throws IllegalArgumentException
    *           if a signed literal has an invalid operand, with SQLState 22018 for
-   *           numeric conversion failures or 42000 for invalid types or malformed
-   *           hex literals (which require pairs of hexadecimal digits)
+   *           numeric conversion failures, 22003 for an approximate numeric
+   *           literal beyond the approximate range (the prepare-time syntax
+   *           validation rejects it with 42000 first), or 42000 for invalid types
+   *           or malformed hex literals (which require pairs of hexadecimal
+   *           digits)
    */
   @SuppressWarnings({
       "PMD.AvoidDecimalLiteralsInBigDecimalConstructor", "PMD.EmptyCatchBlock", "checkstyle:NeedBraces"
@@ -163,7 +200,26 @@ public class LiteralConverter {
       return new BigDecimal(value);
     }
     if (e instanceof DoubleValue dv) {
-      return new BigDecimal(dv.toString());
+      String text = dv.toString();
+      // An approximate numeric literal (a mantissa with an exponent, ISO/IEC
+      // 9075-2 5.3 SR 23) has an approximate numeric value; an exact numeric
+      // literal such as 2.5 (SR 22) stays a DECIMAL (#607). NOTE 111 makes
+      // overflow — a value beyond the representable approximate range — the
+      // only syntax error for the literal: prepare-time syntax validation
+      // rejects it with 42000, and this check is the conversion-level
+      // backstop. Underflow is not an error — the value is the closest member
+      // of the type obtained by rounding, zero (5.3 GR 5) — and a Java
+      // negative zero is normalized to positive zero so grouping, DISTINCT,
+      // and UNION do not split on the sign of a zero that compares equal
+      // (#696 tracks signed zeros in grouping keys).
+      if (text.indexOf('e') >= 0 || text.indexOf('E') >= 0) {
+        double parsed = Double.parseDouble(text);
+        if (Double.isInfinite(parsed)) {
+          throw SqlExceptions.numericRangeFailure("approximate numeric literal out of range: " + text);
+        }
+        return Double.valueOf(parsed == 0.0 ? 0.0 : parsed);
+      }
+      return new BigDecimal(text);
     }
     if (e instanceof SignedExpression se) {
       return toSignedLiteral(se);

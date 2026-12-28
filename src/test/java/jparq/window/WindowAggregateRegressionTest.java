@@ -71,8 +71,8 @@ class WindowAggregateRegressionTest {
    */
   static Stream<Arguments> numericWrappers() {
     return Stream.of(Arguments.of("SUM(id) OVER () + 1", Types.BIGINT, 19, 0, List.of(4L, 4L)),
-        Arguments.of("SUM(id) OVER () / 2", Types.DECIMAL, -1, -1,
-            List.of(new BigDecimal("1.5"), new BigDecimal("1.5"))),
+        Arguments.of("SUM(id) OVER () / 2", Types.DECIMAL, 23, 4,
+            List.of(new BigDecimal("1.5000"), new BigDecimal("1.5000"))),
         Arguments.of("SUM(CAST(id AS DECIMAL(8,2))) OVER () * 2", Types.DECIMAL, 28, 2,
             List.of(new BigDecimal("6.00"), new BigDecimal("6.00"))),
         Arguments.of("CASE WHEN id > 1 THEN SUM(id) OVER () ELSE 1.5 END", Types.DECIMAL, 20, 1,

@@ -2335,15 +2335,18 @@ public final class SqlParser {
   }
 
   /**
-   * Reads the FETCH PERCENT value as an exact decimal. JDBC parameters use a
-   * temporary zero during syntax validation; execution reparses the query after
-   * binding parameter values, like the integer row counts. The literal text is
-   * parsed exactly rather than through the engine's double parsing, which would
-   * underflow a tiny magnitude such as 1e-400 to zero and overflow a huge one
-   * such as 1e400 to infinity. The exact value then clamps to the engine bounds
-   * like the bound-parameter path, which does not change the result: any
-   * percentage at or above 100 retains the full result, and any positive
-   * percentage down to 1E-12 retains a single row.
+   * Reads the FETCH PERCENT value. JDBC parameters use a temporary zero during
+   * syntax validation; execution reparses the query after binding parameter
+   * values, like the integer row counts. An approximate numeric literal (text
+   * with an exponent, 5.3 SR 23) takes its approximate value: 5.3 GR 5 gives an
+   * underflowing value as the rounded zero, so 1e-400 behaves exactly like 0e0,
+   * and an overflowing literal never reaches this path because prepare-time
+   * syntax validation rejects it (SR 23, NOTE 111). An exact literal without an
+   * exponent (SR 22) parses exactly, so a decimal with hundreds of leading
+   * fractional zeros keeps its tiny nonzero value. The value then clamps to the
+   * engine bounds like the bound-parameter path, which does not change the
+   * result: any percentage at or above 100 retains the full result, and any
+   * positive percentage down to 1E-12 retains a single row.
    *
    * @param expression
    *          the parsed percentage expression
@@ -2370,11 +2373,18 @@ public final class SqlParser {
     if (magnitude instanceof LongValue literal) {
       value = new BigDecimal(literal.getBigIntegerValue());
     } else if (magnitude instanceof DoubleValue literal) {
-      // The literal text recovers the value exactly; reading the double would
-      // underflow a tiny magnitude such as 1e-400 to zero and overflow a huge
-      // one such as 1e400 to infinity, changing the computed window.
+      String text = literal.toString();
       try {
-        value = new BigDecimal(literal.toString());
+        // An approximate numeric literal (text with an exponent) takes its
+        // approximate value: GR 5 gives an underflowing value as the rounded
+        // zero, so 1e-400 behaves exactly like 0e0, and an overflowing literal
+        // is rejected at prepare time and never reaches here. An exact literal
+        // without an exponent (SR 22) keeps the exact decimal path.
+        if (text.indexOf('e') >= 0 || text.indexOf('E') >= 0) {
+          value = BigDecimal.valueOf(Double.parseDouble(text));
+        } else {
+          value = new BigDecimal(text);
+        }
       } catch (NumberFormatException e) {
         throw SqlExceptions.syntaxFailure(
             "FETCH PERCENT requires a nonnegative numeric literal: " + SqlExceptions.describe(expression));

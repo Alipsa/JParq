@@ -3790,12 +3790,11 @@ public final class AggregateFunctions {
     /**
      * Evaluates scalar operators through the shared SQL value evaluator. Whole
      * predicate bindings use the grouped evaluator and preserve UNKNOWN as NULL. An
-     * exact aggregate quotient is computed at its declared bounds wherever the
-     * division appears: a top-level division is intercepted directly, and a nested
-     * division binds as a grouped slot whose value resolves through the same
-     * bounded computation, because the grouped evaluation rewrites aggregate
-     * operands into untyped slots that lose their declarations (ISO/IEC 9075-2 6.27
-     * GR 5b, #381).
+     * exact quotient is computed at its declared bounds wherever the division
+     * appears: a top-level division is intercepted directly, and a nested division
+     * binds as a grouped slot whose value resolves through the same bounded
+     * computation, because the grouped evaluation rewrites operands into untyped
+     * slots that lose their declarations (ISO/IEC 9075-2 6.27 GR 5b, #381, #382).
      *
      * @param expression
      *          scalar expression containing group-dependent operands
@@ -3816,9 +3815,9 @@ public final class AggregateFunctions {
 
     /**
      * Identifies the operands the grouped evaluator supplies when compiling a
-     * scalar expression: grouped predicates, exact aggregate quotients, and group
-     * or aggregate references. Binding a quotient division as a single slot keeps
-     * its bounded computation intact wherever the division appears (#381).
+     * scalar expression: grouped predicates, exact quotients, and group or
+     * aggregate references. Binding a quotient division as a single slot keeps its
+     * bounded computation intact wherever the division appears (#381, #382).
      *
      * @param operand
      *          operand visited while compiling a grouped expression
@@ -3831,7 +3830,7 @@ public final class AggregateFunctions {
 
     /**
      * Reports whether an operand is a division whose declared bounds come from the
-     * aggregate quotient policy.
+     * quotient policy.
      *
      * @param operand
      *          candidate division expression
@@ -3844,7 +3843,7 @@ public final class AggregateFunctions {
 
     /**
      * Computes an exact quotient at its declared bounds from the group's operand
-     * values (#381).
+     * values (#381, #382).
      *
      * @param division
      *          the division expression
@@ -3858,9 +3857,13 @@ public final class AggregateFunctions {
     }
 
     /**
-     * Reports the declared bounds of an exact aggregate quotient using the group's
-     * source declarations, mirroring the metadata resolution so the reported type
-     * and the computed value agree (#381).
+     * Reports the declared bounds of an exact quotient using the group's source
+     * declarations, mirroring the metadata resolution so the reported type and the
+     * computed value agree (#381, #382). An operand deriving from an approximate
+     * numeric literal (ISO/IEC 9075-2 5.3 SR 23) is typed DOUBLE (#607), so
+     * divisionReport reports no exact bounds and the quotient falls through to the
+     * value evaluator's approximate arithmetic, exactly as the metadata resolution
+     * does.
      *
      * @param division
      *          the division expression
@@ -3869,11 +3872,7 @@ public final class AggregateFunctions {
     private NumericType quotientPolicy(BinaryExpression division) {
       NumericType left = declaredOperandType(division.getLeftExpression());
       NumericType right = declaredOperandType(division.getRightExpression());
-      if (left == null || right == null) {
-        return null;
-      }
-      return NumericExpressionTypes.quotientType(division.getLeftExpression(), left, division.getRightExpression(),
-          right);
+      return left == null || right == null ? null : left.divisionReport(right);
     }
 
     /**

@@ -196,12 +196,54 @@ class LiteralConverterTest {
     assertEquals(TemporalInterval.parse("2", "DAY"), LiteralConverter.toLiteral(intervalExpression));
   }
 
+  /**
+   * Keeps approximate numeric literals approximate: a mantissa with an exponent
+   * has an approximate numeric value (ISO/IEC 9075-2 5.3 SR 23), so it converts
+   * to a Double instead of an exact decimal, while a literal without an exponent
+   * stays exact. NOTE 111 makes overflow — a value beyond the representable
+   * approximate range — the literal's only syntax error: prepare-time syntax
+   * validation rejects it with 42000, and the conversion-level backstop rejects
+   * it here with 22003 (#607). Underflow is not an error — the value is the
+   * closest member of the type obtained by rounding, zero (5.3 GR 5) — and a
+   * signed zero keeps positive zero so grouping, DISTINCT, and UNION do not split
+   * on the sign (#696).
+   */
+  @Test
+  void convertsApproximateNumericLiterals() {
+    assertEquals(Double.valueOf(3.5), LiteralConverter.toLiteral(new DoubleValue("3.5e0")));
+    assertEquals(Double.valueOf(1000.0), LiteralConverter.toLiteral(new DoubleValue("1E3")));
+    assertEquals(Double.valueOf(0.0), LiteralConverter.toLiteral(new DoubleValue("0e2000")));
+    assertEquals(Double.valueOf(0.0), LiteralConverter.toLiteral(new DoubleValue("1e-400")));
+    assertEquals(Double.valueOf(0.0), LiteralConverter.toLiteral(new DoubleValue("1e-999999999")));
+    assertEquals(Double.valueOf(0.0), LiteralConverter.toLiteral(new DoubleValue("-0e0")));
+    assertEquals(Double.valueOf(0.0), LiteralConverter.toLiteral(new DoubleValue("-1e-400")));
+    SignedExpression negativeZero = new SignedExpression();
+    negativeZero.setSign('-');
+    negativeZero.setExpression(new DoubleValue("0e0"));
+    assertEquals(Double.valueOf(0.0), LiteralConverter.toLiteral(negativeZero));
+    SignedExpression negativeUnderflow = new SignedExpression();
+    negativeUnderflow.setSign('-');
+    negativeUnderflow.setExpression(new DoubleValue("1e-400"));
+    assertEquals(Double.valueOf(0.0), LiteralConverter.toLiteral(negativeUnderflow));
+    for (String text : new String[]{
+        "1e999999999", "1e400"
+    }) {
+      var failure = assertThrows(IllegalArgumentException.class,
+          () -> LiteralConverter.toLiteral(new DoubleValue(text)), text);
+      var classified = assertInstanceOf(SQLDataException.class, failure.getCause(), text);
+      assertEquals("22003", classified.getSQLState(), text);
+      assertTrue(failure.getMessage().contains("approximate numeric literal out of range"), failure.getMessage());
+    }
+  }
+
   @Test
   void convertsSignedAndTemporalLiterals() {
     SignedExpression negativeNumber = new SignedExpression();
     negativeNumber.setSign('-');
     negativeNumber.setExpression(new LongValue(7));
-    assertEquals(-7L, LiteralConverter.toLiteral(negativeNumber));
+    // A signed whole-number literal keeps the Integer representation of its
+    // declared family, like the unsigned form (#382 review).
+    assertEquals(-7, LiteralConverter.toLiteral(negativeNumber));
 
     SignedExpression decimalString = new SignedExpression();
     decimalString.setSign('+');

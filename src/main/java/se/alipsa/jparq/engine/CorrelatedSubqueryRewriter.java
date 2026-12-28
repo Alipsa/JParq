@@ -769,7 +769,18 @@ public final class CorrelatedSubqueryRewriter {
       return new LongValue(value.toString());
     }
     if (value instanceof Float || value instanceof Double) {
-      return new DoubleValue(value.toString());
+      // Keep approximate numeric values approximate through the rewrite
+      // (#607): Double.toString omits the exponent for magnitudes in
+      // [1e-3, 1e7), which would type the inlined literal as an exact decimal
+      // literal and change its DOUBLE type. Add an exponent when absent so the
+      // value stays an approximate numeric literal; non-finite values have no
+      // exponent form and are passed through unchanged.
+      double number = ((Number) value).doubleValue();
+      String text = value.toString();
+      if (Double.isFinite(number) && text.indexOf('e') < 0 && text.indexOf('E') < 0) {
+        text = text + "e0";
+      }
+      return new DoubleValue(text);
     }
     if (value instanceof java.math.BigDecimal bd) {
       return new DoubleValue(bd.toPlainString());
