@@ -115,11 +115,13 @@ a count below one is not raised (tracked in
 
 A `FETCH ... PERCENT` parameter accepts any non-negative numeric value, fractional included; the
 ceiling formula above rounds it. PERCENT literals parse exactly instead of through `DOUBLE`, so a
-magnitude that underflows or overflows `DOUBLE`, such as `1e-400` or `1e400`, keeps its exact
-value. Values outside (0, 100] clamp to the engine bounds without changing the result, for
-literals and parameters alike: a percentage at or above 100 retains the full result, and any
-positive percentage down to `1E-12` retains a single row. Invalid text is `22018`, and a negative
-or NULL value is `2201W`.
+magnitude that underflows `DOUBLE`, such as `1e-400`, keeps its exact value. A magnitude that
+overflows `DOUBLE`, such as `1e400`, is an approximate numeric literal whose value violates the
+approximate range (ISO/IEC 9075-2 5.3 SR 23, NOTE 111) and is rejected as a syntax error (`42000`)
+at prepare time before this path sees it. Values outside (0, 100] clamp to the engine bounds without
+changing the result, for literals and parameters alike: a percentage at or above 100 retains the
+full result, and any positive percentage down to `1E-12` retains a single row. Invalid text is
+`22018`, and a negative or NULL value is `2201W`.
 
 ### Joins
 
@@ -817,10 +819,13 @@ JDBC types for arithmetic are derived before rows are read, including through de
 - Integer literals that fit `INTEGER` return `Integer`; larger literals use `Long` or exact decimals. Decimal
   literals such as `1.5` are exact numeric literals (ISO/IEC 9075-2 5.3 SR 22); only a mantissa with an exponent,
   such as `3.5e0`, is an approximate numeric literal (SR 23), and its approximateness propagates through wrapping
-  expressions such as `(3.5e0 + 0)` and `COALESCE(3.5e0, 1)`. An approximate numeric literal whose value exceeds
-  the approximate range, overflowing to an infinity or underflowing to a signed zero, is rejected as out of range
-  (`22003`) at the literal itself, so `1e999999999` and `1e-400` fail; zero and in-range values stay valid
-  approximate values (#607).
+  expressions such as `(3.5e0 + 0)` and `COALESCE(3.5e0, 1)`. Per 5.3 SR 23 the value of an approximate numeric
+  literal must lie within the representable approximate range, and NOTE 111 makes an overflow beyond that range
+  the literal's only syntax error, so `1e999999999` is rejected with `42000` at prepare time, independent of
+  rows. Underflow is not a syntax error: the literal keeps the rounded zero value (5.3 GR 5), so `1e-400` returns
+  `0.0` as `DOUBLE`, and a signed zero such as `-0e0` keeps positive zero so grouping, `DISTINCT`, and `UNION` do
+  not split on the sign of a zero that compares equal; zero and in-range values stay valid approximate values
+  (#607).
 - Unary signs do not change a whole-number literal's declared integer family: `-7` and `+7` return `Integer` as
   `INTEGER` like `7`, and a literal beyond `INTEGER`, such as `-2147483648`, still uses `BIGINT`/`Long`. Columns
   and other non-literal operands keep the `BIGINT` promotion (`-cyl` returns `Long`), and a nested sign such as
@@ -876,12 +881,13 @@ JDBC types for arithmetic are derived before rows are read, including through de
     zeros are stripped is compacted to its significant digits instead of rejected; a quotient padded to the
     declared scale 1000 counts 1004 digits, but the scale-aligned step accepts the compacted value (#382).
   The bound is conservative about representations rather than per-operation cost, so cheap operations on expanded
-  operands such as `1e1500 * 2` are rejected as well. Extreme literals remain valid values on their own, so
-  `SELECT 1e999999999` still works. Because the bound is per operand, an intermediate result can exceed 1000 digits
-  and then fail as the next operand: `1e999 + 1e-1000` returns a value beyond the bound, and adding `1` to it raises
-  `22003`. Declared type precisions are not bounded yet, so `CAST(1 AS DECIMAL(1500,1200))` is a valid type whose
-  values cannot join arithmetic; the maximum the engine applies should equal the maximum `getTypeInfo` advertises
-  for `DECIMAL`, and reconciling the two is tracked in [#775](https://github.com/Alipsa/JParq/issues/775).
+  operands such as `'1e1500' * 2` are rejected as well. An extreme exponent without quotes is an approximate
+  numeric literal, and its overflow is a syntax error rejected at prepare time (5.3 SR 23, NOTE 111, #607) rather
+  than a decimal-bound failure. Because the bound is per operand, an intermediate result can exceed 1000 digits
+  and then fail as the next operand: `'1e999' + '1e-1000'` returns a value beyond the bound, and adding `1` to it
+  raises `22003`. Declared type precisions are not bounded yet, so `CAST(1 AS DECIMAL(1500,1200))` is a valid type
+  whose values cannot join arithmetic; the maximum the engine applies should equal the maximum `getTypeInfo`
+  advertises for `DECIMAL`, and reconciling the two is tracked in [#775](https://github.com/Alipsa/JParq/issues/775).
 - Unary signs and binary arithmetic accept numeric text and trim surrounding whitespace, as numeric `CAST` does.
   Invalid or non-finite text raises `SQLDataException` with SQLState `22018`. Text outside the `DOUBLE` range raises
   `22003` when converted for floating-point arithmetic. Unsupported operand types for unary signs and binary

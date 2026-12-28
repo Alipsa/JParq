@@ -28,10 +28,14 @@
   wrap it, so `cyl / (3.5e0 + 0)`, `cyl / COALESCE(3.5e0, 1)`, and `(cyl * 1e0) / 3` produce DOUBLE results, while
   a decimal-point literal such as `2.5` is an exact numeric literal (5.3 SR 22) and keeps the exact policy:
   `cyl / 2.5` returns `2.4000` as
-  `DECIMAL(15,4)`. An approximate numeric literal whose value exceeds the approximate range, overflowing to an
-  infinity or underflowing to a signed zero, is rejected as out of range (`22003`) at the literal, so
-  `SELECT 1e999999999` and `SELECT 1e-400` fail instead of returning a value that no longer represents the literal;
-  zero and in-range values stay valid approximate values (#607). A unary sign does not change a whole-number
+  `DECIMAL(15,4)`. Per ISO/IEC 9075-2 5.3 SR 23 the value of an approximate numeric literal must lie within the
+  representable approximate range, and NOTE 111 makes an overflow beyond that range the literal's only syntax
+  error, so `SELECT 1e999999999` and `SELECT 1e400 FROM t WHERE 1 = 0` are rejected with `42000` at prepare time,
+  independent of rows. Underflow is not a syntax error: the literal keeps the rounded zero value (5.3 GR 5), so
+  `SELECT 1e-400` returns `0.0` as DOUBLE, and a signed zero such as `-0e0` keeps positive zero so grouping,
+  DISTINCT, and UNION do not split on the sign of a zero that compares equal; zero and in-range values stay valid
+  approximate values (#607). Signed zeros that arithmetic produces, such as `mpg * 0`, still split grouping keys
+  and remain tracked in #696. A unary sign does not change a whole-number
   literal's declared digit count or integer family,
   so `-7` returns `Integer` as `INTEGER` like `7` — replacing the #232 promotion of signed whole-number literals,
   while `-cyl` and nested signs such as `-(-7)` keep the BIGINT promotion — and `1 / -(30000)` reserves the

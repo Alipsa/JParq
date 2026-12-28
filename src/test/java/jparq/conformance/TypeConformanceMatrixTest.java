@@ -112,6 +112,7 @@ class TypeConformanceMatrixTest {
       new Operand("DECIMAL", "CAST(mpg AS DECIMAL(5,2))", Types.DECIMAL, 2, 5, true),
       new Operand("REAL", "CAST(mpg AS REAL)", Types.REAL, -1, -1, true),
       new Operand("DOUBLE", "mpg", Types.DOUBLE, -1, -1, true),
+      new Operand("APPROX_LITERAL", "3.5e0", Types.DOUBLE, -1, -1, true),
       new Operand("VARCHAR", "CAST(model AS VARCHAR(10))", Types.VARCHAR, -1, 10, false),
       new Operand("BOOLEAN", "(cyl > 4)", Types.BOOLEAN, -1, -1, false),
       new Operand("DATE", "CAST('2020-01-02' AS DATE)", Types.DATE, -1, 10, false),

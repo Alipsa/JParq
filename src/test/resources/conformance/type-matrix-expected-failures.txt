@@ -8,6 +8,12 @@
 #   mvn test -Dtest=TypeConformanceMatrixTest -Dconformance.record=true
 # and read target/type-matrix-failures.txt.
 
+APPROX_LITERAL/ABS/CTE              #424
+APPROX_LITERAL/ABS/DERIVED          #424
+APPROX_LITERAL/ABS/DISTINCT         #424
+APPROX_LITERAL/ABS/LATERAL          #424 #475
+APPROX_LITERAL/ABS/TOP              #424
+APPROX_LITERAL/ABS/UNION_ALL        #424
 BIGINT/ABS/CTE                      #424
 BIGINT/ABS/DERIVED                  #424
 BIGINT/ABS/DISTINCT                 #424

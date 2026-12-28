@@ -71,7 +71,7 @@ public class LiteralConverter {
    *          the signed expression; diagnostics omit internal correlated bindings
    * @return the signed value or NULL; a signed whole-number literal keeps
    *         {@code Integer} when its value fits, and larger whole numbers use
-   *         {@code Long} (#382 review)
+   *         {@code Long} (#382 review); a signed zero keeps positive zero
    * @throws IllegalArgumentException
    *           if conversion fails (SQLState 22018), BIGINT negation overflows
    *           (SQLState 22003), or the operand type is invalid (SQLState 42000)
@@ -92,7 +92,11 @@ public class LiteralConverter {
       try {
         if (value instanceof Double || value instanceof Float) {
           double number = ((Number) value).doubleValue();
-          return sign == '-' ? -number : number;
+          double signed = sign == '-' ? -number : number;
+          // A signed zero keeps positive zero: Java's -0.0 would split
+          // grouping, DISTINCT, and UNION results on the sign of a zero that
+          // compares equal (#696 tracks signed zeros in grouping keys).
+          return signed == 0.0 ? 0.0 : signed;
         }
         if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
           long number = ((Number) value).longValue();
@@ -156,8 +160,11 @@ public class LiteralConverter {
    * @return the corresponding Java Object
    * @throws IllegalArgumentException
    *           if a signed literal has an invalid operand, with SQLState 22018 for
-   *           numeric conversion failures or 42000 for invalid types or malformed
-   *           hex literals (which require pairs of hexadecimal digits)
+   *           numeric conversion failures, 22003 for an approximate numeric
+   *           literal beyond the approximate range (the prepare-time syntax
+   *           validation rejects it with 42000 first), or 42000 for invalid types
+   *           or malformed hex literals (which require pairs of hexadecimal
+   *           digits)
    */
   @SuppressWarnings({
       "PMD.AvoidDecimalLiteralsInBigDecimalConstructor", "PMD.EmptyCatchBlock", "checkstyle:NeedBraces"
@@ -196,17 +203,21 @@ public class LiteralConverter {
       String text = dv.toString();
       // An approximate numeric literal (a mantissa with an exponent, ISO/IEC
       // 9075-2 5.3 SR 23) has an approximate numeric value; an exact numeric
-      // literal such as 2.5 (SR 22) stays a DECIMAL (#607). A value beyond the
-      // approximate range overflows to infinity or underflows to a signed zero,
-      // and neither represents the literal, so like the exact-decimal bound
-      // rejects an extreme operand it is rejected as out of range instead of
-      // leaking an unclassified failure or silently dropping the value.
+      // literal such as 2.5 (SR 22) stays a DECIMAL (#607). NOTE 111 makes
+      // overflow — a value beyond the representable approximate range — the
+      // only syntax error for the literal: prepare-time syntax validation
+      // rejects it with 42000, and this check is the conversion-level
+      // backstop. Underflow is not an error — the value is the closest member
+      // of the type obtained by rounding, zero (5.3 GR 5) — and a Java
+      // negative zero is normalized to positive zero so grouping, DISTINCT,
+      // and UNION do not split on the sign of a zero that compares equal
+      // (#696 tracks signed zeros in grouping keys).
       if (text.indexOf('e') >= 0 || text.indexOf('E') >= 0) {
         double parsed = Double.parseDouble(text);
-        if (Double.isInfinite(parsed) || (parsed == 0.0 && new BigDecimal(text).signum() != 0)) {
+        if (Double.isInfinite(parsed)) {
           throw SqlExceptions.numericRangeFailure("approximate numeric literal out of range: " + text);
         }
-        return Double.valueOf(parsed);
+        return Double.valueOf(parsed == 0.0 ? 0.0 : parsed);
       }
       return new BigDecimal(text);
     }

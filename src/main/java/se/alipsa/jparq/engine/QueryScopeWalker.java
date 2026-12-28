@@ -4,6 +4,7 @@ import java.util.List;
 import net.sf.jsqlparser.expression.Alias;
 import net.sf.jsqlparser.expression.AnalyticExpression;
 import net.sf.jsqlparser.expression.AnyComparisonExpression;
+import net.sf.jsqlparser.expression.DoubleValue;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.Function;
 import net.sf.jsqlparser.expression.SignedExpression;
@@ -298,6 +299,17 @@ abstract class QueryScopeWalker {
   }
 
   /**
+   * Reports a double literal node, the parser form of a numeric literal with a
+   * period or an exponent.
+   *
+   * @param literal
+   *          double literal to inspect
+   */
+  protected void checkDoubleValue(DoubleValue literal) {
+    // Subclasses may inspect the value of numeric literals.
+  }
+
+  /**
    * Reports an equals comparison.
    *
    * @param comparison
@@ -423,6 +435,13 @@ abstract class QueryScopeWalker {
     public <S> Void visit(SignedExpression signed, S context) {
       checkSignedExpression(signed);
       return super.visit(signed, context);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public <S> Void visit(DoubleValue literal, S context) {
+      checkDoubleValue(literal);
+      return super.visit(literal, context);
     }
 
     /** {@inheritDoc} */

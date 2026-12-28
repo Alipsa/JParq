@@ -1,6 +1,7 @@
 package jparq;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -11,6 +12,7 @@ import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.sql.SQLDataException;
 import java.sql.SQLException;
+import java.sql.SQLSyntaxErrorException;
 import java.sql.Types;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -19,9 +21,12 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Keeps exact decimal arithmetic within its digit bound and approximate numeric
- * literals within the approximate range, classifying extreme exponents as
- * SQLState 22003 instead of leaking an unclassified ArithmeticException, an
- * infinity, or multi-second, very large work (#362, #607).
+ * literals within the approximate range, classifying extreme exponents instead
+ * of leaking an unclassified ArithmeticException, an infinity, or multi-second,
+ * very large work: an exact operand beyond the 1000-digit bound raises SQLState
+ * 22003, and an approximate numeric literal that overflows the approximate
+ * range is rejected as a syntax error (SQLState 42000) at prepare time, while
+ * an underflowing literal keeps the rounded zero value (#362, #607).
  */
 class DecimalArithmeticOverflowTest {
   private static String jdbcUrl;
@@ -108,24 +113,26 @@ class DecimalArithmeticOverflowTest {
   }
 
   /**
-   * Rejects approximate numeric literals whose value exceeds the approximate
-   * range (#607): overflow to infinity and underflow to a signed zero both fail
-   * to represent the literal, so they are classified 22003 at the literal itself
-   * instead of leaking an infinity into arithmetic, a confusing parse failure
-   * downstream, or a silent division by zero. Zero and in-range literals stay
-   * valid approximate values.
+   * Rejects approximate numeric literals that overflow the approximate range
+   * (#607): the 5.3 SR 23 Syntax Rule constrains the value of the literal to the
+   * representable approximate range and NOTE 111 makes that overflow its only
+   * syntax error, so it is classified 42000 at prepare time — independently of
+   * rows — instead of leaking an infinity into arithmetic, a confusing parse
+   * failure downstream, or a silent division by zero. Underflow is not a syntax
+   * error (NOTE 111): the literal keeps the rounded zero value (5.3 GR 5) and
+   * stays valid, covered by keepsNormalArithmeticAndStandaloneLiterals. Zero and
+   * in-range literals stay valid approximate values.
    *
    * @param sql
-   *          the projection with an out-of-range approximate literal
+   *          the projection with an overflowing approximate numeric literal
    * @throws Exception
    *           if opening a connection or execution fails
    */
   @ParameterizedTest
   @ValueSource(strings = {
-      "SELECT 1e999999999", "SELECT 1e-999999999", "SELECT 1e400", "SELECT 1e-400", "SELECT 1e999999999 + 1",
-      "SELECT 1 + 1e999999999", "SELECT 1e-999999999 + 1", "SELECT 1 - 1e999999999", "SELECT 1e999999999 * 2",
-      "SELECT 1e999999999 / 2", "SELECT 1e999999999 % 2", "SELECT SUM(1e999999999) FROM optimized WHERE id = 1",
-      "SELECT AVG(1e999999999) FROM optimized WHERE id = 1",
+      "SELECT 1e999999999", "SELECT 1e400", "SELECT 1e999999999 + 1", "SELECT 1 + 1e999999999",
+      "SELECT 1 - 1e999999999", "SELECT 1e999999999 * 2", "SELECT 1e999999999 / 2", "SELECT 1e999999999 % 2",
+      "SELECT SUM(1e999999999) FROM optimized WHERE id = 1", "SELECT AVG(1e999999999) FROM optimized WHERE id = 1",
       "SELECT SUM(1e999999999) OVER () AS v FROM optimized WHERE id = 1",
       "SELECT AVG(1e999999999) OVER () AS v FROM optimized WHERE id = 1", "SELECT CEIL(1e999999999)",
       "SELECT ABS(1e999999999)", "SELECT MOD(1e20000000, 3)", "SELECT ROUND(1.55, 1e20000000)", "SELECT 1e2000 / 0",
@@ -155,9 +162,11 @@ class DecimalArithmeticOverflowTest {
   /**
    * Keeps normal decimal arithmetic exact and keeps in-range literals valid
    * values on their own, so the digit bound rejects operations rather than
-   * values. An approximate numeric literal beyond the approximate range is the
-   * exception: it is rejected as a value because its approximate value cannot be
-   * represented (#607), covered by rejectsExtremeApproximateLiterals.
+   * values. An approximate numeric literal that overflows the approximate range
+   * is the exception: prepare-time syntax validation rejects it with 42000
+   * because its value cannot be represented (5.3 SR 23, NOTE 111, #607), covered
+   * by rejectsExtremeApproximateLiterals. An underflowing literal is not an
+   * error: it keeps the rounded zero value (5.3 GR 5) as a valid DOUBLE.
    *
    * @throws Exception
    *           if opening a connection or execution fails
@@ -172,15 +181,17 @@ class DecimalArithmeticOverflowTest {
         assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(3));
         assertEquals(Double.valueOf(200000.0), result.getObject(3));
       }
-      try (var result = statement.executeQuery("SELECT 3.5e0, 1e308, 1e-320, 0e2000")) {
+      try (var result = statement.executeQuery("SELECT 3.5e0, 1e308, 1e-320, 0e2000, 1e-400, 1e-999999999")) {
         assertTrue(result.next());
-        for (int column = 1; column <= 4; column++) {
+        for (int column = 1; column <= 6; column++) {
           assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(column));
         }
         assertEquals(Double.valueOf(3.5), result.getObject(1));
         assertEquals(Double.valueOf(1e308), result.getObject(2));
         assertEquals(Double.valueOf(1e-320), result.getObject(3));
         assertEquals(Double.valueOf(0.0), result.getObject(4));
+        assertEquals(Double.valueOf(0.0), result.getObject(5));
+        assertEquals(Double.valueOf(0.0), result.getObject(6));
       }
       try (var result = statement.executeQuery("SELECT " + "9".repeat(1000) + " + 1")) {
         assertTrue(result.next());
@@ -197,6 +208,46 @@ class DecimalArithmeticOverflowTest {
       try (var result = statement.executeQuery("SELECT ROUND(1.55, ' 1 ')")) {
         assertTrue(result.next());
         assertEquals(new BigDecimal("1.6"), result.getObject(1));
+      }
+    }
+  }
+
+  /**
+   * Keeps a signed zero approximate zero single-valued: an explicitly negated or
+   * underflowed zero literal converts to Java positive zero, so grouping,
+   * DISTINCT, and UNION do not split on the sign of a zero that compares equal —
+   * Java's -0.0 would (#696 tracks signed zeros in grouping keys; #607 review).
+   * The text rendering stays "0.0" as well.
+   *
+   * @throws Exception
+   *           if opening a connection or execution fails
+   */
+  @Test
+  void normalizesSignedZeroApproximateLiterals() throws Exception {
+    try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
+      try (var result = statement.executeQuery("SELECT -0e0, -0e2000, -1e-400")) {
+        assertTrue(result.next());
+        assertEquals(Types.DOUBLE, result.getMetaData().getColumnType(1));
+        assertEquals(Double.valueOf(0.0), result.getObject(1));
+        assertEquals(Double.valueOf(0.0), result.getObject(2));
+        assertEquals(Double.valueOf(0.0), result.getObject(3));
+        assertEquals("0.0", result.getString(1));
+      }
+      try (var result = statement.executeQuery("SELECT x, COUNT(*) FROM (VALUES (0e0),(-0e0)) v(x) GROUP BY x")) {
+        assertTrue(result.next());
+        assertEquals(Double.valueOf(0.0), result.getObject(1));
+        assertEquals(Long.valueOf(2), result.getObject(2));
+        assertFalse(result.next());
+      }
+      try (var result = statement.executeQuery("SELECT DISTINCT x FROM (VALUES (0e0),(-0e0)) v(x)")) {
+        assertTrue(result.next());
+        assertEquals(Double.valueOf(0.0), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (var result = statement.executeQuery("SELECT 0e0 UNION SELECT -0e0")) {
+        assertTrue(result.next());
+        assertEquals(Double.valueOf(0.0), result.getObject(1));
+        assertFalse(result.next());
       }
     }
   }
@@ -367,10 +418,12 @@ class DecimalArithmeticOverflowTest {
 
   /**
    * Asserts the approximate-literal failure classification for one projection:
-   * SQLState 22003 naming the out-of-range approximate numeric literal (#607).
+   * SQLState 42000 naming the overflowing approximate numeric literal, raised at
+   * prepare time because the 5.3 SR 23 Syntax Rule makes the overflow a syntax
+   * error independent of rows (#607).
    *
    * @param sql
-   *          the projection that must fail with SQLState 22003
+   *          the projection that must fail with SQLState 42000
    * @throws Exception
    *           if opening a connection or execution fails
    */
@@ -383,8 +436,8 @@ class DecimalArithmeticOverflowTest {
           }
         }
       }, sql);
-      assertInstanceOf(SQLDataException.class, failure, sql);
-      assertEquals("22003", failure.getSQLState(), sql);
+      assertInstanceOf(SQLSyntaxErrorException.class, failure, sql);
+      assertEquals("42000", failure.getSQLState(), sql);
       assertTrue(failure.getMessage().contains("approximate numeric literal out of range"), failure.getMessage());
     }
   }
