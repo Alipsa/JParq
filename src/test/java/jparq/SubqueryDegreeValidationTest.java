@@ -152,7 +152,8 @@ class SubqueryDegreeValidationTest {
             "SELECT n + (" + subquery + ") FROM o WHERE n = 99", "SELECT ABS((" + subquery + ")) FROM o WHERE n = 99",
             "SELECT n FROM o WHERE n = 99 AND n BETWEEN (" + subquery + ") AND 2",
             "SELECT n FROM o WHERE n = 99 ORDER BY (" + subquery + ")",
-            "SELECT n FROM o WHERE n = 99 AND n IN ((" + subquery + "))")) {
+            "SELECT n FROM o WHERE n = 99 AND n IN ((" + subquery + "))",
+            "SELECT n FROM o WHERE n = 99 AND n NOT IN ((" + subquery + "))")) {
           assertPrepareRejectsDegree(connection, sql);
         }
       }
@@ -240,7 +241,9 @@ class SubqueryDegreeValidationTest {
   /**
    * Keeps row subqueries opposite row values on their runtime degree rules:
    * preparation must not apply the scalar degree rule to a row subquery (7.15 SR
-   * 3, 8.2 SR 1; row-value evaluation is issue 388).
+   * 3, 8.2 SR 1; row-value evaluation is issue 388). Explicit ROW(...)
+   * constructors (7.1 Format) and parenthesized query primaries (7.13 Format)
+   * count as row values and row subqueries.
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -262,17 +265,60 @@ class SubqueryDegreeValidationTest {
           "SELECT n FROM o WHERE (n, n) BETWEEN (SELECT 1, 1) AND (SELECT 3, 3)",
           "SELECT n FROM o WHERE (n, n) IN ((SELECT n, n FROM o), (4, 4))",
           "SELECT n FROM o WHERE (n, n) IN (SELECT n, n FROM o)",
-          "SELECT n FROM o WHERE (n, n) IS DISTINCT FROM (SELECT n, n FROM o)")) {
+          "SELECT n FROM o WHERE (n, n) IS DISTINCT FROM (SELECT n, n FROM o)",
+          "SELECT n FROM o WHERE ROW(n, n) = (SELECT n, n FROM o)",
+          "SELECT n FROM o WHERE row(n, n) = (SELECT n, n FROM o)",
+          "SELECT n FROM o WHERE (SELECT n, n FROM o) = ROW(1, 2)",
+          "SELECT n FROM o WHERE (n, n) = ((SELECT n, n FROM o))",
+          "SELECT n FROM o WHERE ((SELECT n, n FROM o)) = (n, n)",
+          "SELECT n FROM o WHERE (n, n) BETWEEN ((SELECT 1, 1)) AND ((SELECT 3, 3))",
+          "SELECT n FROM o WHERE (n, n) IN (((SELECT n, n FROM o)))",
+          "SELECT n FROM o WHERE (n, n) IN (((SELECT n, n FROM o)), (4, 4))")) {
         assertDoesNotThrow(() -> {
           try (var ignored = connection.prepareStatement(sql)) {
             // Row subqueries keep their runtime degree rules (issue 388).
           }
         }, sql);
       }
-      // Row-value evaluation keeps its existing runtime behavior.
+      // Row-value evaluation still applies the scalar degree rule at runtime
+      // regardless of the number of rows, so this fails with 42000 (issue
+      // 388). The standard answer for the comparison is a cardinality
+      // violation (21000); update this pin when issue 388 is fixed.
       var error = assertThrows(SQLException.class,
           () -> rows(connection, "SELECT n FROM o WHERE (n, n) = (SELECT n, n FROM o)", false));
       assertEquals("42000", error.getSQLState());
+      // A parenthesized query primary keeps the same runtime rule.
+      var wrapped = assertThrows(SQLException.class,
+          () -> rows(connection, "SELECT n FROM o WHERE (n, n) = ((SELECT n, n FROM o))", false));
+      assertEquals("42000", wrapped.getSQLState());
+    }
+  }
+
+  /**
+   * Leaves guarded row subqueries and ROW(...) constructors (7.1 Format)
+   * unevaluated when an outer predicate cannot match a row: with the default
+   * settings the degree rules of issue 388 and the unsupported ROW runtime of
+   * issue 778 must not fire for statements that read no rows.
+   *
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void evaluatesGuardedRowSubqueriesWithoutReadingRows(boolean projection) throws Exception {
+    writeIntegerFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (String sql : List.of("SELECT n FROM o WHERE ROW(n, n) = (SELECT n, n FROM o) AND n = 99",
+          "SELECT n FROM o WHERE n = 99 AND ROW(n, n) = (SELECT n, n FROM o)",
+          "SELECT n FROM o WHERE n = 99 AND (n, n) = ((SELECT n, n FROM o))",
+          "SELECT n FROM o WHERE (n, n) = ((SELECT n, n FROM o)) AND n = 99")) {
+        assertEquals(List.of(), rows(connection, sql, false), sql);
+      }
     }
   }
 

@@ -104,7 +104,8 @@ public final class SubqueryDegreeValidation {
           visitSelect(nested, columns, ctes);
         } else if (right instanceof ExpressionList<?> list) {
           for (Expression element : list) {
-            if (element instanceof Select nestedElement) {
+            Select nestedElement = rowSubquery(element);
+            if (nestedElement != null) {
               if (!rowPredicand) {
                 requireSingleColumn(nestedElement, columns, ctes);
               }
@@ -124,16 +125,24 @@ public final class SubqueryDegreeValidation {
         // A subquery opposite a row value is a row subquery (7.15 SR 3,
         // 8.2 SR 1): its degree belongs to runtime row-value evaluation, not
         // the scalar rule (issue 388). The row value itself is still visited.
-        if (isRowValue(binary.getLeftExpression()) && binary.getRightExpression() instanceof Select nested) {
-          binary.getLeftExpression().accept(this, context);
-          visitSelect(nested, columns, ctes);
-        } else if (isRowValue(binary.getRightExpression()) && binary.getLeftExpression() instanceof Select nested) {
-          visitSelect(nested, columns, ctes);
-          binary.getRightExpression().accept(this, context);
-        } else {
-          return super.visitBinaryExpression(binary, context);
+        Expression left = binary.getLeftExpression();
+        Expression right = binary.getRightExpression();
+        if (isRowValue(left)) {
+          Select nested = rowSubquery(right);
+          if (nested != null) {
+            left.accept(this, context);
+            visitSelect(nested, columns, ctes);
+            return null;
+          }
+        } else if (isRowValue(right)) {
+          Select nested = rowSubquery(left);
+          if (nested != null) {
+            visitSelect(nested, columns, ctes);
+            right.accept(this, context);
+            return null;
+          }
         }
-        return null;
+        return super.visitBinaryExpression(binary, context);
       }
 
       @Override
@@ -141,15 +150,19 @@ public final class SubqueryDegreeValidation {
         if (isRowValue(between.getLeftExpression())) {
           // Row subqueries between row bounds keep their runtime degree rules
           // (issue 388); visit the bound interiors without a degree check.
-          if (between.getBetweenExpressionStart() instanceof Select nested) {
-            visitSelect(nested, columns, ctes);
-          } else if (between.getBetweenExpressionStart() != null) {
-            between.getBetweenExpressionStart().accept(this, context);
+          Expression start = between.getBetweenExpressionStart();
+          Select startSubquery = rowSubquery(start);
+          if (startSubquery != null) {
+            visitSelect(startSubquery, columns, ctes);
+          } else if (start != null) {
+            start.accept(this, context);
           }
-          if (between.getBetweenExpressionEnd() instanceof Select nested) {
-            visitSelect(nested, columns, ctes);
-          } else if (between.getBetweenExpressionEnd() != null) {
-            between.getBetweenExpressionEnd().accept(this, context);
+          Expression end = between.getBetweenExpressionEnd();
+          Select endSubquery = rowSubquery(end);
+          if (endSubquery != null) {
+            visitSelect(endSubquery, columns, ctes);
+          } else if (end != null) {
+            end.accept(this, context);
           }
           if (between.getLeftExpression() != null) {
             between.getLeftExpression().accept(this, context);
@@ -342,7 +355,9 @@ public final class SubqueryDegreeValidation {
 
   /**
    * Identifies row value constructors and parenthesized row lists, whose opposite
-   * subquery is a row subquery rather than a scalar one (7.15 SR 3).
+   * subquery is a row subquery rather than a scalar one (7.15 SR 3). The parser
+   * represents an explicit ROW(...) constructor (7.1 Format) as an ordinary
+   * function call in comparison operands, so both shapes count.
    *
    * @param expression
    *          operand to inspect, or null
@@ -350,7 +365,23 @@ public final class SubqueryDegreeValidation {
    */
   private static boolean isRowValue(Expression expression) {
     Expression unwrapped = ExpressionEvaluator.unwrapParenthesis(expression);
-    return unwrapped instanceof ExpressionList<?> || unwrapped instanceof RowConstructor<?>;
+    return unwrapped instanceof ExpressionList<?> || unwrapped instanceof RowConstructor<?>
+        || unwrapped instanceof net.sf.jsqlparser.expression.Function function
+            && "ROW".equalsIgnoreCase(function.getName());
+  }
+
+  /**
+   * Resolves a row subquery opposite a row value: a query primary that the parser
+   * may wrap in parentheses or a single-element list (7.13 Format), so
+   * {@code ((SELECT a, b))} still denotes one subquery.
+   *
+   * @param expression
+   *          operand to inspect, or null
+   * @return the subquery, or null when the operand is not a subquery
+   */
+  private static Select rowSubquery(Expression expression) {
+    Expression unwrapped = ExpressionEvaluator.unwrapParenthesis(expression);
+    return unwrapped instanceof Select select ? select : null;
   }
 
   /**
