@@ -38,10 +38,12 @@ class NumericCastsTest {
    * Bounds exact decimal operands and rounding scales at the shared digit
    * maximum, classifying values beyond it as 22003 in both exponent directions
    * (#362). Operands come back bounded, zeros beyond the bound are replaced with
-   * plain zero, and rounding scales are bounded, made finite, and converted in
-   * one parse, so a wrapping or non-finite scale argument cannot pass silently;
-   * non-numeric arguments are rejected as 42000 and fractional scales as 22023
-   * instead of being coerced (#362 review, #664).
+   * plain zero, an operand beyond the bound that fits once its trailing zeros are
+   * stripped is compacted instead of rejected (#382 review), and rounding scales
+   * are bounded, made finite, and converted in one parse, so a wrapping or
+   * non-finite scale argument cannot pass silently; non-numeric arguments are
+   * rejected as 42000 and fractional scales as 22023 instead of being coerced
+   * (#362 review, #664).
    */
   @Test
   void boundsDecimalOperandsAndScales() {
@@ -49,6 +51,10 @@ class NumericCastsTest {
     assertEquals(thousandDigits, NumericCasts.toBoundedDecimal(thousandDigits));
     assertEquals(BigDecimal.ONE.movePointLeft(NumericCasts.MAX_DECIMAL_DIGITS),
         NumericCasts.toBoundedDecimal(BigDecimal.ONE.movePointLeft(NumericCasts.MAX_DECIMAL_DIGITS)));
+    // Trailing zeros carry no exact digits, so the padded quotient of #382 is
+    // compacted to its significant digits instead of being rejected.
+    assertEquals(new BigDecimal("2E+3"),
+        NumericCasts.toBoundedDecimal(new BigDecimal("2000").setScale(NumericCasts.MAX_DECIMAL_DIGITS)));
     assertEquals("22003",
         SqlExceptions
             .findSqlStateFailure(assertThrows(IllegalArgumentException.class,

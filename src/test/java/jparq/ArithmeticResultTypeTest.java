@@ -123,6 +123,16 @@ class ArithmeticResultTypeTest {
       check(connection, "2147483648", Types.BIGINT, 2147483648L);
       check(connection, "-9223372036854775808", Types.BIGINT, Long.MIN_VALUE);
       check(connection, "1", Types.INTEGER, 1);
+      // A unary sign does not change a whole-number literal's declared integer
+      // family: -7 keeps the INTEGER bounds of its digits and returns Integer
+      // like 7 (#382 review).
+      check(connection, "-7", Types.INTEGER, -7);
+      check(connection, "+7", Types.INTEGER, 7);
+      check(connection, "-(30000)", Types.INTEGER, -30000);
+      // A literal beyond INTEGER keeps the BIGINT family under its sign, and a
+      // nested sign is ordinary arithmetic promotion (#232).
+      check(connection, "-2147483648", Types.BIGINT, -2147483648L);
+      check(connection, "-(-7)", Types.BIGINT, 7L);
     }
   }
 
@@ -412,7 +422,8 @@ class ArithmeticResultTypeTest {
    * Reports whole-number type precision while retaining narrower literal bounds
    * internally for decimal arithmetic, and keeps signed literals interchangeable
    * with their unsigned forms because a sign does not change a literal's declared
-   * digits (#382 review).
+   * digits, so a signed whole-number literal also keeps the Integer
+   * representation of its declared family (#382 review).
    *
    * @param pushdown
    *          whether both pushdown settings are enabled
@@ -442,8 +453,8 @@ class ArithmeticResultTypeTest {
       assertTrue(result.next());
       assertEquals(1, result.getObject(1));
       assertEquals(2147483648L, result.getObject(2));
-      assertEquals(-1L, result.getObject(3));
-      assertEquals(1L, result.getObject(4));
+      assertEquals(-1, result.getObject(3));
+      assertEquals(1, result.getObject(4));
       assertFalse(result.next());
     }
   }

@@ -135,16 +135,21 @@ public final class NumericCasts {
    * into multi-second, very large work. The count covers the integer digits
    * ({@code precision - scale}) and the fractional digits ({@code scale}), so
    * extreme exponents in either direction are rejected before any operation runs.
-   * A zero carries a single digit of magnitude, but scale-aligned operations
-   * expand a zero's exponent into the result, so a zero beyond the bound is
-   * normalized to plain zero instead of rejected. Because every operand stays
-   * within the bound, the operations on the operands, and the results they
-   * produce, stay cheap.
+   * Trailing zeros carry no exact digits, so an operand beyond the bound that
+   * fits once its trailing zeros are stripped is compacted instead of rejected: a
+   * quotient such as 2000 padded to the declared scale 1000 counts 1004 digits
+   * but loses no leading significant digit (ISO/IEC 9075-2 6.27 general rule 5 b
+   * rejects only a lost leading digit), and the compacted operand keeps the
+   * arithmetic work inside the bound. A zero carries a single digit of magnitude,
+   * but scale-aligned operations expand a zero's exponent into the result, so a
+   * zero beyond the bound is normalized to plain zero instead of rejected.
+   * Because every operand stays within the bound, the operations on the operands,
+   * and the results they produce, stay cheap.
    *
    * @param value
    *          the non-null decimal operand
-   * @return the operand, or {@link BigDecimal#ZERO} when it was a zero beyond the
-   *         bound
+   * @return the operand, compacted when its trailing zeros carried it beyond the
+   *         bound, or {@link BigDecimal#ZERO} when it was a zero beyond the bound
    * @throws IllegalArgumentException
    *           if the operand needs more than {@link #MAX_DECIMAL_DIGITS} exact
    *           digits (22003)
@@ -153,13 +158,28 @@ public final class NumericCasts {
     if (value.signum() == 0) {
       return Math.abs((long) value.scale()) > MAX_DECIMAL_DIGITS ? BigDecimal.ZERO : value;
     }
-    long integerDigits = (long) value.precision() - value.scale();
-    long digits = Math.max(integerDigits, 0L) + Math.max(value.scale(), 0L);
-    if (digits > MAX_DECIMAL_DIGITS) {
-      throw SqlExceptions
-          .numericRangeFailure("DECIMAL arithmetic overflow: more than " + MAX_DECIMAL_DIGITS + " exact digits");
+    if (exactDigits(value) > MAX_DECIMAL_DIGITS) {
+      BigDecimal compact = value.stripTrailingZeros();
+      if (exactDigits(compact) > MAX_DECIMAL_DIGITS) {
+        throw SqlExceptions
+            .numericRangeFailure("DECIMAL arithmetic overflow: more than " + MAX_DECIMAL_DIGITS + " exact digits");
+      }
+      return compact;
     }
     return value;
+  }
+
+  /**
+   * Counts the exact digits of a decimal operand: the integer digits
+   * ({@code precision - scale}) and the fractional digits ({@code scale}), so
+   * extreme exponents in either direction are covered (#362).
+   *
+   * @param value
+   *          the non-null decimal operand
+   * @return its exact digit count
+   */
+  private static long exactDigits(BigDecimal value) {
+    return Math.max((long) value.precision() - value.scale(), 0L) + Math.max(value.scale(), 0L);
   }
 
   /**

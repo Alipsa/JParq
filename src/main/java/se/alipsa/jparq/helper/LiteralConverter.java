@@ -27,6 +27,7 @@ import net.sf.jsqlparser.expression.StringValue;
 import net.sf.jsqlparser.expression.TimeKeyExpression;
 import net.sf.jsqlparser.expression.TimeValue;
 import net.sf.jsqlparser.expression.TimestampValue;
+import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
 import org.apache.avro.Schema;
 import se.alipsa.jparq.engine.ArrayExpressionSchemas;
 import se.alipsa.jparq.engine.CorrelatedBindings;
@@ -68,7 +69,9 @@ public class LiteralConverter {
    *          trimmed), an interval, or NULL
    * @param expression
    *          the signed expression; diagnostics omit internal correlated bindings
-   * @return the signed value or NULL
+   * @return the signed value or NULL; a signed whole-number literal keeps
+   *         {@code Integer} when its value fits, and larger whole numbers use
+   *         {@code Long} (#382 review)
    * @throws IllegalArgumentException
    *           if conversion fails (SQLState 22018), BIGINT negation overflows
    *           (SQLState 22003), or the operand type is invalid (SQLState 42000)
@@ -93,12 +96,23 @@ public class LiteralConverter {
         }
         if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
           long number = ((Number) value).longValue();
+          long signed;
           try {
-            return sign == '-' ? Math.negateExact(number) : number;
+            signed = sign == '-' ? Math.negateExact(number) : number;
           } catch (ArithmeticException failure) {
             throw new IllegalArgumentException("BIGINT unary sign overflow",
                 new SQLDataException("BIGINT unary sign overflow", "22003", failure));
           }
+          // A unary sign does not change a whole-number literal's declared
+          // integer family: -7 keeps the INTEGER bounds of its digits and
+          // returns Integer like 7, so the reported type and getObject agree
+          // (#382 review). Column and other non-literal operands keep the
+          // BIGINT promotion of arithmetic (#232).
+          if (value instanceof Integer && signed >= Integer.MIN_VALUE && signed <= Integer.MAX_VALUE
+              && isWholeNumberLiteral(expression.getExpression())) {
+            return (int) signed;
+          }
+          return signed;
         }
         BigDecimal number = value instanceof CharSequence ? NumericCasts.toBigDecimal(value) : toBigDecimal(value);
         return sign == '-' ? number.negate() : number;
@@ -114,6 +128,22 @@ public class LiteralConverter {
       }
     }
     throw syntaxFailure("Unary sign requires a numeric or interval operand: " + describe(expression));
+  }
+
+  /**
+   * Reports whether a signed expression's operand is a whole-number literal, seen
+   * through parentheses.
+   *
+   * @param operand
+   *          the operand of the signed expression
+   * @return whether the operand is a bare or parenthesized whole-number literal
+   */
+  private static boolean isWholeNumberLiteral(Expression operand) {
+    Expression inner = operand;
+    if (inner instanceof ParenthesedExpressionList<?> list && list.size() == 1) {
+      inner = list.getFirst();
+    }
+    return inner instanceof LongValue;
   }
 
   /**

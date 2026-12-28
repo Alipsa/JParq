@@ -201,7 +201,9 @@ class LiteralConverterTest {
     SignedExpression negativeNumber = new SignedExpression();
     negativeNumber.setSign('-');
     negativeNumber.setExpression(new LongValue(7));
-    assertEquals(-7L, LiteralConverter.toLiteral(negativeNumber));
+    // A signed whole-number literal keeps the Integer representation of its
+    // declared family, like the unsigned form (#382 review).
+    assertEquals(-7, LiteralConverter.toLiteral(negativeNumber));
 
     SignedExpression decimalString = new SignedExpression();
     decimalString.setSign('+');

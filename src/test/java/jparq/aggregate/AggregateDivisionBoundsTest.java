@@ -685,8 +685,8 @@ class AggregateDivisionBoundsTest {
 
   /**
    * Checks that a signed literal divisor reserves the digit count of its
-   * magnitude, so the sign of an operand does not change the quotient bounds or
-   * round a small ratio to zero (#382 review).
+   * magnitude, seen through parentheses as well, so the sign of an operand does
+   * not change the quotient bounds or round a small ratio to zero (#382 review).
    *
    * @param prepared
    *          whether to use a prepared statement
@@ -699,16 +699,21 @@ class AggregateDivisionBoundsTest {
   })
   void signedDivisorsKeepTheDigitCountOfTheirMagnitude(boolean prepared) throws SQLException {
     try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars);
-        ResultSet result = query(connection, "SELECT 1 / 30000 a, 1 / -30000 b, -1 / 30000 c, -7 / 2 d", prepared)) {
+        ResultSet result = query(connection,
+            "SELECT 1 / 30000 a, 1 / -30000 b, -1 / 30000 c, -7 / 2 d, 1 / -(30000) e, 1 / (-30000) f", prepared)) {
       assertDecimalBounds(result.getMetaData(), 1, 16, 6);
       assertDecimalBounds(result.getMetaData(), 2, 16, 6);
       assertDecimalBounds(result.getMetaData(), 3, 16, 6);
       assertDecimalBounds(result.getMetaData(), 4, 14, 4);
+      assertDecimalBounds(result.getMetaData(), 5, 16, 6);
+      assertDecimalBounds(result.getMetaData(), 6, 16, 6);
       assertTrue(result.next());
       assertEquals(new BigDecimal("0.000033"), result.getObject(1));
       assertEquals(new BigDecimal("-0.000033"), result.getObject(2));
       assertEquals(new BigDecimal("-0.000033"), result.getObject(3));
       assertEquals(new BigDecimal("-3.5000"), result.getObject(4));
+      assertEquals(new BigDecimal("-0.000033"), result.getObject(5));
+      assertEquals(new BigDecimal("-0.000033"), result.getObject(6));
       assertFalse(result.next());
     }
   }
@@ -1377,6 +1382,144 @@ class AggregateDivisionBoundsTest {
         assertDecimalBounds(result.getMetaData(), 1, 16, 15);
         assertTrue(result.next());
         assertEquals(new BigDecimal("1.142857142857143"), result.getObject(1));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * Checks that an operand deriving from an approximate numeric literal declines
+   * the exact quotient policy even when the literal is wrapped: parentheses, a
+   * unary sign, the arithmetic operators, and the result branches of CASE,
+   * COALESCE, IFNULL, and NULLIF all propagate the approximateness, because the
+   * operand's value still comes from the literal (ISO/IEC 9075-2 6.27 SR 2 with
+   * 5.3 SR 23, #382 review). The declined quotient keeps the unknown decimal
+   * bounds and the value inference of the main branch.
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void wrappedApproximateOperandsDeclineTheExactPolicy(boolean prepared) throws SQLException {
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
+      try (ResultSet result = query(connection,
+          "SELECT cyl / (3.5e0 + 0) b, cyl / COALESCE(3.5e0, 1) c, (cyl * 1e0) / 3 d FROM mtcars LIMIT 1", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 0, 0);
+        assertDecimalBounds(result.getMetaData(), 2, 0, 0);
+        assertDecimalBounds(result.getMetaData(), 3, 0, 0);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("1.714285714285714"), result.getObject(1));
+        assertEquals(new BigDecimal("1.714285714285714"), result.getObject(2));
+        assertEquals(new BigDecimal("2"), result.getObject(3));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection,
+          "SELECT CASE WHEN cyl > 5 THEN 3.5e0 ELSE 1 END / 2 b FROM mtcars LIMIT 1", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 0, 0);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("1.75"), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT cyl / NULLIF(3.5e0, 0) b FROM mtcars LIMIT 1", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 0, 0);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("1.714285714285714"), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT cyl / IFNULL(3.5e0, 1) b FROM mtcars LIMIT 1", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 0, 0);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("1.714285714285714"), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT MIN(cyl / (3.5e0 + 0)) s FROM mtcars", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 16, 15);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("1.142857142857143"), result.getObject(1));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * Checks that a decimal-point literal is an exact numeric literal (ISO/IEC
+   * 9075-2 5.3 SR 22), not an approximate numeric literal, so it keeps the exact
+   * quotient policy: the quotient reports the policy bounds of the operand
+   * declarations and the value is computed exactly instead of being declined
+   * (#382 review).
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void plainDecimalDivisorKeepsTheExactPolicy(boolean prepared) throws SQLException {
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
+      try (ResultSet result = query(connection, "SELECT cyl / 2.5 b FROM mtcars LIMIT 1", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 15, 4);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("2.4000"), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT cyl / (2.5 + 0) b FROM mtcars LIMIT 1", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 15, 4);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("2.4000"), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection, "SELECT cyl / NULLIF(2.5, 0) b FROM mtcars LIMIT 1", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 15, 4);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("2.4000"), result.getObject(1));
+        assertFalse(result.next());
+      }
+    }
+  }
+
+  /**
+   * Checks that a quotient beyond the exact digit bound whose trailing zeros
+   * carry it past the bound is compacted instead of rejected: the padded value
+   * 2000 at the declared scale 1000 counts 1004 digits but loses no leading
+   * significant digit, so the scale-aligned step of the quotient accepts it
+   * (ISO/IEC 9075-2 6.27 general rule 5 b rejects only a lost leading digit, #382
+   * review). A genuine loss still raises 22003, pinned by
+   * jparq.DecimalArithmeticOverflowTest.
+   *
+   * @param prepared
+   *          whether to use a prepared statement
+   * @throws SQLException
+   *           if query execution fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      false, true
+  })
+  void paddedQuotientBeyondTheDeclaredScaleIsCompacted(boolean prepared) throws SQLException {
+    try (Connection connection = DriverManager.getConnection("jdbc:jparq:" + mtcars)) {
+      try (ResultSet result = query(connection,
+          "SELECT CAST(1000 AS DECIMAL(600,500)) / CAST(0.5 AS DECIMAL(600,500)) s FROM mtcars LIMIT 1", prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 1600, 1000);
+        assertTrue(result.next());
+        BigDecimal quotient = assertInstanceOf(BigDecimal.class, result.getObject(1));
+        assertEquals(0, new BigDecimal("2000").compareTo(quotient));
+        assertEquals(1000, quotient.scale());
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection,
+          "SELECT CAST(1000 AS DECIMAL(600,500)) / CAST(0.5 AS DECIMAL(600,500)) + 0 s FROM mtcars LIMIT 1",
+          prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 1601, 1000);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("2000"), result.getObject(1));
         assertFalse(result.next());
       }
     }

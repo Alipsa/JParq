@@ -199,7 +199,11 @@ public final class NumericExpressionTypes {
       return target == null ? null : target.numericType();
     }
     if (expression instanceof SignedExpression signed) {
-      if (signed.getSign() == '-' && signed.getExpression() instanceof LongValue literal
+      Expression inner = signed.getExpression();
+      if (inner instanceof ParenthesedExpressionList<?> list && list.size() == 1) {
+        inner = list.getFirst();
+      }
+      if (signed.getSign() == '-' && inner instanceof LongValue literal
           && literal.getBigIntegerValue().bitLength() >= 64 && literal.getBigIntegerValue().negate().bitLength() < 64) {
         return NumericType.of(Types.BIGINT, 0, 0);
       }
@@ -209,8 +213,9 @@ public final class NumericExpressionTypes {
       }
       // A sign does not change a literal's declared digit count, so a negative
       // literal keeps the bounds of its digits and stays interchangeable with
-      // its positive form as a quotient operand (#382 review).
-      return operand.jdbcType() == Types.DECIMAL || signed.getExpression() instanceof LongValue
+      // its positive form as a quotient operand, seen through parentheses
+      // (#382 review).
+      return operand.jdbcType() == Types.DECIMAL || inner instanceof LongValue
           ? operand
           : operand.arithmetic(operand, Operation.ADD);
     }
@@ -269,12 +274,13 @@ public final class NumericExpressionTypes {
         return null;
       }
       if (operation == Operation.DIV
-          && (isApproximateLiteral(binary.getLeftExpression()) || isApproximateLiteral(binary.getRightExpression()))) {
-        // An approximate numeric literal makes the quotient approximate (ISO/IEC
-        // 9075-2 6.27 SR 2 with 5.3 SR 23); typing the literal itself stays #607,
-        // so the exact quotient policy declines the division: the quotient keeps
-        // unknown decimal bounds and its value inference instead of being rounded
-        // at decimal bounds.
+          && (isApproximateOperand(binary.getLeftExpression()) || isApproximateOperand(binary.getRightExpression()))) {
+        // An operand deriving from an approximate numeric literal makes the
+        // quotient approximate (ISO/IEC 9075-2 6.27 SR 2 with 5.3 SR 23),
+        // including a wrapped operand such as (3.5e0 + 0); typing the literal
+        // itself stays #607, so the exact quotient policy declines the division:
+        // the quotient keeps unknown decimal bounds and its value inference
+        // instead of being rounded at decimal bounds.
         return new NumericType(Types.DECIMAL, 0, 0);
       }
       return left.arithmetic(right, operation);
@@ -512,23 +518,51 @@ public final class NumericExpressionTypes {
   }
 
   /**
-   * Reports whether an expression is an approximate numeric literal, seen through
-   * parentheses and a sign. A scientific-notation literal such as 3.5e0 is an
-   * approximate numeric literal (ISO/IEC 9075-2 5.3 SR 23) even while #607 still
-   * resolves it to decimal bounds, so the exact quotient policy must decline it.
+   * Reports whether an expression's numeric value derives from an approximate
+   * numeric literal, so arithmetic on it is approximate (ISO/IEC 9075-2 6.27 SR
+   * 2). An approximate numeric literal is a mantissa with an exponent, such as
+   * 3.5e0 (5.3 SR 23 with the approximate numeric literal production), while a
+   * decimal-point literal such as 2.5 is an exact numeric literal (5.3 SR 22) and
+   * keeps the exact quotient policy. Approximateness propagates through
+   * parentheses, a unary sign, the arithmetic operators, and the result branches
+   * of CASE, COALESCE, IFNULL, and NULLIF, whose values come from those operands;
+   * an exact cast and every other expression form defer to the resolved
+   * declaration. Typing the literal itself stays #607, so the exact quotient
+   * policy declines an approximate operand instead of rounding it at decimal
+   * bounds (#382 review).
    *
    * @param expression
    *          candidate expression
-   * @return whether the expression is an approximate numeric literal
+   * @return whether the expression derives from an approximate numeric literal
    */
-  public static boolean isApproximateLiteral(Expression expression) {
+  public static boolean isApproximateOperand(Expression expression) {
     if (expression instanceof ParenthesedExpressionList<?> list && list.size() == 1) {
-      return isApproximateLiteral(list.getFirst());
+      return isApproximateOperand(list.getFirst());
     }
     if (expression instanceof SignedExpression signed) {
-      return isApproximateLiteral(signed.getExpression());
+      return isApproximateOperand(signed.getExpression());
     }
-    return expression instanceof DoubleValue;
+    if (expression instanceof DoubleValue literal) {
+      String text = literal.toString();
+      return text.indexOf('e') >= 0 || text.indexOf('E') >= 0;
+    }
+    if (expression instanceof BinaryExpression binary) {
+      return isApproximateOperand(binary.getLeftExpression()) || isApproximateOperand(binary.getRightExpression());
+    }
+    if (expression instanceof CaseExpression choice) {
+      return ExpressionBranches.caseResults(choice).stream().anyMatch(NumericExpressionTypes::isApproximateOperand);
+    }
+    if (expression instanceof net.sf.jsqlparser.expression.Function function && function.getName() != null
+        && function.getParameters() != null && !function.getParameters().isEmpty()) {
+      String name = function.getName().toUpperCase(Locale.ROOT);
+      if ("NULLIF".equals(name)) {
+        return isApproximateOperand(function.getParameters().getFirst());
+      }
+      if ("COALESCE".equals(name) || "IFNULL".equals(name)) {
+        return function.getParameters().stream().anyMatch(NumericExpressionTypes::isApproximateOperand);
+      }
+    }
+    return false;
   }
 
   /**
