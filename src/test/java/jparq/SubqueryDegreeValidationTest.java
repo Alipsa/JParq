@@ -295,29 +295,53 @@ class SubqueryDegreeValidationTest {
   }
 
   /**
-   * Leaves guarded row subqueries and ROW(...) constructors (7.1 Format)
-   * unevaluated when an outer predicate cannot match a row: with the default
-   * settings the degree rules of issue 388 and the unsupported ROW runtime of
-   * issue 778 must not fire for statements that read no rows.
+   * Resolves guarded row subqueries and ROW(...) constructors (7.1 Format) per
+   * predicate pushdown: a pushed-down predicate removes every row, so the
+   * standard's empty result holds without evaluating the issue 388 row-value
+   * rules or the issue 778 unsupported-ROW runtime. Without pushdown the
+   * expression filter evaluates the row subquery for every row and the known
+   * deviations fire - the ROW(...) forms fail with #778's "Unsupported function:
+   * ROW" and the wrapped row subqueries with #388's scalar degree rule; update
+   * these pins when those issues are fixed.
    *
+   * @param predicate
+   *          whether predicate pushdown is enabled
    * @param projection
    *          whether projection pushdown is enabled
    * @throws Exception
    *           if fixture setup or querying fails
    */
   @ParameterizedTest
-  @ValueSource(booleans = {
-      true, false
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
   })
-  void evaluatesGuardedRowSubqueriesWithoutReadingRows(boolean projection) throws Exception {
+  void resolvesGuardedRowSubqueriesPerPredicatePushdown(boolean predicate, boolean projection) throws Exception {
     writeIntegerFixture(directory);
-    String url = "jdbc:jparq:" + directory + "?projectionPushdown=" + projection;
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
     try (var connection = DriverManager.getConnection(url)) {
       for (String sql : List.of("SELECT n FROM o WHERE ROW(n, n) = (SELECT n, n FROM o) AND n = 99",
-          "SELECT n FROM o WHERE n = 99 AND ROW(n, n) = (SELECT n, n FROM o)",
-          "SELECT n FROM o WHERE n = 99 AND (n, n) = ((SELECT n, n FROM o))",
+          "SELECT n FROM o WHERE n = 99 AND ROW(n, n) = (SELECT n, n FROM o)")) {
+        if (predicate) {
+          assertEquals(List.of(), rows(connection, sql, false), sql);
+        } else {
+          // #778: ROW(...) is unsupported at runtime, and without predicate
+          // pushdown the filter evaluates it for every row.
+          var error = assertThrows(SQLException.class, () -> rows(connection, sql, false), sql);
+          assertEquals("42000", error.getSQLState(), sql);
+          assertTrue(error.getMessage().contains("Unsupported function: ROW"), error.getMessage());
+        }
+      }
+      for (String sql : List.of("SELECT n FROM o WHERE n = 99 AND (n, n) = ((SELECT n, n FROM o))",
           "SELECT n FROM o WHERE (n, n) = ((SELECT n, n FROM o)) AND n = 99")) {
-        assertEquals(List.of(), rows(connection, sql, false), sql);
+        if (predicate) {
+          assertEquals(List.of(), rows(connection, sql, false), sql);
+        } else {
+          // #388: row-value evaluation applies the scalar degree rule at
+          // runtime, and without predicate pushdown it runs for every row.
+          var error = assertThrows(SQLException.class, () -> rows(connection, sql, false), sql);
+          assertEquals("42000", error.getSQLState(), sql);
+          assertTrue(error.getMessage().contains("exactly one column"), error.getMessage());
+        }
       }
     }
   }
