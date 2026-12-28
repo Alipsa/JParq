@@ -52,8 +52,10 @@ class NumericCastsTest {
     assertEquals(BigDecimal.ONE.movePointLeft(NumericCasts.MAX_DECIMAL_DIGITS),
         NumericCasts.toBoundedDecimal(BigDecimal.ONE.movePointLeft(NumericCasts.MAX_DECIMAL_DIGITS)));
     // Trailing zeros carry no exact digits, so the padded quotient of #382 is
-    // compacted to its significant digits instead of being rejected.
-    assertEquals(new BigDecimal("2E+3"),
+    // compacted to its significant digits instead of being rejected; the
+    // compacted scale is clamped at zero, so the value reads as 2000 rather
+    // than 2E+3 (#382 review).
+    assertEquals(new BigDecimal("2000"),
         NumericCasts.toBoundedDecimal(new BigDecimal("2000").setScale(NumericCasts.MAX_DECIMAL_DIGITS)));
     assertEquals("22003",
         SqlExceptions

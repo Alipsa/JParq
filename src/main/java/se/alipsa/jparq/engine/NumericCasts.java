@@ -140,16 +140,20 @@ public final class NumericCasts {
    * quotient such as 2000 padded to the declared scale 1000 counts 1004 digits
    * but loses no leading significant digit (ISO/IEC 9075-2 6.27 general rule 5 b
    * rejects only a lost leading digit), and the compacted operand keeps the
-   * arithmetic work inside the bound. A zero carries a single digit of magnitude,
-   * but scale-aligned operations expand a zero's exponent into the result, so a
-   * zero beyond the bound is normalized to plain zero instead of rejected.
-   * Because every operand stays within the bound, the operations on the operands,
-   * and the results they produce, stay cheap.
+   * arithmetic work inside the bound. Stripping can push the scale below zero and
+   * render the value in scientific notation, so the compacted scale is clamped at
+   * zero: the compacted 2000 keeps scale 0 and reads as 2000 like the main
+   * branch, not as 2E+3 (#382 review). A zero carries a single digit of
+   * magnitude, but scale-aligned operations expand a zero's exponent into the
+   * result, so a zero beyond the bound is normalized to plain zero instead of
+   * rejected. Because every operand stays within the bound, the operations on the
+   * operands, and the results they produce, stay cheap.
    *
    * @param value
    *          the non-null decimal operand
-   * @return the operand, compacted when its trailing zeros carried it beyond the
-   *         bound, or {@link BigDecimal#ZERO} when it was a zero beyond the bound
+   * @return the operand, compacted to a non-negative scale when its trailing
+   *         zeros carried it beyond the bound, or {@link BigDecimal#ZERO} when it
+   *         was a zero beyond the bound
    * @throws IllegalArgumentException
    *           if the operand needs more than {@link #MAX_DECIMAL_DIGITS} exact
    *           digits (22003)
@@ -164,7 +168,7 @@ public final class NumericCasts {
         throw SqlExceptions
             .numericRangeFailure("DECIMAL arithmetic overflow: more than " + MAX_DECIMAL_DIGITS + " exact digits");
       }
-      return compact;
+      return compact.scale() < 0 ? compact.setScale(0) : compact;
     }
     return value;
   }

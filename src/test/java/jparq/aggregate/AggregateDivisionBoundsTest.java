@@ -1491,7 +1491,9 @@ class AggregateDivisionBoundsTest {
    * 2000 at the declared scale 1000 counts 1004 digits but loses no leading
    * significant digit, so the scale-aligned step of the quotient accepts it
    * (ISO/IEC 9075-2 6.27 general rule 5 b rejects only a lost leading digit, #382
-   * review). A genuine loss still raises 22003, pinned by
+   * review). The compacted scale is clamped at zero, so a following step reads
+   * 2000 rather than the scientific-notation 2E+3, wherever the quotient sits. A
+   * genuine loss still raises 22003, pinned by
    * jparq.DecimalArithmeticOverflowTest.
    *
    * @param prepared
@@ -1520,6 +1522,24 @@ class AggregateDivisionBoundsTest {
         assertDecimalBounds(result.getMetaData(), 1, 1601, 1000);
         assertTrue(result.next());
         assertEquals(new BigDecimal("2000"), result.getObject(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection,
+          "SELECT CAST(1000 AS DECIMAL(600,500)) / CAST(0.5 AS DECIMAL(600,500)) * 1 s FROM mtcars LIMIT 1",
+          prepared)) {
+        assertDecimalBounds(result.getMetaData(), 1, 1601, 1000);
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("2000"), result.getObject(1));
+        assertEquals("2000", result.getString(1));
+        assertFalse(result.next());
+      }
+      try (ResultSet result = query(connection,
+          "SELECT s * 1 v FROM (SELECT CAST(1000 AS DECIMAL(600,500)) / CAST(0.5 AS DECIMAL(600,500)) s"
+              + " FROM mtcars) t LIMIT 1",
+          prepared)) {
+        assertTrue(result.next());
+        assertEquals(new BigDecimal("2000"), result.getObject(1));
+        assertEquals("2000", result.getString(1));
         assertFalse(result.next());
       }
     }
