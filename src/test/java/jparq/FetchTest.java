@@ -253,12 +253,14 @@ public class FetchTest {
   }
 
   /**
-   * Verifies PERCENT literals parse exactly instead of through the engine's
-   * double parsing: a magnitude that underflows DOUBLE retains a single row like
-   * the same value bound as a parameter, an exact decimal with more than 324
-   * leading fractional zeros does the same, and a zero of any scale retains no
-   * rows. A magnitude that overflows DOUBLE never reaches this path: the
-   * approximate numeric literal is rejected as a syntax error at prepare time
+   * Verifies each PERCENT literal form takes its standard value: an approximate
+   * numeric literal (text with an exponent) takes its approximate value, so a
+   * magnitude that underflows DOUBLE behaves exactly like zero and retains no
+   * rows (5.3 GR 5; 7.13 GR 7 b ii gives CEILING(0 * 32 / 100) = 0), while an
+   * exact decimal without an exponent with more than 324 leading fractional zeros
+   * keeps its exact nonzero value and retains a single row; a zero of any scale
+   * retains no rows. A magnitude that overflows DOUBLE never reaches this path:
+   * the approximate numeric literal is rejected as a syntax error at prepare time
    * (5.3 SR 23, NOTE 111), covered by
    * {@link #fetchPercentOverflowingLiteralRejected()}.
    *
@@ -266,8 +268,8 @@ public class FetchTest {
    *           if the query fails
    */
   @Test
-  void fetchPercentLiteralParsesExactly() throws SQLException {
-    assertEquals(1, countRows("SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1e-400 PERCENT ROWS ONLY"));
+  void fetchPercentLiteralTakesItsStandardValue() throws SQLException {
+    assertEquals(0, countRows("SELECT carb FROM mtcars ORDER BY carb FETCH FIRST 1e-400 PERCENT ROWS ONLY"));
     String tinyDecimal = "0." + "0".repeat(330) + "1";
     assertEquals(1,
         countRows("SELECT carb FROM mtcars ORDER BY carb FETCH FIRST " + tinyDecimal + " PERCENT ROWS ONLY"));
@@ -297,22 +299,30 @@ public class FetchTest {
   }
 
   /**
-   * Verifies a negative PERCENT literal is classified as 2201W even when its
-   * magnitude underflows DOUBLE, so -1e-400 is not silently read as zero.
+   * Verifies the classification of negative PERCENT literals: -1e-400 has the
+   * rounded zero value of 5.3 GR 5, the negated zero is not negative (7.13 GR 7
+   * c), and no rows are retained just as for -0e0, while a negative approximate
+   * value with a representable magnitude and a negative integer literal remain
+   * classified as 2201W.
    *
    * @throws SQLException
    *           if the query fails
    */
   @Test
-  void fetchPercentNegativeLiteralUnderflowRejected() throws SQLException {
-    String sql = "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST -1e-400 PERCENT ROWS ONLY";
-    try (Connection connection = connect()) {
-      SQLException failure = assertThrows(SQLException.class, () -> {
-        try (PreparedStatement statement = connection.prepareStatement(sql)) {
-          statement.executeQuery();
-        }
-      }, sql);
-      assertEquals("2201W", failure.getSQLState(), sql);
+  void fetchPercentNegativeLiteralClassification() throws SQLException {
+    assertEquals(0, countRows("SELECT carb FROM mtcars ORDER BY carb FETCH FIRST -1e-400 PERCENT ROWS ONLY"));
+    for (String percentage : new String[]{
+        "-0.5e0", "-1.5e0", "-1"
+    }) {
+      String sql = "SELECT carb FROM mtcars ORDER BY carb FETCH FIRST " + percentage + " PERCENT ROWS ONLY";
+      try (Connection connection = connect()) {
+        SQLException failure = assertThrows(SQLException.class, () -> {
+          try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.executeQuery();
+          }
+        }, sql);
+        assertEquals("2201W", failure.getSQLState(), sql);
+      }
     }
   }
 
