@@ -209,7 +209,8 @@ public final class ExpressionEvaluator {
         return new TemporalOperands.Operand(value.value, value.schemaOrNull);
       }, select -> executeCorrelatedSubquery(select, rec),
           (left, right) -> compare(new Operand(left.value(), left.declaration()),
-              new Operand(right.value(), right.declaration())));
+              new Operand(right.value(), right.declaration())),
+          select -> subqueryExecutor == null ? null : subqueryExecutor.declaredDegree(select));
     }
 
     // Null checks, LIKE, BETWEEN, IN

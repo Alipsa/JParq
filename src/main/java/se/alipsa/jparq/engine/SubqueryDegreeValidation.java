@@ -446,18 +446,20 @@ public final class SubqueryDegreeValidation {
   }
 
   /**
-   * Resolves a subquery's declared degree without source-schema knowledge. A
-   * wildcard over a table stays unresolved here even when prepare-time validation
-   * with a source schema resolves it, so a null result marks at least every
-   * degree that validation could not resolve; callers may treat null as "keep the
-   * runtime degree check".
+   * Resolves a subquery's declared degree with a source resolver, the same lookup
+   * prepare-time validation used, so a runtime caller treats exactly the
+   * candidates validation could not resolve as unresolved. A null result marks a
+   * degree the resolver cannot determine; callers keep a runtime degree check
+   * there.
    *
    * @param select
    *          subquery whose degree is needed
-   * @return output degree, or null when schema or execution knowledge is required
+   * @param columns
+   *          source column resolver, returning null for unknown sources
+   * @return output degree, or null when the sources cannot be resolved
    */
-  static Integer staticDegree(Select select) {
-    return degree(select, table -> null, Map.of());
+  static Integer declaredDegree(Select select, Function<Table, Set<String>> columns) {
+    return degree(select, columns, Map.of());
   }
 
   /**

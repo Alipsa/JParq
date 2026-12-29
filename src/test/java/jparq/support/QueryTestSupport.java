@@ -66,6 +66,30 @@ public final class QueryTestSupport {
   }
 
   /**
+   * Writes table {@code t(a, b)} with the nullable INTEGER pairs (1, 1), (2, 2),
+   * and (3, 3): a multirow two-column source for wildcard degree checks.
+   *
+   * @param directory
+   *          existing directory in which to create {@code t.parquet}
+   * @throws IOException
+   *           if fixture creation fails
+   */
+  public static void writePairFixture(Path directory) throws IOException {
+    Schema schema = SchemaBuilder.record("Pair").fields().optionalInt("a").optionalInt("b").endRecord();
+    var configuration = new Configuration(false);
+    var file = new org.apache.hadoop.fs.Path(directory.resolve("t.parquet").toUri());
+    try (var writer = AvroParquetWriter.<GenericRecord>builder(HadoopOutputFile.fromPath(file, configuration))
+        .withSchema(schema).withConf(configuration).build()) {
+      for (int i = 1; i <= 3; i++) {
+        var row = new GenericData.Record(schema);
+        row.put("a", i);
+        row.put("b", i);
+        writer.write(row);
+      }
+    }
+  }
+
+  /**
    * Writes a single-column nullable INTEGER table to the given directory.
    *
    * @param directory

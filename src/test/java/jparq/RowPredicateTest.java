@@ -3,6 +3,7 @@ package jparq;
 import static jparq.support.QueryTestSupport.rows;
 import static jparq.support.QueryTestSupport.writeEmptyIntegerFixture;
 import static jparq.support.QueryTestSupport.writeIntegerFixture;
+import static jparq.support.QueryTestSupport.writePairFixture;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -149,7 +150,8 @@ class RowPredicateTest {
       for (String condition : List.of("(n, 99) IN (SELECT n FROM o)", "(n, 99) IN (SELECT n FROM e)",
           "(n, 99) = ANY (SELECT n FROM o)", "(n, 99) <> ALL (SELECT n FROM e)", "(n, n) IN ((1, 1), (2, 2, 3))",
           "(n, n) = (SELECT 1)", "(SELECT 1) < (n, n)", "(n, n) >= (1, 2, 3)", "(n, n) = (SELECT * FROM o)",
-          "(n, n) BETWEEN (SELECT 1) AND (SELECT 2, 2)", "(1, 2) = ANY (ARRAY[1, 2])", "(1, 2) <> ALL (ARRAY[1, 2])")) {
+          "(n, n) IN ((1, 1), (SELECT * FROM o))", "(n, n) BETWEEN (SELECT 1) AND (SELECT 2, 2)",
+          "(1, 2) = ANY (ARRAY[1, 2])", "(1, 2) <> ALL (ARRAY[1, 2])")) {
         for (String source : List.of("o", "e")) {
           for (String guard : List.of("", "FALSE AND ", "TRUE OR ")) {
             String sql = "SELECT n FROM " + source + " WHERE " + guard + condition;
@@ -173,11 +175,14 @@ class RowPredicateTest {
         // The constant predicand makes the first candidate decide every row,
         // so the later multirow row subquery is skipped and its 21000
         // cardinality failure never executes - 6.3.3.3 allows that. The
-        // normalization keeps a subquery list member in Java instead of
-        // rewriting it into a per-row conjunct, so the outcome is identical
-        // with and without pushdown (issue 713).
-        assertEquals(List.of(),
-            rows(connection, "SELECT n FROM o WHERE (1, 1) NOT IN ((1, 1), (SELECT n, n FROM o))", prepared));
+        // normalization keeps a list member that contains a subquery, at any
+        // depth, in Java instead of rewriting it into a per-row conjunct, so
+        // the outcome is identical with and without pushdown (issue 713).
+        for (String condition : List.of("(1, 1) NOT IN ((1, 1), (SELECT n, n FROM o))",
+            "(1, 1) NOT IN ((1, 1), (1, (SELECT n FROM o)))", "1 NOT IN (1, (SELECT n FROM o) + 0)",
+            "1 NOT IN (1, COALESCE((SELECT n FROM o), 0))", "(1, 1) NOT IN ((1, 1), ((SELECT n FROM o), 1))")) {
+          assertEquals(List.of(), rows(connection, "SELECT n FROM o WHERE " + condition, prepared), condition);
+        }
       }
       for (boolean prepared : List.of(false, true)) {
         for (String condition : List.of("(n, 1) NOT IN 8", "(n, n) IN 8")) {
@@ -196,7 +201,9 @@ class RowPredicateTest {
    * Rejects a degree mismatch behind a decisive candidate in every evaluation
    * context: 8.4 SR 2 turns the in value list into a VALUES rows test and 7.3 SR
    * 1 requires equal degrees, so the evaluation-order freedom of 6.3.3.3 does not
-   * excuse a candidate whose degree only execution reveals.
+   * excuse a candidate whose degree only execution reveals. The multirow
+   * candidate pins the degree error (42000) ahead of the row-count error (21000);
+   * both JDBC APIs are covered.
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -214,14 +221,59 @@ class RowPredicateTest {
     String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
     try (var connection = DriverManager.getConnection(url)) {
       for (String condition : List.of("(1, 1) IN ((1, 1), (SELECT * FROM UNNEST(ARRAY[1]) AS u))",
-          "(1, 1) NOT IN ((1, 1), (SELECT * FROM UNNEST(ARRAY[1]) AS u))")) {
-        String sql = "SELECT n FROM o WHERE " + condition;
-        var error = assertThrows(SQLException.class, () -> rows(connection, sql, true), sql);
-        assertEquals("42000", error.getSQLState(), sql);
+          "(1, 1) NOT IN ((1, 1), (SELECT * FROM UNNEST(ARRAY[1]) AS u))",
+          "(1, 1) IN ((1, 1), (SELECT * FROM UNNEST(ARRAY[1, 2]) AS u))")) {
+        for (boolean prepared : List.of(false, true)) {
+          String sql = "SELECT n FROM o WHERE " + condition;
+          var error = assertThrows(SQLException.class, () -> rows(connection, sql, prepared), sql);
+          assertEquals("42000", error.getSQLState(), sql);
+        }
       }
       String grouped = "SELECT n FROM o GROUP BY n HAVING (1, 1) IN ((1, 1), (SELECT * FROM UNNEST(ARRAY[1]) AS u))";
-      var error = assertThrows(SQLException.class, () -> rows(connection, grouped, true), grouped);
-      assertEquals("42000", error.getSQLState(), grouped);
+      for (boolean prepared : List.of(false, true)) {
+        var error = assertThrows(SQLException.class, () -> rows(connection, grouped, prepared), grouped);
+        assertEquals("42000", error.getSQLState(), grouped);
+      }
+    }
+  }
+
+  /**
+   * Keeps candidates whose degree prepare-time validation resolved lazy, so a
+   * wildcard over a CTE or a physical table is neither re-executed per row nor
+   * turned into the 21000 cardinality failure its multirow result would raise:
+   * the runtime resolver must agree with the prepare-time one.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void keepsPrepareTimeResolvableCandidatesLazy(boolean predicate, boolean projection) throws Exception {
+    writeIntegerFixture(directory);
+    writePairFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        // Both wildcard candidates carry the predicand's degree from their
+        // prepared schemas, and both sources hold several rows, so executing
+        // them would fail with 21000: the asserted rows prove they stayed lazy
+        // behind the decisive first candidate.
+        for (String sql : List.of(
+            "WITH c AS (SELECT n, n AS m FROM o) SELECT n FROM o WHERE (1, 1) IN ((1, 1), (SELECT * FROM c))",
+            "SELECT n FROM o WHERE (1, 1) IN ((1, 1), (SELECT * FROM t))")) {
+          assertEquals(List.of(List.of(1), List.of(1), List.of(2), List.of(3), Arrays.asList((Object) null)),
+              rows(connection, sql, prepared), sql);
+        }
+        String grouped = "WITH c AS (SELECT n, n AS m FROM o WHERE n IS NOT NULL) SELECT n FROM o"
+            + " WHERE n IS NOT NULL GROUP BY n HAVING (1, 1) IN ((1, 1), (SELECT * FROM c)) ORDER BY n";
+        assertEquals(List.of(List.of(1), List.of(2), List.of(3)), rows(connection, grouped, prepared), grouped);
+      }
     }
   }
 
@@ -431,7 +483,7 @@ class RowPredicateTest {
             : new TemporalOperands.Operand(1, null),
         select -> {
           throw new AssertionError("unexpected subquery: " + select);
-        }, SqlComparisons::compareOrUnknown);
+        }, SqlComparisons::compareOrUnknown, select -> null);
     assertNull(result);
   }
 
@@ -447,8 +499,9 @@ class RowPredicateTest {
       var predicate = JSqlParserSupport.parseExpression("(1, 2) " + operator + " (SELECT 1, 2)");
       for (List<List<Object>> values : List.<List<List<Object>>>of(List.of(), List.of(List.of(1), List.of(2)))) {
         var result = new SubqueryExecutor.SubqueryResult(List.of("n"), values);
-        var error = assertThrows(IllegalArgumentException.class, () -> RowPredicates.evaluate(predicate,
-            field -> new TemporalOperands.Operand(1, null), select -> result, SqlComparisons::compareOrUnknown));
+        var error = assertThrows(IllegalArgumentException.class,
+            () -> RowPredicates.evaluate(predicate, field -> new TemporalOperands.Operand(1, null), select -> result,
+                SqlComparisons::compareOrUnknown, select -> null));
         assertEquals("42000", SqlExceptions.findSqlStateFailure(error).getSQLState());
       }
     }
@@ -482,35 +535,38 @@ class RowPredicateTest {
     };
     // ANY stops at the first equal element, ALL at the first unequal one.
     assertEquals(Boolean.TRUE, RowPredicates.evaluate(JSqlParserSupport.parseExpression("ROW(2) = ANY (ARRAY[2, 3])"),
-        arrayFields(List.of(2, 3)), failing, counting));
+        arrayFields(List.of(2, 3)), failing, counting, select -> 1));
     assertEquals(1, comparisons.get());
     comparisons.set(0);
     assertEquals(Boolean.FALSE, RowPredicates.evaluate(JSqlParserSupport.parseExpression("ROW(2) = ALL (ARRAY[1, 2])"),
-        arrayFields(List.of(1, 2)), failing, counting));
+        arrayFields(List.of(1, 2)), failing, counting, select -> 1));
     assertEquals(1, comparisons.get());
     comparisons.set(0);
     // A non-decisive ANY examines every element.
     assertEquals(Boolean.FALSE, RowPredicates.evaluate(JSqlParserSupport.parseExpression("ROW(2) = ANY (ARRAY[3, 4])"),
-        arrayFields(List.of(3, 4)), failing, counting));
+        arrayFields(List.of(3, 4)), failing, counting, select -> 1));
     assertEquals(2, comparisons.get());
   }
 
   /**
-   * Materializes a candidate whose degree preparation cannot resolve even though
-   * an earlier candidate decides, because a degree mismatch breaks 8.4 SR 2 with
-   * 7.3 SR 1 and the evaluation-order freedom of 6.3.3.3 does not excuse it.
+   * Checks a candidate whose degree preparation cannot resolve even though an
+   * earlier candidate decides, comparing the declared column count before any
+   * cardinality rule: a degree mismatch breaks 8.4 SR 2 with 7.3 SR 1, and the
+   * evaluation-order freedom of 6.3.3.3 does not excuse it.
    *
    * @throws Exception
    *           if a test predicate cannot be parsed
    */
   @Test
   void checksDegreeOfCandidatePreparationCannotResolve() throws Exception {
-    var unnest = new SubqueryExecutor.SubqueryResult(List.of("u"), List.of(List.of(1)));
-    var predicate = JSqlParserSupport.parseExpression("(1, 2) IN ((1, 2), (SELECT * FROM UNNEST(ARRAY[1]) AS u))");
+    // One column but two rows: the degree error (42000) must win over the
+    // row-count error (21000) an earlier materialization order reported first.
+    var unnest = new SubqueryExecutor.SubqueryResult(List.of("u"), List.of(List.of(1), List.of(2)));
+    var predicate = JSqlParserSupport.parseExpression("(1, 2) IN ((1, 2), (SELECT * FROM UNNEST(ARRAY[1, 2]) AS u))");
     var error = assertThrows(IllegalArgumentException.class,
         () -> RowPredicates.evaluate(predicate,
             field -> new TemporalOperands.Operand(Integer.parseInt(field.toString()), null), select -> unnest,
-            SqlComparisons::compareOrUnknown));
+            SqlComparisons::compareOrUnknown, select -> null));
     assertEquals("42000", SqlExceptions.findSqlStateFailure(error).getSQLState());
   }
 
@@ -530,7 +586,8 @@ class RowPredicateTest {
 
   /**
    * Evaluates a test predicate whose fields are its own integer literals and
-   * whose subqueries must never execute.
+   * whose subqueries are preparation-resolved, so they stay lazy and must never
+   * execute.
    *
    * @param expression
    *          parsed predicate
@@ -540,7 +597,7 @@ class RowPredicateTest {
     return RowPredicates.evaluate(expression,
         field -> new TemporalOperands.Operand(Integer.parseInt(field.toString()), null), select -> {
           throw new AssertionError("unexpected subquery: " + select);
-        }, SqlComparisons::compareOrUnknown);
+        }, SqlComparisons::compareOrUnknown, select -> 1);
   }
 
 }

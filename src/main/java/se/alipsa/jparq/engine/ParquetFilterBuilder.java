@@ -16,6 +16,7 @@ import java.util.function.Supplier;
 import net.sf.jsqlparser.JSQLParserException;
 import net.sf.jsqlparser.expression.BinaryExpression;
 import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.expression.ExpressionVisitorAdapter;
 import net.sf.jsqlparser.expression.NotExpression;
 import net.sf.jsqlparser.expression.StringValue;
 import net.sf.jsqlparser.expression.operators.conditional.AndExpression;
@@ -33,6 +34,7 @@ import net.sf.jsqlparser.expression.operators.relational.MinorThanEquals;
 import net.sf.jsqlparser.expression.operators.relational.NotEqualsTo;
 import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
 import net.sf.jsqlparser.schema.Column;
+import net.sf.jsqlparser.statement.select.ParenthesedSelect;
 import net.sf.jsqlparser.statement.select.Select;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
@@ -958,6 +960,36 @@ public final class ParquetFilterBuilder {
   }
 
   /**
+   * Searches an expression tree for a subquery at any depth, so a value-list
+   * member that only contains a subquery inside another expression is still
+   * recognized as one.
+   *
+   * @param value
+   *          list member to inspect
+   * @return whether a subquery appears anywhere inside the member
+   */
+  private static boolean containsSubquery(Expression value) {
+    var found = new boolean[1];
+    ExpressionVisitorAdapter<Void> visitor = new ExpressionVisitorAdapter<>() {
+      /** Flags the subquery; its interior cannot change the verdict. */
+      @Override
+      public <S> Void visit(Select select, S context) {
+        found[0] = true;
+        return null;
+      }
+
+      /** Flags the subquery; its interior cannot change the verdict. */
+      @Override
+      public <S> Void visit(ParenthesedSelect select, S context) {
+        found[0] = true;
+        return null;
+      }
+    };
+    value.accept(visitor, null);
+    return found[0];
+  }
+
+  /**
    * Produces SQL negation normal form without mutating the query's expression
    * tree.
    */
@@ -993,12 +1025,12 @@ public final class ParquetFilterBuilder {
       if (list.stream().anyMatch(value -> isLiteral(value) && LiteralConverter.toLiteral(value) == null)) {
         return negative ? new NotExpression(exp) : exp;
       }
-      // A subquery member is a row candidate for the Java evaluation, not a
-      // scalar term: rewriting it into a per-row conjunct would enforce the
-      // scalar cardinality and degree rules the IN semantics does not have,
-      // diverging from the residual filter when an earlier candidate decides
-      // the comparison (issue 713).
-      if (list.stream().anyMatch(value -> unwrap(value) instanceof Select)) {
+      // A subquery anywhere inside a list member is a row candidate for the
+      // Java evaluation, not a scalar term: rewriting it into a per-row conjunct
+      // would enforce the scalar cardinality and degree rules the IN semantics
+      // does not have, diverging from the residual filter when an earlier
+      // candidate decides the comparison (issue 713).
+      if (list.stream().anyMatch(ParquetFilterBuilder::containsSubquery)) {
         return negative ? new NotExpression(exp) : exp;
       }
       boolean inverse = negative != in.isNot();

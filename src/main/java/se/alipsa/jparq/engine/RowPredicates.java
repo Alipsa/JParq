@@ -2,10 +2,8 @@ package se.alipsa.jparq.engine;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import net.sf.jsqlparser.expression.AnyComparisonExpression;
@@ -90,6 +88,10 @@ public final class RowPredicates {
    *          executes subqueries in the current correlation scope
    * @param compare
    *          compares individual fields, returning null for UNKNOWN
+   * @param resolvedDegrees
+   *          resolves a value-list candidate subquery's degree with the
+   *          prepare-time source lookup, returning null for a candidate that
+   *          preparation could not resolve
    * @return SQL truth value, including null for UNKNOWN
    * @throws IllegalArgumentException
    *           for unequal degrees, row cardinality violations, or an IN right
@@ -97,8 +99,9 @@ public final class RowPredicates {
    *           list
    */
   public static Boolean evaluate(Expression expression, Function<Expression, Operand> scalars,
-      Function<Select, SubqueryExecutor.SubqueryResult> subqueries, BiFunction<Operand, Operand, Integer> compare) {
-    var evaluator = new Evaluator(scalars, subqueries, compare);
+      Function<Select, SubqueryExecutor.SubqueryResult> subqueries, BiFunction<Operand, Operand, Integer> compare,
+      Function<Select, Integer> resolvedDegrees) {
+    var evaluator = new Evaluator(scalars, subqueries, compare, resolvedDegrees);
     if (expression instanceof IsNullExpression isNull) {
       // 8.8 GR 2b: mixed NULL/non-NULL rows satisfy neither null predicate.
       return evaluator.row(isNull.getLeftExpression()).stream()
@@ -112,8 +115,8 @@ public final class RowPredicates {
         result = evaluator.quantify(left, evaluator.table(select, left.size()).iterator(), "=", false, false);
       } else if (in.getRightExpression() instanceof ExpressionList<?> list) {
         // Candidates are pulled on demand, so a decisive comparison skips the
-        // remaining entries whose degree preparation resolved; see
-        // listCandidates for the candidates that stay materialized.
+        // remaining entries; see listCandidates for the candidates whose degree
+        // preparation could not resolve and are checked up front.
         result = evaluator.quantify(left, evaluator.listCandidates(left.size(), list), "=", false, false);
       } else {
         // 8.4 <in predicate value> admits only a table subquery or a
@@ -212,9 +215,14 @@ public final class RowPredicates {
    *          executes predicate subqueries
    * @param fields
    *          compares typed scalar fields
+   * @param resolvedDegrees
+   *          resolves a value-list candidate subquery's degree with the
+   *          prepare-time source lookup; null marks a candidate that preparation
+   *          could not resolve
    */
   private record Evaluator(Function<Expression, Operand> scalars,
-      Function<Select, SubqueryExecutor.SubqueryResult> subqueries, BiFunction<Operand, Operand, Integer> fields) {
+      Function<Select, SubqueryExecutor.SubqueryResult> subqueries, BiFunction<Operand, Operand, Integer> fields,
+      Function<Select, Integer> resolvedDegrees) {
     /**
      * Resolves one row, enforcing row-subquery cardinality (7.15 GR 2).
      *
@@ -277,9 +285,9 @@ public final class RowPredicates {
      * comparison never evaluates the remaining candidates. A degree mismatch breaks
      * 8.4 SR 2 with 7.3 SR 1, which the evaluation-order freedom of 6.3.3.3 does
      * not excuse, so a candidate whose degree preparation could not resolve is
-     * materialized up front and its runtime degree check fires even when an earlier
-     * candidate decides. Candidates with a statically resolved degree were
-     * validated during preparation and stay lazy.
+     * checked up front and its degree error fires even when an earlier candidate
+     * decides. Candidates whose degree preparation resolved were validated during
+     * preparation and stay lazy.
      *
      * @param degree
      *          predicand degree
@@ -288,13 +296,10 @@ public final class RowPredicates {
      * @return iterator materializing each candidate on demand
      */
     private Iterator<List<Operand>> listCandidates(int degree, ExpressionList<?> list) {
-      Map<Expression, List<Operand>> materialized = new IdentityHashMap<>();
       for (Expression candidate : list) {
         if (ExpressionEvaluator.unwrapParenthesis(candidate) instanceof Select select
-            && SubqueryDegreeValidation.staticDegree(select) == null) {
-          List<Operand> row = row(candidate);
-          requireDegree(degree, row.size());
-          materialized.put(candidate, row);
+            && resolvedDegrees.apply(select) == null) {
+          checkUnresolvedDegree(degree, select);
         }
       }
       Iterator<? extends Expression> expressions = list.iterator();
@@ -309,14 +314,34 @@ public final class RowPredicates {
         @Override
         public List<Operand> next() {
           Expression candidate = expressions.next();
-          List<Operand> row = materialized.get(candidate);
-          if (row == null) {
-            row = row(candidate);
-            requireDegree(degree, row.size());
-          }
+          List<Operand> row = row(candidate);
+          requireDegree(degree, row.size());
           return row;
         }
       };
+    }
+
+    /**
+     * Checks the degree of a candidate whose preparation could not resolve it,
+     * comparing the declared column count before any cardinality rule so the degree
+     * error (42000) wins over the row-count error (21000). A candidate that cannot
+     * execute keeps its prepare-time behavior: skipping it stays allowed under
+     * 6.3.3.3, and the pull path surfaces its execution error only if the
+     * comparison reaches it.
+     *
+     * @param degree
+     *          predicand degree
+     * @param select
+     *          subquery candidate whose degree only execution reveals
+     */
+    private void checkUnresolvedDegree(int degree, Select select) {
+      SubqueryExecutor.SubqueryResult result;
+      try {
+        result = subqueries.apply(select);
+      } catch (RuntimeException executionFailure) {
+        return;
+      }
+      requireDegree(degree, result.columnLabels().size());
     }
 
     /**

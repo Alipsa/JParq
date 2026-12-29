@@ -56,6 +56,7 @@ public final class SubqueryExecutor implements AutoCloseable {
   private final Function<CorrelatedSubqueryRewriter.QualifiedColumn, Schema> outerSchemas;
   private final Map<PlainSelect, Optional<Set<String>>> scopeColumns = new IdentityHashMap<>();
   private final Map<String, Optional<Set<String>>> sourceColumns = new ConcurrentHashMap<>();
+  private final Map<Select, Optional<Integer>> declaredDegrees = new IdentityHashMap<>();
 
   /**
    * Create a new executor bound to the provided connection.
@@ -241,6 +242,22 @@ public final class SubqueryExecutor implements AutoCloseable {
     SubqueryResult result = cache.computeIfAbsent(sql, this::runQuery);
     projectionNodes.put(subSelect, Optional.ofNullable(result.projectionSchema()));
     return result;
+  }
+
+  /**
+   * Resolves and caches a row-predicate subquery's declared degree with this
+   * executor's source resolver, the same lookup prepare-time degree validation
+   * used, so the runtime keeps a degree check exactly for the candidates
+   * validation could not resolve.
+   *
+   * @param select
+   *          subquery whose degree is needed
+   * @return output degree, or null when the sources cannot be resolved
+   */
+  public Integer declaredDegree(Select select) {
+    return declaredDegrees
+        .computeIfAbsent(select, key -> Optional.ofNullable(SubqueryDegreeValidation.declaredDegree(key, tableColumns)))
+        .orElse(null);
   }
 
   /**
