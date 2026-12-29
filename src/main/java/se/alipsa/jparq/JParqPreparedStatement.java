@@ -1006,7 +1006,7 @@ public class JParqPreparedStatement implements PreparedStatement {
    * @throws SQLException
    *           if an input schema cannot be inspected
    */
-  List<Schema> declaredProjectionSchemas() throws SQLException {
+  public List<Schema> declaredProjectionSchemas() throws SQLException {
     if (setOperationQuery && parsedSetQuery != null) {
       List<Schema> common = null;
       for (SqlParser.SetComponent component : parsedSetQuery.components()) {

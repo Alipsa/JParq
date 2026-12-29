@@ -636,7 +636,7 @@ public final class SubqueryExecutor implements AutoCloseable {
         if (existenceOnly) {
           return new SubqueryResult(List.of(), rs.next() ? List.of(List.of()) : List.of());
         }
-        return consume(rs, projectionSchema(sql, prepared));
+        return consume(rs, projectionSchema(sql, prepared), prepared);
       }
     } catch (SQLException | RuntimeException e) {
       // The description may be rewritten SQL carrying private correlated
@@ -652,11 +652,14 @@ public final class SubqueryExecutor implements AutoCloseable {
    *          nested result owned by the caller
    * @param projectionSchema
    *          first projection declaration resolved in the active inner scope
+   * @param prepared
+   *          executing statement whose row field declarations are available
    * @return materialized rows, labels, and temporal metadata
    * @throws SQLException
    *           if metadata or iteration fails
    */
-  private SubqueryResult consume(ResultSet rs, Schema projectionSchema) throws SQLException {
+  private SubqueryResult consume(ResultSet rs, Schema projectionSchema, PreparedStatement prepared)
+      throws SQLException {
     ResultSetMetaData meta = rs.getMetaData();
     int columnCount = meta.getColumnCount();
     List<String> columnLabels = new ArrayList<>(columnCount);
@@ -676,7 +679,11 @@ public final class SubqueryExecutor implements AutoCloseable {
       }
       rows.add(row);
     }
-    return new SubqueryResult(List.copyOf(columnLabels), List.copyOf(rows), projectionSchema);
+    List<Schema> fieldSchemas = List.of();
+    if (columnCount > 1 && prepared instanceof JParqPreparedStatement nested) {
+      fieldSchemas = nested.declaredProjectionSchemas();
+    }
+    return new SubqueryResult(List.copyOf(columnLabels), List.copyOf(rows), projectionSchema, fieldSchemas);
   }
 
   /**
@@ -1348,8 +1355,25 @@ public final class SubqueryExecutor implements AutoCloseable {
    *          list of rows, each row is a list of column values
    * @param projectionSchema
    *          first projection declaration from the bound inner scope, or null
+   * @param fieldSchemas
+   *          row field declarations in projection order, possibly empty
    */
-  public record SubqueryResult(List<String> columnLabels, List<List<Object>> rows, Schema projectionSchema) {
+  public record SubqueryResult(List<String> columnLabels, List<List<Object>> rows, Schema projectionSchema,
+      List<Schema> fieldSchemas) {
+
+    /**
+     * Creates a result with an optional scalar declaration.
+     *
+     * @param columnLabels
+     *          column labels
+     * @param rows
+     *          materialized rows
+     * @param projectionSchema
+     *          scalar projection declaration, or null
+     */
+    public SubqueryResult(List<String> columnLabels, List<List<Object>> rows, Schema projectionSchema) {
+      this(columnLabels, rows, projectionSchema, List.of());
+    }
 
     /**
      * Creates a result without an optional temporal declaration.
@@ -1372,10 +1396,13 @@ public final class SubqueryExecutor implements AutoCloseable {
      *          rows
      * @param projectionSchema
      *          first projection declaration, possibly null
+     * @param fieldSchemas
+     *          optional row field declarations, including unknown null entries
      */
     public SubqueryResult {
       Objects.requireNonNull(columnLabels, "columnLabels");
       Objects.requireNonNull(rows, "rows");
+      fieldSchemas = java.util.Collections.unmodifiableList(new ArrayList<>(fieldSchemas));
     }
 
     /**
@@ -1398,8 +1425,7 @@ public final class SubqueryExecutor implements AutoCloseable {
     /**
      * Validates single-column cardinality and returns the value of each row,
      * including for empty results used by scalar IN and quantified comparisons.
-     * Row-value predicates require degree-aware access to {@link #rows()}; this
-     * scalar accessor does not implement row-value comparisons (issue 388).
+     * Row-value predicates use degree-aware access to {@link #rows()} instead.
      *
      * @return list of values from the single column
      * @throws IllegalArgumentException

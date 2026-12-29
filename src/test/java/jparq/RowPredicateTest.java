@@ -1,0 +1,310 @@
+package jparq;
+
+import static jparq.support.QueryTestSupport.rows;
+import static jparq.support.QueryTestSupport.writeEmptyIntegerFixture;
+import static jparq.support.QueryTestSupport.writeIntegerFixture;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Path;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.sql.SQLSyntaxErrorException;
+import java.sql.Types;
+import java.util.Arrays;
+import java.util.List;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import se.alipsa.jparq.engine.JSqlParserSupport;
+import se.alipsa.jparq.engine.RowPredicates;
+import se.alipsa.jparq.engine.SqlComparisons;
+import se.alipsa.jparq.engine.SqlExceptions;
+import se.alipsa.jparq.engine.SubqueryExecutor;
+import se.alipsa.jparq.engine.TemporalOperands;
+
+/**
+ * Verifies row predicands in comparisons, membership, and quantification
+ * (#388).
+ */
+class RowPredicateTest {
+  @TempDir
+  Path directory;
+
+  /**
+   * Compares every field through both JDBC APIs and every pushdown combination.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void comparesRows(boolean predicate, boolean projection) throws Exception {
+    writeIntegerFixture(directory);
+    writeEmptyIntegerFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        for (String condition : List.of("(n, 99) IN ((1, 1), (2, 2))", "(n, 99) = (SELECT 1, 1)",
+            "ROW(n, 99) = ROW(1, 1)", "(n, 99) = ANY (SELECT n, n FROM o)", "(n, 99) = SOME (SELECT n, n FROM o)")) {
+          assertEquals(List.of(), rows(connection, "SELECT n FROM o WHERE " + condition, prepared), condition);
+        }
+        for (String condition : List.of("(n, n) IN (SELECT n, n FROM o)", "(n, n) = ANY (SELECT n, n FROM o)",
+            "(n, n) IN ((1, 1), (2, 2), (3, 3))", "ROW(n, n) IN (SELECT n, n FROM o)",
+            "(n, n) BETWEEN (SELECT 1, 1) AND (SELECT 3, 3)")) {
+          assertEquals(List.of(List.of(1), List.of(1), List.of(2), List.of(3)),
+              rows(connection, "SELECT n FROM o WHERE " + condition + " ORDER BY n", prepared), condition);
+        }
+        for (String condition : List.of("(n, n) = ((SELECT 2, 2))", "(SELECT 2, 2) = ROW(n, n)",
+            "(n, n) IN ((SELECT 2, 2), (4, 4))", "(SELECT n, n) = (SELECT 2, 2)", "(SELECT n, n) IN ((1, 2), (2, 2))",
+            "(SELECT n, n) = ANY (SELECT 2, 2)")) {
+          assertEquals(List.of(List.of(2)), rows(connection, "SELECT n FROM o WHERE " + condition, prepared),
+              condition);
+        }
+        for (String condition : List.of("(n, n) IN (SELECT n, n FROM e)", "(n, n) = ANY (SELECT n, n FROM e)")) {
+          assertEquals(List.of(), rows(connection, "SELECT n FROM o WHERE " + condition, prepared), condition);
+        }
+        assertEquals(5, rows(connection, "SELECT n FROM o WHERE (n, n) = ALL (SELECT n, n FROM e)", prepared).size());
+      }
+    }
+  }
+
+  /**
+   * Preserves UNKNOWN without allowing NULL fields to mask decisive inequality.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void preservesThreeValuedLogic(boolean predicate, boolean projection) throws Exception {
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        for (String expression : List.of("(1, NULL) = (2, NULL)", "(NULL, 1) = (NULL, 2)", "(NULL, 1) IN ((NULL, 2))",
+            "(1, NULL) > (2, 0)", "(1, 2) = ANY (SELECT 1, 3)", "(1, 2) <> ALL (SELECT 1, 2)", "(1, 2) IS NULL",
+            "(NULL, 1) IS NULL", "(1, NULL) IS NOT NULL")) {
+          assertEquals(List.of(List.of(false)), rows(connection, "SELECT " + expression, prepared), expression);
+        }
+        for (String expression : List.of("(1, NULL) <> (2, NULL)", "(1, NULL) < (2, 0)", "(1, 3) > (1, 2)",
+            "(1, 2) <= (1, 2)", "(1, 2) >= (1, 2)", "(1, 2) NOT IN ((1, 3), (2, NULL))", "ROW(1, 2) = ROW(1, 2)",
+            "(1, NULL) IS NOT DISTINCT FROM (1, NULL)", "(SELECT TRUE) AND TRUE", "FALSE OR (SELECT TRUE)",
+            "(SELECT 'abc') LIKE 'a%'", "'abc' LIKE (SELECT 'a%')", "(NULL, NULL) IS NULL", "(1, 2) IS NOT NULL",
+            "(SELECT NULL, NULL) IS NULL", "(SELECT 1, 2 WHERE FALSE) IS NULL")) {
+          assertEquals(List.of(List.of(true)), rows(connection, "SELECT " + expression, prepared), expression);
+        }
+        for (String expression : List.of("(1, NULL) = (1, 2)", "(NULL, 1) < (NULL, 2)", "(1, NULL) IN ((1, 2), (2, 3))",
+            "(1, NULL) NOT IN ((1, 2))", "(1, NULL) = ANY (SELECT 1, 2)", "(1, NULL) = ALL (SELECT 1, 2)",
+            "(1, 2) = (SELECT 1, 2 WHERE FALSE)")) {
+          assertEquals(List.of(Arrays.asList((Object) null)), rows(connection, "SELECT " + expression, prepared),
+              expression);
+        }
+      }
+    }
+  }
+
+  /**
+   * Checks degrees before filtering and cardinality when a row subquery executes.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void validatesDegreesAndCardinality(boolean predicate, boolean projection) throws Exception {
+    writeIntegerFixture(directory);
+    writeEmptyIntegerFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (String condition : List.of("(n, 99) IN (SELECT n FROM o)", "(n, 99) IN (SELECT n FROM e)",
+          "(n, 99) = ANY (SELECT n FROM o)", "(n, 99) <> ALL (SELECT n FROM e)", "(n, n) IN ((1, 1), (2, 2, 3))",
+          "(n, n) = (SELECT 1)", "(SELECT 1) < (n, n)", "(n, n) >= (1, 2, 3)", "(n, n) = (SELECT * FROM o)",
+          "(n, n) BETWEEN (SELECT 1) AND (SELECT 2, 2)")) {
+        for (String source : List.of("o", "e")) {
+          for (String guard : List.of("", "FALSE AND ", "TRUE OR ")) {
+            String sql = "SELECT n FROM " + source + " WHERE " + guard + condition;
+            var error = assertThrows(SQLSyntaxErrorException.class, () -> {
+              try (var ignored = connection.prepareStatement(sql)) {
+                // Syntax rules apply even when no predicate is evaluated.
+              }
+            }, sql);
+            assertEquals("42000", error.getSQLState(), sql);
+          }
+        }
+      }
+      for (boolean prepared : List.of(false, true)) {
+        for (String condition : List.of("(n, n) = (SELECT n, n FROM o)", "(n, n) IN ((SELECT n, n FROM o), (4, 4))")) {
+          String sql = "SELECT n FROM o WHERE " + condition;
+          var error = assertThrows(SQLException.class, () -> rows(connection, sql, prepared), sql);
+          assertEquals("21000", error.getSQLState(), sql);
+        }
+      }
+    }
+  }
+
+  /**
+   * Uses the same row semantics in grouped and correlated query contexts.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void supportsGroupedAndCorrelatedPredicates(boolean predicate, boolean projection) throws Exception {
+    writeIntegerFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        assertEquals(List.of(),
+            rows(connection, "SELECT n FROM o GROUP BY n HAVING (n, 99) IN (SELECT n, n FROM o)", prepared));
+        assertEquals(List.of(List.of(2)),
+            rows(connection, "SELECT n FROM o GROUP BY n HAVING (n, COUNT(*)) = (SELECT 2, 1)", prepared));
+        assertEquals(List.of(List.of(5L)),
+            rows(connection, "SELECT COUNT(*) FROM o HAVING (COUNT(*), 1) = ANY (SELECT 5, 1)", prepared));
+        assertEquals(List.of(List.of(0L)),
+            rows(connection, "SELECT COUNT(*) FROM o WHERE FALSE HAVING (COUNT(*), 1) IN ((0, 1))", prepared));
+        assertEquals(List.of(List.of(1), List.of(1), List.of(2), List.of(3)),
+            rows(connection,
+                "SELECT a.n FROM o a WHERE (a.n, a.n) IN (SELECT b.n, a.n FROM o b WHERE b.n = a.n) ORDER BY a.n",
+                prepared));
+        assertEquals(List.of(), rows(connection,
+            "SELECT a.n FROM o a, LATERAL (SELECT b.n FROM o b WHERE (b.n, 99) = (SELECT a.n, 1)) t", prepared));
+      }
+    }
+  }
+  /**
+   * Preserves BOOLEAN values and metadata across query materialization contexts.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void preservesValuesAcrossContexts(boolean predicate, boolean projection) throws Exception {
+    writeIntegerFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    String expression = "(1, 2) = (SELECT 1, 2)";
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        for (String sql : List.of("SELECT " + expression + " AS v", "SELECT MAX(" + expression + ") AS v FROM o",
+            "SELECT MAX(" + expression + ") AS v FROM o GROUP BY n",
+            "SELECT MAX(" + expression + ") OVER () AS v FROM o", "SELECT (SELECT " + expression + ") AS v",
+            "SELECT v FROM (SELECT " + expression + " AS v) t",
+            "WITH t AS (SELECT " + expression + " AS v) SELECT v FROM t",
+            "WITH RECURSIVE t(v, n) AS (SELECT " + expression
+                + ", 1 UNION ALL SELECT v, n + 1 FROM t WHERE n < 2) SELECT v FROM t",
+            "SELECT t.v FROM (VALUES (1)) s(n), LATERAL (SELECT " + expression + " AS v) t",
+            "SELECT " + expression + " AS v UNION SELECT TRUE AS v",
+            "SELECT " + expression + " AS v INTERSECT SELECT TRUE AS v",
+            "SELECT " + expression + " AS v EXCEPT SELECT FALSE AS v", "VALUES ((1, 2) = (1, 2))",
+            "SELECT DISTINCT " + expression + " AS v FROM o")) {
+          var result = rows(connection, sql, prepared);
+          assertFalse(result.isEmpty(), sql);
+          result.forEach(row -> assertEquals(List.of(true), row, sql));
+          try (var statement = prepared ? connection.prepareStatement(sql) : connection.createStatement();
+              var resultSet = prepared ? ((PreparedStatement) statement).executeQuery() : statement.executeQuery(sql)) {
+            assertEquals(Types.BOOLEAN, resultSet.getMetaData().getColumnType(1), sql);
+            assertEquals(Boolean.class.getName(), resultSet.getMetaData().getColumnClassName(1), sql);
+          }
+        }
+        assertEquals(List.of(Arrays.asList((Object) null)),
+            rows(connection, "SELECT MAX(" + expression + ") FROM o WHERE FALSE", prepared));
+        try (var statement = connection.createStatement();
+            var resultSet = statement
+                .executeQuery("SELECT ARRAY[" + expression + "], JSON_ARRAY(" + expression + ")")) {
+          assertTrue(resultSet.next());
+          assertArrayEquals(new Object[]{
+              true
+          }, (Object[]) resultSet.getArray(1).getArray());
+          assertEquals("[true]", resultSet.getString(2));
+        }
+      }
+    }
+  }
+
+  /**
+   * Compares temporal and interval values in later row positions and subqueries.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void preservesFieldDeclarations(boolean predicate, boolean projection) throws Exception {
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        for (String value : List.of("DATE '2020-01-02'", "TIME '03:04:05.123'",
+            "TIMESTAMP '2020-01-02 03:04:05.123456'", "CAST(TIME '03:04:05' AS TIME WITH TIME ZONE)",
+            "CAST(TIMESTAMP '2020-01-02 03:04:05' AS TIMESTAMP WITH TIME ZONE)", "INTERVAL '1-2' YEAR TO MONTH",
+            "INTERVAL '2 03:04:05' DAY TO SECOND")) {
+          for (String operator : List.of("=", "= ANY", "= ALL", "IN")) {
+            String expression = "(1, " + value + ") " + operator + " (SELECT 1, " + value + ")";
+            assertEquals(List.of(List.of(true)), rows(connection, "SELECT " + expression, prepared), expression);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Enforces runtime degrees for unresolved subqueries before their cardinality.
+   *
+   * @throws Exception
+   *           if a test predicate cannot be parsed
+   */
+  @Test
+  void validatesRuntimeDegreeBeforeCardinality() throws Exception {
+    for (String operator : List.of("=", "<", "IN", "= ANY", "<> ALL")) {
+      var predicate = JSqlParserSupport.parseExpression("(1, 2) " + operator + " (SELECT 1, 2)");
+      for (List<List<Object>> values : List.<List<List<Object>>>of(List.of(), List.of(List.of(1), List.of(2)))) {
+        var result = new SubqueryExecutor.SubqueryResult(List.of("n"), values);
+        var error = assertThrows(IllegalArgumentException.class, () -> RowPredicates.evaluate(predicate,
+            field -> new TemporalOperands.Operand(1, null), select -> result, SqlComparisons::compareOrUnknown));
+        assertEquals("42000", SqlExceptions.findSqlStateFailure(error).getSQLState());
+      }
+    }
+  }
+
+}

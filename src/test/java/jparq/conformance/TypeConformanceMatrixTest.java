@@ -282,6 +282,16 @@ class TypeConformanceMatrixTest {
         }
       }
     }
+    // Row predicates produce BOOLEAN in every materializing context (#388).
+    for (Operand operand : List.of(new Operand("ROW_EQUAL", "(cyl, gear) = (6, 4)", Types.BOOLEAN, -1, -1, false),
+        new Operand("ROW_IN", "(cyl, gear) IN ((6, 4), (4, 3))", Types.BOOLEAN, -1, -1, false),
+        new Operand("ROW_ANY", "(cyl, gear) = ANY (SELECT 6, 4)", Types.BOOLEAN, -1, -1, false))) {
+      for (Context context : Context.values()) {
+        Shape shape = new Shape("IDENTITY", context == Context.GROUPED ? "MAX({x})" : "{x}", context == Context.GROUPED,
+            false, false);
+        cases.add(new Case(operand, shape, context));
+      }
+    }
     return cases;
   }
 

@@ -2,6 +2,13 @@
 
 ### 1.4.0
 
+- Row-value comparison predicates, `IN`/`NOT IN`, and `ANY`/`SOME`/`ALL` now compare every field instead of
+  discarding fields after the first (#388). Equality preserves SQL NULL semantics and ordering is lexicographic.
+  Row constructors and row subqueries work in ordinary and grouped predicates, including correlated queries.
+  Unequal degrees raise `42000` before predicate evaluation, even for empty inputs; multirow row subqueries in
+  plain comparisons raise `21000`, and empty row subqueries supply NULL fields. Row `IS NULL` and `IS NOT NULL`
+  also inspect every field, so a partially NULL row satisfies neither predicate (8.8 GR 2b).
+
 - **Behavior change:** Exact decimal division now reports the declared quotient policy bounds of the operand
   declarations at any expression depth instead of data-dependent `DECIMAL(0,0)` bounds or value-inferred
   precision and scale (#382). The #381 policy extends from aggregate operands to row-level, window-operand, and
