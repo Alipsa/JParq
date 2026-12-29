@@ -2,6 +2,7 @@ package se.alipsa.jparq.engine;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -104,23 +105,22 @@ public final class RowPredicates {
     if (expression instanceof InExpression in) {
       List<Operand> left = evaluator.row(in.getLeftExpression());
       Expression right = ExpressionEvaluator.unwrapParenthesis(in.getRightExpression());
-      List<List<Operand>> candidates = new ArrayList<>();
+      Boolean result;
       if (right instanceof Select select) {
-        candidates = evaluator.table(select, left.size());
+        result = evaluator.quantify(left, evaluator.table(select, left.size()).iterator(), "=", false, false);
       } else if (in.getRightExpression() instanceof ExpressionList<?> list) {
-        for (Expression candidate : list) {
-          List<Operand> row = evaluator.row(candidate);
-          requireDegree(left.size(), row.size());
-          candidates.add(row);
-        }
+        // Candidates are pulled on demand, so a decisive comparison skips the
+        // remaining list entries and their subqueries.
+        result = evaluator.quantify(left, evaluator.listCandidates(left.size(), list), "=", false, false);
       } else {
         // 8.4 <in predicate value> admits only a table subquery or a
-        // parenthesized in value list; a bare operand is a syntax error
-        // (issue 769), not an empty candidate set.
+        // parenthesized in value list; a bare operand is a syntax error, not
+        // an empty candidate set. A source without rows never evaluates the
+        // predicate, so the prepare-time rejection of bare operands stays with
+        // issue 769.
         throw SqlExceptions.syntaxFailure("IN right operand must be a table subquery or a parenthesized value list: "
             + SqlExceptions.describe(in.getRightExpression()));
       }
-      Boolean result = evaluator.quantify(left, candidates, "=", false, false);
       return in.isNot() ? SqlTruth.not(result) : result;
     }
     if (expression instanceof Between between) {
@@ -137,8 +137,8 @@ public final class RowPredicates {
     Expression quantified = reversed ? left : right;
     if (quantified instanceof AnyComparisonExpression any) {
       List<Operand> row = evaluator.row(reversed ? right : left);
-      return evaluator.quantify(row, evaluator.table(any.getSelect(), row.size()), binary.getStringExpression(),
-          any.getAnyType() == AnyType.ALL, reversed);
+      return evaluator.quantify(row, evaluator.table(any.getSelect(), row.size()).iterator(),
+          binary.getStringExpression(), any.getAnyType() == AnyType.ALL, reversed);
     }
     if (quantified instanceof net.sf.jsqlparser.expression.Function function
         && JSqlParserSupport.isQuantifiedOperand(function)) {
@@ -148,7 +148,7 @@ public final class RowPredicates {
       List<List<Operand>> candidates = evaluator.arrayTable(function);
       return candidates == null
           ? null
-          : evaluator.quantify(row, candidates, binary.getStringExpression(),
+          : evaluator.quantify(row, candidates.iterator(), binary.getStringExpression(),
               "ALL".equalsIgnoreCase(function.getName()), reversed);
     }
     List<Operand> leftRow = evaluator.row(left, declaredDegree(right));
@@ -270,6 +270,37 @@ public final class RowPredicates {
     }
 
     /**
+     * Evaluates parenthesized in value list candidates one at a time, so a decisive
+     * comparison never evaluates the remaining candidates. Statically visible
+     * degrees were rejected during preparation; the runtime check guards candidates
+     * whose degree is known only once evaluated.
+     *
+     * @param degree
+     *          predicand degree
+     * @param list
+     *          parenthesized in value list
+     * @return iterator materializing each candidate on demand
+     */
+    private Iterator<List<Operand>> listCandidates(int degree, ExpressionList<?> list) {
+      Iterator<? extends Expression> expressions = list.iterator();
+      return new Iterator<>() {
+        /** {@inheritDoc} */
+        @Override
+        public boolean hasNext() {
+          return expressions.hasNext();
+        }
+
+        /** {@inheritDoc} */
+        @Override
+        public List<Operand> next() {
+          List<Operand> row = row(expressions.next());
+          requireDegree(degree, row.size());
+          return row;
+        }
+      };
+    }
+
+    /**
      * Materializes degree-one candidates from a function ANY/SOME/ALL array
      * operand, mirroring the scalar quantifier rules.
      *
@@ -353,13 +384,13 @@ public final class RowPredicates {
     }
 
     /**
-     * Reduces comparisons with SQL ANY/ALL truth identities (8.9 GR 2), evaluating
+     * Reduces comparisons with SQL ANY/ALL truth identities (8.9 GR 2), pulling
      * candidates only until the result is decisive.
      *
      * @param row
      *          predicand
      * @param candidates
-     *          table rows
+     *          candidate rows, evaluated on demand by the iterator
      * @param operator
      *          comparison operator
      * @param all
@@ -368,10 +399,11 @@ public final class RowPredicates {
      *          whether the table is on the left
      * @return SQL truth value
      */
-    private Boolean quantify(List<Operand> row, List<List<Operand>> candidates, String operator, boolean all,
+    private Boolean quantify(List<Operand> row, Iterator<List<Operand>> candidates, String operator, boolean all,
         boolean reversed) {
       Boolean result = all;
-      for (List<Operand> candidate : candidates) {
+      while (candidates.hasNext()) {
+        List<Operand> candidate = candidates.next();
         Boolean comparison = reversed ? compare(candidate, row, operator) : compare(row, candidate, operator);
         result = all ? SqlTruth.and(result, comparison) : SqlTruth.or(result, comparison);
         if (all ? Boolean.FALSE.equals(result) : Boolean.TRUE.equals(result)) {

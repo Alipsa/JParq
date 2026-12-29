@@ -18,6 +18,11 @@ import java.sql.SQLSyntaxErrorException;
 import java.sql.Types;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.statement.select.Select;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -162,6 +167,19 @@ class RowPredicateTest {
           String sql = "SELECT n FROM o WHERE " + condition;
           var error = assertThrows(SQLException.class, () -> rows(connection, sql, prepared), sql);
           assertEquals("21000", error.getSQLState(), sql);
+        }
+      }
+      if (!predicate) {
+        // Without predicate pushdown the residual filter evaluates the
+        // predicate through RowPredicates: the constant predicand makes the
+        // first candidate decide every row, so the later multirow row
+        // subquery is skipped and its 21000 cardinality failure never
+        // executes. With pushdown, the list normalization rewrites NOT IN
+        // into a conjunction of <> comparisons whose subquery conjunct is
+        // evaluated for every row.
+        for (boolean prepared : List.of(false, true)) {
+          assertEquals(List.of(),
+              rows(connection, "SELECT n FROM o WHERE (1, 1) NOT IN ((1, 1), (SELECT n, n FROM o))", prepared));
         }
       }
       for (boolean prepared : List.of(false, true)) {
@@ -404,6 +422,75 @@ class RowPredicateTest {
         assertEquals("42000", SqlExceptions.findSqlStateFailure(error).getSQLState());
       }
     }
+  }
+
+  /**
+   * Pulls candidates only until the comparison is decisive, so a later list
+   * candidate whose evaluation would fail is never evaluated, while a
+   * non-decisive membership still examines every candidate.
+   *
+   * @throws Exception
+   *           if a test predicate cannot be parsed
+   */
+  @Test
+  void skipsCandidatesAfterDecisiveResult() throws Exception {
+    // The first candidate decides both polarities, so the later row subquery
+    // is never evaluated.
+    assertEquals(Boolean.TRUE,
+        evaluateLiterals(JSqlParserSupport.parseExpression("(1, 2) IN ((1, 2), (SELECT 3, 4))")));
+    assertEquals(Boolean.FALSE,
+        evaluateLiterals(JSqlParserSupport.parseExpression("(1, 2) NOT IN ((1, 2), (SELECT 3, 4))")));
+    assertEquals(Boolean.FALSE, evaluateLiterals(JSqlParserSupport.parseExpression("(1, 2) IN ((3, 4), (5, 6))")));
+    var comparisons = new AtomicInteger();
+    BiFunction<TemporalOperands.Operand, TemporalOperands.Operand, Integer> counting = (left, right) -> {
+      comparisons.incrementAndGet();
+      return SqlComparisons.compareOrUnknown(left, right);
+    };
+    Function<Select, SubqueryExecutor.SubqueryResult> failing = select -> {
+      throw new AssertionError("unexpected subquery: " + select);
+    };
+    // ANY stops at the first equal element, ALL at the first unequal one.
+    assertEquals(Boolean.TRUE, RowPredicates.evaluate(JSqlParserSupport.parseExpression("ROW(2) = ANY (ARRAY[2, 3])"),
+        arrayFields(List.of(2, 3)), failing, counting));
+    assertEquals(1, comparisons.get());
+    comparisons.set(0);
+    assertEquals(Boolean.FALSE, RowPredicates.evaluate(JSqlParserSupport.parseExpression("ROW(2) = ALL (ARRAY[1, 2])"),
+        arrayFields(List.of(1, 2)), failing, counting));
+    assertEquals(1, comparisons.get());
+    comparisons.set(0);
+    // A non-decisive ANY examines every element.
+    assertEquals(Boolean.FALSE, RowPredicates.evaluate(JSqlParserSupport.parseExpression("ROW(2) = ANY (ARRAY[3, 4])"),
+        arrayFields(List.of(3, 4)), failing, counting));
+    assertEquals(2, comparisons.get());
+  }
+
+  /**
+   * Builds a scalar callback that answers literal fields with 2 and an array
+   * operand with the supplied elements.
+   *
+   * @param elements
+   *          array elements to materialize
+   * @return the scalar callback for one quantifier test
+   */
+  private Function<Expression, TemporalOperands.Operand> arrayFields(List<?> elements) {
+    return field -> field instanceof net.sf.jsqlparser.expression.ArrayConstructor
+        ? new TemporalOperands.Operand(elements, null)
+        : new TemporalOperands.Operand(2, null);
+  }
+
+  /**
+   * Evaluates a test predicate whose fields are its own integer literals and
+   * whose subqueries must never execute.
+   *
+   * @param expression
+   *          parsed predicate
+   * @return the SQL truth value
+   */
+  private Boolean evaluateLiterals(Expression expression) {
+    return RowPredicates.evaluate(expression,
+        field -> new TemporalOperands.Operand(Integer.parseInt(field.toString()), null), select -> {
+          throw new AssertionError("unexpected subquery: " + select);
+        }, SqlComparisons::compareOrUnknown);
   }
 
 }
