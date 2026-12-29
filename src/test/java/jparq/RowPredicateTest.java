@@ -343,7 +343,8 @@ class RowPredicateTest {
    * Names a row-versus-scalar degree mismatch with the row degree wording; the
    * scalar one-column wording stays with subqueries that return extra columns. A
    * mixed UNNEST select list counts its wildcard plus literal positions, so the
-   * wording names the candidate's true degree.
+   * wording names the candidate's true degree, and both mismatches surface at
+   * prepare time, so no input can hide them.
    *
    * @throws Exception
    *           if fixture creation or preparing fails
@@ -360,6 +361,12 @@ class RowPredicateTest {
           "SELECT n FROM o WHERE (1, 1, 1) IN ((1, 1, 1), (SELECT *, 1 FROM UNNEST(ARRAY[1]) AS u))"));
       assertEquals("42000", mixed.getSQLState());
       assertTrue(mixed.getMessage().contains("Row predicate degree mismatch: 3 versus 2"), mixed.getMessage());
+      // A lone UNNEST wildcard is a prepare-time syntax rule too, so an empty
+      // or fully filtered input cannot hide the mismatch (issue 783's shape).
+      var lone = assertThrows(SQLSyntaxErrorException.class,
+          () -> connection.prepareStatement("SELECT n FROM o WHERE (n, n) IN (SELECT * FROM UNNEST(ARRAY[1]) AS u)"));
+      assertEquals("42000", lone.getSQLState());
+      assertTrue(lone.getMessage().contains("Row predicate degree mismatch: 2 versus 1"), lone.getMessage());
     }
   }
 
