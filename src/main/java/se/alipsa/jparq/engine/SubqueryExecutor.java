@@ -266,11 +266,13 @@ public final class SubqueryExecutor implements AutoCloseable {
    * without running it, so the degree check reports a mismatch even when the
    * candidate's execution fails. The count carries through the subquery - select
    * lists, derived tables, joins, and set operations over UNNEST. A UNNEST array
-   * argument binds to the candidate's own FROM sources first, so a same-named
-   * outer column cannot misdeclare the width; only a reference the candidate's
-   * sources cannot bind consults this executor's outer scope. A candidate whose
-   * degree no static lookup can resolve (an unsupported NATURAL JOIN, an unknown
-   * source) keeps the pull path's behavior.
+   * argument binds to the query levels it can see - the level containing the
+   * UNNEST, then the candidate's enclosing levels, innermost first - so an alias
+   * of a derived table, a sibling set-operation branch, or a same-named outer
+   * column cannot misdeclare the width; only a reference those levels cannot bind
+   * consults this executor's outer scope. A candidate whose degree no static
+   * lookup can resolve (an unsupported NATURAL JOIN, an unknown source) keeps the
+   * pull path's behavior.
    *
    * @param select
    *          subquery whose column count is needed
@@ -278,19 +280,19 @@ public final class SubqueryExecutor implements AutoCloseable {
    */
   public Integer declaredColumnCount(Select select) {
     return declaredColumnCounts.computeIfAbsent(select, key -> {
-      CandidateScope scope = candidateScope(key);
+      Map<TableFunction, QueryLevel> levels = candidateScope(key);
       return Optional.ofNullable(
           SubqueryDegreeValidation.declaredDegree(key, tableColumns, tableFunction -> SubqueryDegreeValidation
-              .unnestWidth(tableFunction, column -> scopedColumnSchema(scope, column))));
+              .unnestWidth(tableFunction, column -> scopedColumnSchema(levels, tableFunction, column))));
     }).orElse(null);
   }
 
   /**
    * Resolves one column reference against the executor's outer scope, the same
    * lookup the correlated binding frame uses, so a UNNEST array argument can
-   * resolve its element schema without executing. Only a reference the subquery's
-   * own sources cannot bind reaches this lookup; a locally bound column resolves
-   * against its source instead.
+   * resolve its element schema without executing. Only a reference the
+   * candidate's query levels cannot bind reaches this lookup; a bound column
+   * resolves against its source instead.
    *
    * @param column
    *          column reference inside a UNNEST array argument
@@ -306,38 +308,59 @@ public final class SubqueryExecutor implements AutoCloseable {
   }
 
   /**
-   * Resolves one column of a UNNEST array argument against the candidate's own
-   * FROM sources before falling back to the outer scope. A reference whose
-   * qualifier matches one of the subquery's FROM inputs, or an unqualified
-   * reference one of those inputs could supply, binds locally and never consults
-   * the outer query, so a same-named outer column cannot misdeclare the width. A
-   * local reference whose declared schema is not statically known leaves the
-   * width unknown, keeping the candidate's degree check lazy.
+   * Resolves one column of a UNNEST array argument against the query levels the
+   * argument can see: the level containing the UNNEST, then the candidate's
+   * enclosing levels innermost first, then this executor's outer scope - the same
+   * chain the correlated binding frame walks. A reference bound at one of those
+   * levels resolves against its source, so a same-named outer column cannot
+   * misdeclare the width, and a level that does not declare the reference - an
+   * alias of a nested derived table, a sibling set-operation branch, or a CTE
+   * body - cannot claim it either. An unqualified reference no known source
+   * supplies stays lazy while another input of those levels could supply it,
+   * excluding the UNNEST being resolved, whose argument cannot depend on its own
+   * output. A local reference whose declared schema is not statically known
+   * leaves the width unknown, keeping the candidate's degree check lazy.
    *
-   * @param scope
-   *          the candidate subquery's FROM-source snapshot
+   * @param levels
+   *          the candidate's query levels keyed by their UNNEST sources
+   * @param unnest
+   *          the UNNEST source whose array argument references the column
    * @param column
    *          column reference inside a UNNEST array argument
    * @return the referenced column's declared schema, or null when unknown
    */
-  private Schema scopedColumnSchema(CandidateScope scope, Column column) {
+  private Schema scopedColumnSchema(Map<TableFunction, QueryLevel> levels, TableFunction unnest, Column column) {
     String name = column.getColumnName();
-    if (name == null) {
+    QueryLevel level = unnest == null ? null : levels.get(unnest);
+    if (name == null || level == null) {
       return null;
     }
     Table table = column.getTable();
     if (table != null && table.getName() != null) {
-      List<SourceInput> sources = scope.qualifiers().get(Identifier.lookupKey(table.getName()));
-      return sources == null ? outerColumnSchema(column) : sourceSchema(sources, name);
+      String qualifier = Identifier.lookupKey(table.getName());
+      for (QueryLevel current = level; current != null; current = current.parent) {
+        List<SourceInput> sources = current.qualifiers.get(qualifier);
+        if (sources != null) {
+          return sourceSchema(sources, name);
+        }
+      }
+      return outerColumnSchema(column);
     }
-    for (SourceInput source : scope.inputs()) {
-      Set<String> names = inputColumns(source.input(), source.scope()).orElse(null);
-      if (names != null && names.contains(Identifier.lookupKey(name))) {
-        return sourceSchema(List.of(source), name);
+    String key = Identifier.lookupKey(name);
+    for (QueryLevel current = level; current != null; current = current.parent) {
+      for (SourceInput source : current.inputs) {
+        Set<String> names = inputColumns(source.input, source.scope).orElse(null);
+        if (names != null && names.contains(key)) {
+          return sourceSchema(List.of(source), name);
+        }
       }
     }
-    if (scope.unknownSource()) {
-      return null;
+    for (QueryLevel current = level; current != null; current = current.parent) {
+      for (SourceInput source : current.unknownInputs) {
+        if (source.input != unnest) {
+          return null;
+        }
+      }
     }
     return outerColumnSchema(column);
   }
@@ -403,18 +426,19 @@ public final class SubqueryExecutor implements AutoCloseable {
   }
 
   /**
-   * Snapshots the FROM sources of one row-predicate candidate, walking every
-   * query scope of its tree so a UNNEST array argument at any depth binds to the
-   * sources its own scope can see.
+   * Snapshots the query levels of one row-predicate candidate, keyed by the
+   * UNNEST sources whose array arguments must resolve against them, walking every
+   * query scope of the candidate's tree so each UNNEST binds to the levels its
+   * own position can see.
    *
    * @param select
    *          candidate subquery whose sources are needed
-   * @return the candidate's FROM-source snapshot
+   * @return the candidate's query levels keyed by their UNNEST sources
    */
-  private CandidateScope candidateScope(Select select) {
+  private Map<TableFunction, QueryLevel> candidateScope(Select select) {
     ScopeBuilder builder = new ScopeBuilder();
-    builder.walk(select);
-    return builder.build();
+    builder.walk(select, null);
+    return builder.levels;
   }
 
   /**
@@ -430,113 +454,138 @@ public final class SubqueryExecutor implements AutoCloseable {
   }
 
   /**
-   * FROM-source snapshot of one row-predicate candidate: the inputs each local
-   * qualifier binds, every input of the candidate's query tree in declaration
-   * order, and whether any input's column names are unknown.
-   *
-   * @param qualifiers
-   *          local qualifier lookup keys mapped to their binding inputs
-   * @param inputs
-   *          all FROM inputs of the candidate's query tree, in declaration order
-   * @param unknownSource
-   *          whether any input's column names could not be resolved
+   * One query level of a row-predicate candidate: the inputs of its FROM clause,
+   * the qualifier keys those inputs bind, the inputs whose column names are
+   * unknown, and the level enclosing it within the candidate. Populated while the
+   * walk records the level's inputs, read-only afterwards.
    */
-  private record CandidateScope(Map<String, List<SourceInput>> qualifiers, List<SourceInput> inputs,
-      boolean unknownSource) {
-  }
-
-  /**
-   * Accumulates a {@link CandidateScope} while walking a candidate's query tree,
-   * reusing the executor's per-input column-name resolution.
-   */
-  private final class ScopeBuilder {
+  private static final class QueryLevel {
 
     private final Map<String, List<SourceInput>> qualifiers = new LinkedHashMap<>();
     private final List<SourceInput> inputs = new ArrayList<>();
-    private boolean unknownSource;
+    private final List<SourceInput> unknownInputs = new ArrayList<>();
+    private final QueryLevel parent;
+    private final PlainSelect scope;
+
+    /**
+     * Creates a level for one query scope.
+     *
+     * @param plain
+     *          query scope the level declares
+     * @param parent
+     *          level enclosing it within the candidate, or null
+     */
+    private QueryLevel(PlainSelect plain, QueryLevel parent) {
+      this.scope = plain;
+      this.parent = parent;
+    }
+
+    /**
+     * Creates a level for a parenthesized FROM group, whose inputs resolve CTE
+     * names through the enclosing level's scope, as the binding frame inherits the
+     * group's CTE declarations.
+     *
+     * @param parent
+     *          level enclosing it within the candidate
+     */
+    private QueryLevel(QueryLevel parent) {
+      this.scope = parent == null ? null : parent.scope;
+      this.parent = parent;
+    }
+  }
+
+  /**
+   * Accumulates a candidate's query levels while walking its query tree,
+   * recording each UNNEST source's level and reusing the executor's per-input
+   * column-name resolution.
+   */
+  private final class ScopeBuilder {
+
+    private final Map<TableFunction, QueryLevel> levels = new IdentityHashMap<>();
 
     /**
      * Visits one query scope of the candidate tree.
      *
      * @param select
      *          query scope to visit
+     * @param parent
+     *          level enclosing the visited scope within the candidate, or null
      */
-    private void walk(Select select) {
+    private void walk(Select select, QueryLevel parent) {
       if (select instanceof ParenthesedSelect nested) {
-        walk(nested.getSelect());
+        walk(nested.getSelect(), parent);
       } else if (select instanceof SetOperationList set) {
-        set.getSelects().forEach(this::walk);
+        set.getSelects().forEach(branch -> walk(branch, parent));
       } else if (select instanceof PlainSelect plain) {
-        input(plain.getFromItem(), plain);
+        QueryLevel level = new QueryLevel(plain, parent);
+        input(plain.getFromItem(), level);
         if (plain.getJoins() != null) {
-          plain.getJoins().forEach(join -> input(join.getRightItem(), plain));
+          plain.getJoins().forEach(join -> input(join.getRightItem(), level));
         }
         if (plain.getWithItemsList() != null) {
-          plain.getWithItemsList().forEach(cte -> walk(cte.getSelect()));
+          plain.getWithItemsList().forEach(cte -> walk(cte.getSelect(), level));
         }
       }
     }
 
     /**
-     * Records one FROM input, the qualifiers it binds, and its nested scopes.
+     * Records one FROM input at its level, the qualifiers it binds, its unknown
+     * column names, and its nested scopes.
      *
      * @param item
      *          FROM input to record, possibly null
-     * @param scope
-     *          query scope declaring the input
+     * @param level
+     *          query level declaring the input
      */
-    private void input(FromItem item, PlainSelect scope) {
+    private void input(FromItem item, QueryLevel level) {
       if (item == null) {
         return;
       }
-      SourceInput source = new SourceInput(item, scope);
-      inputs.add(source);
-      addQualifier(item, source);
-      if (inputColumns(item, scope).isEmpty()) {
-        unknownSource = true;
+      SourceInput source = new SourceInput(item, level.scope);
+      level.inputs.add(source);
+      addQualifier(item, source, level);
+      if (inputColumns(item, level.scope).isEmpty()) {
+        level.unknownInputs.add(source);
+      }
+      if (item instanceof TableFunction tableFunction) {
+        levels.put(tableFunction, level);
       }
       if (item instanceof ParenthesedSelect derived) {
-        walk(derived.getSelect());
+        walk(derived.getSelect(), level);
       } else if (item instanceof ParenthesedFromItem group) {
-        input(group.getFromItem(), scope);
+        QueryLevel groupLevel = new QueryLevel(level);
+        input(group.getFromItem(), groupLevel);
         if (group.getJoins() != null) {
-          group.getJoins().forEach(join -> input(join.getRightItem(), scope));
+          group.getJoins().forEach(join -> input(join.getRightItem(), groupLevel));
         }
       }
     }
 
     /**
-     * Records the qualifier names one FROM input binds; an unaliased table also
-     * binds its fully qualified name.
+     * Records the qualifier names one FROM input binds at its level; an unaliased
+     * table also binds its fully qualified name.
      *
      * @param item
      *          FROM input whose qualifiers are recorded
      * @param source
      *          the input and its declaring scope
+     * @param level
+     *          query level declaring the input
      */
-    private void addQualifier(FromItem item, SourceInput source) {
+    private void addQualifier(FromItem item, SourceInput source, QueryLevel level) {
       String name = item.getAlias() != null
           ? item.getAlias().getName()
           : item instanceof Table table ? table.getName() : null;
       String key = Identifier.lookupKey(name);
       if (key != null) {
-        qualifiers.computeIfAbsent(key, ignored -> new ArrayList<>()).add(source);
+        level.qualifiers.computeIfAbsent(key, ignored -> new ArrayList<>()).add(source);
       }
       if (item.getAlias() == null && item instanceof Table table) {
         String full = Identifier.lookupKey(table.getFullyQualifiedName());
         if (full != null && !full.equals(key)) {
-          qualifiers.computeIfAbsent(full, ignored -> new ArrayList<>()).add(source);
+          level.qualifiers.computeIfAbsent(full, ignored -> new ArrayList<>()).add(source);
         }
       }
-    }
-
-    /**
-     * Builds the immutable snapshot.
-     *
-     * @return the accumulated FROM-source snapshot
-     */
-    private CandidateScope build() {
-      return new CandidateScope(qualifiers, inputs, unknownSource);
     }
   }
 

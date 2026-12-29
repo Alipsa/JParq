@@ -518,8 +518,8 @@ public final class SubqueryDegreeValidation {
    *          FROM item whose width is needed
    * @param columnSchema
    *          resolver for the columns the array argument references, covering
-   *          every scope the caller knows; a null-returning resolver keeps the
-   *          count purely static
+   *          every scope the argument can see; a null-returning resolver keeps
+   *          the count purely static
    * @return UNNEST output width, or null when the width is not statically known
    */
   static Integer unnestWidth(TableFunction tableFunction, Function<Column, Schema> columnSchema) {

@@ -369,6 +369,111 @@ class RowPredicateTest {
   }
 
   /**
+   * Accepts a row-predicate candidate whose UNNEST array argument references a
+   * column no level containing the UNNEST declares: the alias of a nested derived
+   * table and the alias of a sibling set-operation branch are invisible there, so
+   * the argument binds to the outer query exactly as the correlated binding frame
+   * binds it at execution, the degree matches, and the first candidate stays
+   * decisive (8.4 SR 2).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void acceptsUnnestArgumentsInvisibleToNestedScopes(boolean predicate, boolean projection) throws Exception {
+    writeNestedArrayFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        for (String sql : List.of(
+            "SELECT id FROM a x WHERE (1, 1) IN ((1, 1),"
+                + " (SELECT r.* FROM (SELECT id FROM b x) d, UNNEST(x.recs) AS r))",
+            "SELECT id FROM a x WHERE (1, 1) IN ((1, 1),"
+                + " (SELECT r.* FROM UNNEST(x.recs) AS r UNION ALL SELECT 1, 2 FROM b x))")) {
+          assertEquals(List.of(List.of(1), List.of(2), List.of(3)), rows(connection, sql, prepared), sql);
+        }
+        // Binding proof: the argument resolves against the outer a x, a
+        // two-field row array, so the candidate yields (1, 2) for id = 1 only.
+        String proof = "SELECT id FROM a x WHERE (1, 2) IN"
+            + " (SELECT r.* FROM (SELECT id FROM b x) d, UNNEST(x.recs) AS r)";
+        assertEquals(List.of(List.of(1)), rows(connection, proof, prepared), proof);
+      }
+    }
+  }
+
+  /**
+   * Rejects a row-predicate candidate whose UNNEST array argument references a
+   * column no level containing the UNNEST declares when the outer column's width
+   * mismatches (8.4 SR 2, 7.3 SR 1): an alias of a nested derived table or of a
+   * sibling set-operation branch can no longer claim the reference and hide the
+   * mismatch behind a matching width.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void rejectsUnnestArgumentsInvisibleToNestedScopes(boolean predicate, boolean projection) throws Exception {
+    writeNestedArrayFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        for (String sql : List.of(
+            "SELECT id FROM b x WHERE (1, 1) IN ((1, 1),"
+                + " (SELECT r.* FROM (SELECT id FROM a x) d, UNNEST(x.recs) AS r))",
+            "SELECT id FROM b x WHERE (1, 1) IN ((1, 1),"
+                + " (SELECT r.* FROM UNNEST(x.recs) AS r UNION ALL SELECT 1 FROM a x))")) {
+          var error = assertThrows(SQLException.class, () -> rows(connection, sql, prepared), sql);
+          assertEquals("42000", error.getSQLState(), sql);
+        }
+      }
+    }
+  }
+
+  /**
+   * Keeps the degree check for an unqualified correlated UNNEST argument: the
+   * candidate's own UNNEST source, whose output cannot feed its own argument, is
+   * not an unknown source, so the reference falls back to the outer query and its
+   * width-2 row array mismatches the degree-3 predicand (8.4 SR 2).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void checksUnqualifiedCorrelatedUnnestArguments(boolean predicate, boolean projection) throws Exception {
+    writeNestedArrayFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    String sql = "SELECT id FROM a WHERE (1, 1, 1) IN ((1, 1, 1), (SELECT * FROM UNNEST(recs) AS r))";
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        var error = assertThrows(SQLException.class, () -> rows(connection, sql, prepared), sql);
+        assertEquals("42000", error.getSQLState(), sql);
+        assertTrue(error.getMessage().contains("Row predicate degree mismatch: 3 versus 2"), error.getMessage());
+      }
+    }
+  }
+
+  /**
    * Keeps candidates whose degree prepare-time validation resolved lazy, so a
    * wildcard over a CTE or a physical table is neither re-executed per row nor
    * turned into the 21000 cardinality failure its multirow result would raise:
