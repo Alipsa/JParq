@@ -8,6 +8,7 @@ import java.sql.ResultSetMetaData;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.sf.jsqlparser.statement.select.Select;
 import org.apache.avro.LogicalTypes;
@@ -130,7 +131,7 @@ class SubqueryCorrelationCachingTest {
     Schema integer = Schema.create(Schema.Type.INT);
     var prepares = new AtomicInteger();
     var lookups = new AtomicInteger();
-    var executor = new SubqueryExecutor(mock(JParqConnection.class), sql -> {
+    try (var executor = new SubqueryExecutor(mock(JParqConnection.class), sql -> {
       prepares.incrementAndGet();
       var meta = mock(ResultSetMetaData.class);
       when(meta.getColumnCount()).thenReturn(2);
@@ -148,16 +149,18 @@ class SubqueryCorrelationCachingTest {
         return List.of(integer, integer);
       });
       return statement;
-    }, table -> java.util.Set.of("id"));
-    var evaluator = new ExpressionEvaluator(schema, executor, List.of("big", "b"), Map.of(), Map.of());
-    var where = SqlParser.parseSelect("SELECT id FROM big b WHERE (b.id, b.id) IN (SELECT id, id FROM small)").where();
-    for (int id = 0; id < 3; id++) {
-      var row = new GenericData.Record(schema);
-      row.put("id", id);
-      assertEquals(id == 1, evaluator.eval(where, row));
+    }, table -> Set.of("id"))) {
+      var evaluator = new ExpressionEvaluator(schema, executor, List.of("big", "b"), Map.of(), Map.of());
+      var where = SqlParser.parseSelect("SELECT id FROM big b WHERE (b.id, b.id) IN (SELECT id, id FROM small)")
+          .where();
+      for (int id = 0; id < 3; id++) {
+        var row = new GenericData.Record(schema);
+        row.put("id", id);
+        assertEquals(id == 1, evaluator.eval(where, row));
+      }
+      assertEquals(1, prepares.get());
+      assertEquals(1, lookups.get());
     }
-    assertEquals(1, prepares.get());
-    assertEquals(1, lookups.get());
   }
 
   /**

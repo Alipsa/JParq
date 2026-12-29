@@ -446,6 +446,21 @@ public final class SubqueryDegreeValidation {
   }
 
   /**
+   * Resolves a subquery's declared degree without source-schema knowledge. A
+   * wildcard over a table stays unresolved here even when prepare-time validation
+   * with a source schema resolves it, so a null result marks at least every
+   * degree that validation could not resolve; callers may treat null as "keep the
+   * runtime degree check".
+   *
+   * @param select
+   *          subquery whose degree is needed
+   * @return output degree, or null when schema or execution knowledge is required
+   */
+  static Integer staticDegree(Select select) {
+    return degree(select, table -> null, Map.of());
+  }
+
+  /**
    * Counts wildcard input positions across joins, honoring USING coalescence.
    *
    * @param first

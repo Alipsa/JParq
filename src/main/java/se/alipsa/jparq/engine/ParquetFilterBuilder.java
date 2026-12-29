@@ -33,6 +33,7 @@ import net.sf.jsqlparser.expression.operators.relational.MinorThanEquals;
 import net.sf.jsqlparser.expression.operators.relational.NotEqualsTo;
 import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
 import net.sf.jsqlparser.schema.Column;
+import net.sf.jsqlparser.statement.select.Select;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
@@ -990,6 +991,14 @@ public final class ParquetFilterBuilder {
         && list.size() <= MAX_PUSHED_IN_VALUES) {
       // A NULL list member must keep the entire IN in Java.
       if (list.stream().anyMatch(value -> isLiteral(value) && LiteralConverter.toLiteral(value) == null)) {
+        return negative ? new NotExpression(exp) : exp;
+      }
+      // A subquery member is a row candidate for the Java evaluation, not a
+      // scalar term: rewriting it into a per-row conjunct would enforce the
+      // scalar cardinality and degree rules the IN semantics does not have,
+      // diverging from the residual filter when an earlier candidate decides
+      // the comparison (issue 713).
+      if (list.stream().anyMatch(value -> unwrap(value) instanceof Select)) {
         return negative ? new NotExpression(exp) : exp;
       }
       boolean inverse = negative != in.isNot();

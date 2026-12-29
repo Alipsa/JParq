@@ -169,18 +169,15 @@ class RowPredicateTest {
           assertEquals("21000", error.getSQLState(), sql);
         }
       }
-      if (!predicate) {
-        // Without predicate pushdown the residual filter evaluates the
-        // predicate through RowPredicates: the constant predicand makes the
-        // first candidate decide every row, so the later multirow row
-        // subquery is skipped and its 21000 cardinality failure never
-        // executes. With pushdown, the list normalization rewrites NOT IN
-        // into a conjunction of <> comparisons whose subquery conjunct is
-        // evaluated for every row.
-        for (boolean prepared : List.of(false, true)) {
-          assertEquals(List.of(),
-              rows(connection, "SELECT n FROM o WHERE (1, 1) NOT IN ((1, 1), (SELECT n, n FROM o))", prepared));
-        }
+      for (boolean prepared : List.of(false, true)) {
+        // The constant predicand makes the first candidate decide every row,
+        // so the later multirow row subquery is skipped and its 21000
+        // cardinality failure never executes - 6.3.3.3 allows that. The
+        // normalization keeps a subquery list member in Java instead of
+        // rewriting it into a per-row conjunct, so the outcome is identical
+        // with and without pushdown (issue 713).
+        assertEquals(List.of(),
+            rows(connection, "SELECT n FROM o WHERE (1, 1) NOT IN ((1, 1), (SELECT n, n FROM o))", prepared));
       }
       for (boolean prepared : List.of(false, true)) {
         for (String condition : List.of("(n, 1) NOT IN 8", "(n, n) IN 8")) {
@@ -192,6 +189,39 @@ class RowPredicateTest {
           assertEquals("42000", error.getSQLState(), sql);
         }
       }
+    }
+  }
+
+  /**
+   * Rejects a degree mismatch behind a decisive candidate in every evaluation
+   * context: 8.4 SR 2 turns the in value list into a VALUES rows test and 7.3 SR
+   * 1 requires equal degrees, so the evaluation-order freedom of 6.3.3.3 does not
+   * excuse a candidate whose degree only execution reveals.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void rejectsUnresolvableDegreeInEveryContext(boolean predicate, boolean projection) throws Exception {
+    writeIntegerFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (String condition : List.of("(1, 1) IN ((1, 1), (SELECT * FROM UNNEST(ARRAY[1]) AS u))",
+          "(1, 1) NOT IN ((1, 1), (SELECT * FROM UNNEST(ARRAY[1]) AS u))")) {
+        String sql = "SELECT n FROM o WHERE " + condition;
+        var error = assertThrows(SQLException.class, () -> rows(connection, sql, true), sql);
+        assertEquals("42000", error.getSQLState(), sql);
+      }
+      String grouped = "SELECT n FROM o GROUP BY n HAVING (1, 1) IN ((1, 1), (SELECT * FROM UNNEST(ARRAY[1]) AS u))";
+      var error = assertThrows(SQLException.class, () -> rows(connection, grouped, true), grouped);
+      assertEquals("42000", error.getSQLState(), grouped);
     }
   }
 
@@ -426,7 +456,7 @@ class RowPredicateTest {
 
   /**
    * Pulls candidates only until the comparison is decisive, so a later list
-   * candidate whose evaluation would fail is never evaluated, while a
+   * candidate whose degree preparation resolved is never evaluated, while a
    * non-decisive membership still examines every candidate.
    *
    * @throws Exception
@@ -435,7 +465,8 @@ class RowPredicateTest {
   @Test
   void skipsCandidatesAfterDecisiveResult() throws Exception {
     // The first candidate decides both polarities, so the later row subquery
-    // is never evaluated.
+    // - whose degree is statically resolvable and was validated during
+    // preparation - is never evaluated.
     assertEquals(Boolean.TRUE,
         evaluateLiterals(JSqlParserSupport.parseExpression("(1, 2) IN ((1, 2), (SELECT 3, 4))")));
     assertEquals(Boolean.FALSE,
@@ -462,6 +493,25 @@ class RowPredicateTest {
     assertEquals(Boolean.FALSE, RowPredicates.evaluate(JSqlParserSupport.parseExpression("ROW(2) = ANY (ARRAY[3, 4])"),
         arrayFields(List.of(3, 4)), failing, counting));
     assertEquals(2, comparisons.get());
+  }
+
+  /**
+   * Materializes a candidate whose degree preparation cannot resolve even though
+   * an earlier candidate decides, because a degree mismatch breaks 8.4 SR 2 with
+   * 7.3 SR 1 and the evaluation-order freedom of 6.3.3.3 does not excuse it.
+   *
+   * @throws Exception
+   *           if a test predicate cannot be parsed
+   */
+  @Test
+  void checksDegreeOfCandidatePreparationCannotResolve() throws Exception {
+    var unnest = new SubqueryExecutor.SubqueryResult(List.of("u"), List.of(List.of(1)));
+    var predicate = JSqlParserSupport.parseExpression("(1, 2) IN ((1, 2), (SELECT * FROM UNNEST(ARRAY[1]) AS u))");
+    var error = assertThrows(IllegalArgumentException.class,
+        () -> RowPredicates.evaluate(predicate,
+            field -> new TemporalOperands.Operand(Integer.parseInt(field.toString()), null), select -> unnest,
+            SqlComparisons::compareOrUnknown));
+    assertEquals("42000", SqlExceptions.findSqlStateFailure(error).getSQLState());
   }
 
   /**

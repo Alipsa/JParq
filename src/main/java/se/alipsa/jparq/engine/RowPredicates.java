@@ -2,8 +2,10 @@ package se.alipsa.jparq.engine;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import net.sf.jsqlparser.expression.AnyComparisonExpression;
@@ -110,7 +112,8 @@ public final class RowPredicates {
         result = evaluator.quantify(left, evaluator.table(select, left.size()).iterator(), "=", false, false);
       } else if (in.getRightExpression() instanceof ExpressionList<?> list) {
         // Candidates are pulled on demand, so a decisive comparison skips the
-        // remaining list entries and their subqueries.
+        // remaining entries whose degree preparation resolved; see
+        // listCandidates for the candidates that stay materialized.
         result = evaluator.quantify(left, evaluator.listCandidates(left.size(), list), "=", false, false);
       } else {
         // 8.4 <in predicate value> admits only a table subquery or a
@@ -271,9 +274,12 @@ public final class RowPredicates {
 
     /**
      * Evaluates parenthesized in value list candidates one at a time, so a decisive
-     * comparison never evaluates the remaining candidates. Statically visible
-     * degrees were rejected during preparation; the runtime check guards candidates
-     * whose degree is known only once evaluated.
+     * comparison never evaluates the remaining candidates. A degree mismatch breaks
+     * 8.4 SR 2 with 7.3 SR 1, which the evaluation-order freedom of 6.3.3.3 does
+     * not excuse, so a candidate whose degree preparation could not resolve is
+     * materialized up front and its runtime degree check fires even when an earlier
+     * candidate decides. Candidates with a statically resolved degree were
+     * validated during preparation and stay lazy.
      *
      * @param degree
      *          predicand degree
@@ -282,6 +288,15 @@ public final class RowPredicates {
      * @return iterator materializing each candidate on demand
      */
     private Iterator<List<Operand>> listCandidates(int degree, ExpressionList<?> list) {
+      Map<Expression, List<Operand>> materialized = new IdentityHashMap<>();
+      for (Expression candidate : list) {
+        if (ExpressionEvaluator.unwrapParenthesis(candidate) instanceof Select select
+            && SubqueryDegreeValidation.staticDegree(select) == null) {
+          List<Operand> row = row(candidate);
+          requireDegree(degree, row.size());
+          materialized.put(candidate, row);
+        }
+      }
       Iterator<? extends Expression> expressions = list.iterator();
       return new Iterator<>() {
         /** {@inheritDoc} */
@@ -293,8 +308,12 @@ public final class RowPredicates {
         /** {@inheritDoc} */
         @Override
         public List<Operand> next() {
-          List<Operand> row = row(expressions.next());
-          requireDegree(degree, row.size());
+          Expression candidate = expressions.next();
+          List<Operand> row = materialized.get(candidate);
+          if (row == null) {
+            row = row(candidate);
+            requireDegree(degree, row.size());
+          }
           return row;
         }
       };
