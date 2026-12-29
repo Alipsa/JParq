@@ -3607,7 +3607,8 @@ public final class AggregateFunctions {
       if (RowPredicates.handles(expr)) {
         return RowPredicates.evaluate(expr, this::predicateOperand, this::evaluateSubquery,
             SqlComparisons::compareOrUnknown,
-            select -> subqueryExecutor == null ? null : subqueryExecutor.declaredDegree(select));
+            select -> subqueryExecutor == null ? null : subqueryExecutor.declaredDegree(select),
+            select -> subqueryExecutor == null ? null : subqueryExecutor.declaredColumnCount(select));
       }
       if (expr instanceof IsNullExpression isNull) {
         Object operand = value(isNull.getLeftExpression());

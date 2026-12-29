@@ -272,6 +272,24 @@ public final class UnnestTableBuilder {
   }
 
   /**
+   * Counts the columns an UNNEST exposes for an element schema: a struct element
+   * flattens to its fields, any other element is one column, and WITH ORDINALITY
+   * adds the position column. This is the width {@link #buildSchema} constructs,
+   * so a caller can count columns without building the schema or evaluating the
+   * array expression.
+   *
+   * @param elementSchema
+   *          schema of a single array element
+   * @param withOrdinality
+   *          whether WITH ORDINALITY adds a position column
+   * @return the number of UNNEST output columns
+   */
+  public static int outputWidth(Schema elementSchema, boolean withOrdinality) {
+    return (elementSchema.getType() == Schema.Type.RECORD ? elementSchema.getFields().size() : 1)
+        + (withOrdinality ? 1 : 0);
+  }
+
+  /**
    * Convert an iterable set of UNNEST elements into Avro {@link GenericRecord}
    * rows using the supplied alias plan.
    *

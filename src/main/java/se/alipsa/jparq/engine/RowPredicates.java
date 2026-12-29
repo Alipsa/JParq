@@ -92,6 +92,10 @@ public final class RowPredicates {
    *          resolves a value-list candidate subquery's degree with the
    *          prepare-time source lookup, returning null for a candidate that
    *          preparation could not resolve
+   * @param columnCounts
+   *          reads a value-list candidate subquery's declared column count from
+   *          its metadata without running it, returning null for a candidate
+   *          whose count only execution reveals
    * @return SQL truth value, including null for UNKNOWN
    * @throws IllegalArgumentException
    *           for unequal degrees, row cardinality violations, or an IN right
@@ -100,8 +104,8 @@ public final class RowPredicates {
    */
   public static Boolean evaluate(Expression expression, Function<Expression, Operand> scalars,
       Function<Select, SubqueryExecutor.SubqueryResult> subqueries, BiFunction<Operand, Operand, Integer> compare,
-      Function<Select, Integer> resolvedDegrees) {
-    var evaluator = new Evaluator(scalars, subqueries, compare, resolvedDegrees);
+      Function<Select, Integer> resolvedDegrees, Function<Select, Integer> columnCounts) {
+    var evaluator = new Evaluator(scalars, subqueries, compare, resolvedDegrees, columnCounts);
     if (expression instanceof IsNullExpression isNull) {
       // 8.8 GR 2b: mixed NULL/non-NULL rows satisfy neither null predicate.
       return evaluator.row(isNull.getLeftExpression()).stream()
@@ -219,10 +223,14 @@ public final class RowPredicates {
    *          resolves a value-list candidate subquery's degree with the
    *          prepare-time source lookup; null marks a candidate that preparation
    *          could not resolve
+   * @param columnCounts
+   *          reads a value-list candidate subquery's declared column count from
+   *          its metadata without running it; null marks a candidate whose count
+   *          only execution reveals
    */
   private record Evaluator(Function<Expression, Operand> scalars,
       Function<Select, SubqueryExecutor.SubqueryResult> subqueries, BiFunction<Operand, Operand, Integer> fields,
-      Function<Select, Integer> resolvedDegrees) {
+      Function<Select, Integer> resolvedDegrees, Function<Select, Integer> columnCounts) {
     /**
      * Resolves one row, enforcing row-subquery cardinality (7.15 GR 2).
      *
@@ -323,25 +331,23 @@ public final class RowPredicates {
 
     /**
      * Checks the degree of a candidate whose preparation could not resolve it,
-     * comparing the declared column count before any cardinality rule so the degree
-     * error (42000) wins over the row-count error (21000). A candidate that cannot
-     * execute keeps its prepare-time behavior: skipping it stays allowed under
-     * 6.3.3.3, and the pull path surfaces its execution error only if the
-     * comparison reaches it.
+     * comparing the column count its metadata declares before any cardinality rule,
+     * so the degree error (42000) wins over the row-count error (21000) and over an
+     * execution failure: reading the count never runs the candidate. A candidate
+     * whose width only execution reveals keeps its prepare-time behavior: skipping
+     * it stays allowed under 6.3.3.3, and the pull path surfaces its execution
+     * error only if the comparison reaches it.
      *
      * @param degree
      *          predicand degree
      * @param select
-     *          subquery candidate whose degree only execution reveals
+     *          subquery candidate whose declared column count the metadata supplies
      */
     private void checkUnresolvedDegree(int degree, Select select) {
-      SubqueryExecutor.SubqueryResult result;
-      try {
-        result = subqueries.apply(select);
-      } catch (RuntimeException executionFailure) {
-        return;
+      Integer columns = columnCounts.apply(select);
+      if (columns != null) {
+        requireDegree(degree, columns);
       }
-      requireDegree(degree, result.columnLabels().size());
     }
 
     /**

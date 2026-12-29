@@ -2960,7 +2960,15 @@ public final class SqlParser {
     }
   }
 
-  private static List<String> extractAliasColumns(Alias alias) {
+  /**
+   * Extracts the column names of a table alias list, preserving order and
+   * dropping blank entries.
+   *
+   * @param alias
+   *          table alias whose column names are needed, or null
+   * @return column alias names, empty when the alias lists none
+   */
+  static List<String> extractAliasColumns(Alias alias) {
     if (alias == null || alias.getAliasColumns() == null || alias.getAliasColumns().isEmpty()) {
       return List.of();
     }

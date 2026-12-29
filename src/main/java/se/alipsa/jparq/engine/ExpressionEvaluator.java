@@ -210,7 +210,8 @@ public final class ExpressionEvaluator {
       }, select -> executeCorrelatedSubquery(select, rec),
           (left, right) -> compare(new Operand(left.value(), left.declaration()),
               new Operand(right.value(), right.declaration())),
-          select -> subqueryExecutor == null ? null : subqueryExecutor.declaredDegree(select));
+          select -> subqueryExecutor == null ? null : subqueryExecutor.declaredDegree(select),
+          select -> subqueryExecutor == null ? null : subqueryExecutor.declaredColumnCount(select));
     }
 
     // Null checks, LIKE, BETWEEN, IN
