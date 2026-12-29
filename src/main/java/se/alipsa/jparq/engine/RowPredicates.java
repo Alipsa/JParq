@@ -89,7 +89,9 @@ public final class RowPredicates {
    *          compares individual fields, returning null for UNKNOWN
    * @return SQL truth value, including null for UNKNOWN
    * @throws IllegalArgumentException
-   *           for unequal degrees or row cardinality violations
+   *           for unequal degrees, row cardinality violations, or an IN right
+   *           operand that is neither a table subquery nor a parenthesized value
+   *           list
    */
   public static Boolean evaluate(Expression expression, Function<Expression, Operand> scalars,
       Function<Select, SubqueryExecutor.SubqueryResult> subqueries, BiFunction<Operand, Operand, Integer> compare) {
@@ -111,6 +113,12 @@ public final class RowPredicates {
           requireDegree(left.size(), row.size());
           candidates.add(row);
         }
+      } else {
+        // 8.4 <in predicate value> admits only a table subquery or a
+        // parenthesized in value list; a bare operand is a syntax error
+        // (issue 769), not an empty candidate set.
+        throw SqlExceptions.syntaxFailure("IN right operand must be a table subquery or a parenthesized value list: "
+            + SqlExceptions.describe(in.getRightExpression()));
       }
       Boolean result = evaluator.quantify(left, candidates, "=", false, false);
       return in.isNot() ? SqlTruth.not(result) : result;
@@ -345,7 +353,8 @@ public final class RowPredicates {
     }
 
     /**
-     * Reduces comparisons with SQL ANY/ALL truth identities (8.9 GR 2).
+     * Reduces comparisons with SQL ANY/ALL truth identities (8.9 GR 2), evaluating
+     * candidates only until the result is decisive.
      *
      * @param row
      *          predicand
@@ -365,6 +374,9 @@ public final class RowPredicates {
       for (List<Operand> candidate : candidates) {
         Boolean comparison = reversed ? compare(candidate, row, operator) : compare(row, candidate, operator);
         result = all ? SqlTruth.and(result, comparison) : SqlTruth.or(result, comparison);
+        if (all ? Boolean.FALSE.equals(result) : Boolean.TRUE.equals(result)) {
+          break;
+        }
       }
       return result;
     }

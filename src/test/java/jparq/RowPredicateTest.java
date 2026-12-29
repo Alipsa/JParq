@@ -122,7 +122,8 @@ class RowPredicateTest {
   }
 
   /**
-   * Checks degrees before filtering and cardinality when a row subquery executes.
+   * Checks degrees and IN right-operand shapes before filtering, and cardinality
+   * when a row subquery executes.
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -163,6 +164,34 @@ class RowPredicateTest {
           assertEquals("21000", error.getSQLState(), sql);
         }
       }
+      for (boolean prepared : List.of(false, true)) {
+        for (String condition : List.of("(n, 1) NOT IN 8", "(n, n) IN 8")) {
+          // 8.4 admits only a table subquery or a parenthesized value list
+          // after IN; a bare operand is a syntax error (issue 769), not an
+          // empty candidate set that silently matches or excludes every row.
+          String sql = "SELECT n FROM o WHERE " + condition;
+          var error = assertThrows(SQLException.class, () -> rows(connection, sql, prepared), sql);
+          assertEquals("42000", error.getSQLState(), sql);
+        }
+      }
+    }
+  }
+
+  /**
+   * Names a row-versus-scalar degree mismatch with the row degree wording; the
+   * scalar one-column wording stays with subqueries that return extra columns.
+   *
+   * @throws Exception
+   *           if fixture creation or preparing fails
+   */
+  @Test
+  void reportsUniformDegreeMismatchMessage() throws Exception {
+    writeIntegerFixture(directory);
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      var error = assertThrows(SQLSyntaxErrorException.class,
+          () -> connection.prepareStatement("SELECT n FROM o WHERE (n, 99) IN (SELECT n FROM o)"));
+      assertEquals("42000", error.getSQLState());
+      assertTrue(error.getMessage().contains("Row predicate degree mismatch: 2 versus 1"), error.getMessage());
     }
   }
 
@@ -244,6 +273,19 @@ class RowPredicateTest {
             assertEquals(Types.BOOLEAN, resultSet.getMetaData().getColumnType(1), sql);
             assertEquals(Boolean.class.getName(), resultSet.getMetaData().getColumnClassName(1), sql);
           }
+        }
+        // Column-based row predicates resolve outer columns and keep their
+        // values through materialized contexts too. The bare projection is
+        // false for every row, including NULL: one unequal field decides the
+        // row comparison (8.2 GR 1b(i)). The fixture's duplicate 1s make n = 3
+        // the unique single-row filter for the materialized contexts.
+        assertEquals(List.of(List.of(false), List.of(false), List.of(false), List.of(false), List.of(false)),
+            rows(connection, "SELECT (n, 99) IN ((1, 1)) FROM o ORDER BY n", prepared));
+        for (String sql : List.of("SELECT v FROM (SELECT (n, 3) IN ((3, 3)) AS v FROM o WHERE n = 3) t",
+            "WITH t AS (SELECT (n, 3) IN ((3, 3)) AS v FROM o WHERE n = 3) SELECT v FROM t",
+            "SELECT t.v FROM (VALUES (3)) s(n),"
+                + " LATERAL (SELECT (s.n, 3) IN ((3, 3)) AS v FROM (VALUES (1)) z(one)) t")) {
+          assertEquals(List.of(List.of(true)), rows(connection, sql, prepared), sql);
         }
         assertEquals(List.of(Arrays.asList((Object) null)),
             rows(connection, "SELECT MAX(" + expression + ") FROM o WHERE FALSE", prepared));

@@ -131,6 +131,10 @@ public final class SubqueryDegreeValidation {
             requireMatchingDegrees(left, candidate, columns, ctes);
             predicand(candidate, context);
           }
+        } else if (right != null) {
+          // Issue 769 rejects a bare right operand with 42000; until that
+          // lands, keep visiting it so nested subqueries are still validated.
+          right.accept(this, context);
         }
         predicand(left, context);
         return null;
@@ -358,7 +362,11 @@ public final class SubqueryDegreeValidation {
     Integer expected = operandDegree(left, columns, ctes);
     Integer actual = operandDegree(right, columns, ctes);
     if (expected != null && actual != null && !expected.equals(actual)) {
-      if (expected == 1 || actual == 1) {
+      Expression multiColumn = ExpressionEvaluator.unwrapParenthesis(expected > actual ? left : right);
+      boolean subqueryOperand = multiColumn instanceof Select || multiColumn instanceof AnyComparisonExpression;
+      if ((expected == 1 || actual == 1) && subqueryOperand) {
+        // A subquery returns several columns opposite a degree-one operand;
+        // name the one-column rule instead of the generic row degree wording.
         throw SqlExceptions.syntaxFailure("Subquery or row predicand must return exactly one column when compared "
             + "with a scalar: " + SqlExceptions.describe(left) + " versus " + SqlExceptions.describe(right));
       }

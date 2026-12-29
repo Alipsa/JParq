@@ -6,6 +6,7 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -38,6 +39,7 @@ public final class SubqueryExecutor implements AutoCloseable {
   private final Map<String, PreparedStatement> preparedStatements = new LinkedHashMap<>();
   private final Map<String, ProjectionDeclaration> declarations;
   private final Map<String, Optional<Schema>> temporalDeclarations = new LinkedHashMap<>();
+  private final Map<String, List<Schema>> projectionFieldSchemas = new LinkedHashMap<>();
   private final Map<Select, Optional<Schema>> projectionNodes;
   private final Map<Select, Optional<Schema>> projectionResultNodes;
   private final Map<Select, Optional<NumericType>> projectionNumericNodes;
@@ -636,7 +638,7 @@ public final class SubqueryExecutor implements AutoCloseable {
         if (existenceOnly) {
           return new SubqueryResult(List.of(), rs.next() ? List.of(List.of()) : List.of());
         }
-        return consume(rs, projectionSchema(sql, prepared), prepared);
+        return consume(sql, rs, projectionSchema(sql, prepared), prepared);
       }
     } catch (SQLException | RuntimeException e) {
       // The description may be rewritten SQL carrying private correlated
@@ -648,6 +650,8 @@ public final class SubqueryExecutor implements AutoCloseable {
   /**
    * Captures a per-call result without retaining a live reader.
    *
+   * @param sql
+   *          stable executable query shape used to cache field declarations
    * @param rs
    *          nested result owned by the caller
    * @param projectionSchema
@@ -658,7 +662,7 @@ public final class SubqueryExecutor implements AutoCloseable {
    * @throws SQLException
    *           if metadata or iteration fails
    */
-  private SubqueryResult consume(ResultSet rs, Schema projectionSchema, PreparedStatement prepared)
+  private SubqueryResult consume(String sql, ResultSet rs, Schema projectionSchema, PreparedStatement prepared)
       throws SQLException {
     ResultSetMetaData meta = rs.getMetaData();
     int columnCount = meta.getColumnCount();
@@ -679,11 +683,13 @@ public final class SubqueryExecutor implements AutoCloseable {
       }
       rows.add(row);
     }
-    List<Schema> fieldSchemas = List.of();
-    if (columnCount > 1 && prepared instanceof JParqPreparedStatement nested) {
+    List<Schema> fieldSchemas = projectionFieldSchemas.get(sql);
+    if (fieldSchemas == null && columnCount > 1 && prepared instanceof ProjectionSchemaProvider nested) {
       fieldSchemas = nested.declaredProjectionSchemas();
+      projectionFieldSchemas.put(sql, fieldSchemas);
     }
-    return new SubqueryResult(List.copyOf(columnLabels), List.copyOf(rows), projectionSchema, fieldSchemas);
+    return new SubqueryResult(List.copyOf(columnLabels), List.copyOf(rows), projectionSchema,
+        fieldSchemas == null ? List.of() : fieldSchemas);
   }
 
   /**
@@ -715,6 +721,7 @@ public final class SubqueryExecutor implements AutoCloseable {
       projectionShapes.clear();
     }
     temporalDeclarations.clear();
+    projectionFieldSchemas.clear();
     cache.clear();
     existenceCache.clear();
     if (failure != null) {
@@ -1397,12 +1404,14 @@ public final class SubqueryExecutor implements AutoCloseable {
      * @param projectionSchema
      *          first projection declaration, possibly null
      * @param fieldSchemas
-     *          optional row field declarations, including unknown null entries
+     *          row field declarations in projection order, never null; entries may
+     *          be null when a declaration is unknown
      */
     public SubqueryResult {
       Objects.requireNonNull(columnLabels, "columnLabels");
       Objects.requireNonNull(rows, "rows");
-      fieldSchemas = java.util.Collections.unmodifiableList(new ArrayList<>(fieldSchemas));
+      Objects.requireNonNull(fieldSchemas, "fieldSchemas");
+      fieldSchemas = Collections.unmodifiableList(new ArrayList<>(fieldSchemas));
     }
 
     /**

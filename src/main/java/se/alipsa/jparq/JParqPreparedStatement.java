@@ -109,6 +109,7 @@ import se.alipsa.jparq.engine.ParquetFilterBuilder;
 import se.alipsa.jparq.engine.ParquetTable;
 import se.alipsa.jparq.engine.PredicateColumnRenamer;
 import se.alipsa.jparq.engine.ProjectionFields;
+import se.alipsa.jparq.engine.ProjectionSchemaProvider;
 import se.alipsa.jparq.engine.QueryCancellation;
 import se.alipsa.jparq.engine.RecordReader;
 import se.alipsa.jparq.engine.RelationalKeys;
@@ -190,7 +191,7 @@ import se.alipsa.jparq.meta.InformationSchemaTables;
     "checkstyle:AbbreviationAsWordInName", "checkstyle:OverloadMethodsDeclarationOrder",
     "PMD.AvoidCatchingGenericException"
 })
-public class JParqPreparedStatement implements PreparedStatement {
+public class JParqPreparedStatement implements PreparedStatement, ProjectionSchemaProvider {
   private static final Logger LOG = LoggerFactory.getLogger(JParqPreparedStatement.class);
   private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ISO_LOCAL_DATE;
   private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ISO_LOCAL_TIME;
@@ -999,7 +1000,9 @@ public class JParqPreparedStatement implements PreparedStatement {
 
   /**
    * Resolves every projection column's interval or datetime declaration without
-   * reading rows, preparing each set operation branch only once.
+   * reading rows, preparing each set operation branch only once. Exposed to the
+   * engine through {@link ProjectionSchemaProvider} for subquery execution; not
+   * part of the JDBC API.
    *
    * @return declared schemas in projection order, empty when the statement has no
    *         resolvable select list

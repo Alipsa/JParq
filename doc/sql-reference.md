@@ -543,8 +543,9 @@ SELECT a FROM employees e(a, b, c);                                 -- Parquet t
 - Single-value `IN`/`NOT IN` and `ANY`/`SOME`/`ALL` subqueries require exactly one column, even for empty results.
   Extra columns raise `SQLSyntaxErrorException` with SQLState `42000` in `WHERE` and `HAVING`.
 - Column counts are validated during planning, before predicate pushdown or empty grouping can skip evaluation.
-- Row-value `IN`/`NOT IN` and `ANY`/`SOME`/`ALL` compare every corresponding field. The row degree must match
-  each list candidate, the subquery's declared column count, or an array operand's element degree, including
+- Row-value `IN`/`NOT IN` and `ANY`/`SOME`/`ALL` compare every corresponding field. The right operand of `IN` must
+  be a table subquery or a parenthesized value list; any other operand raises `42000` (8.4). The row degree must
+  match each list candidate, the subquery's declared column count, or an array operand's element degree, including
   empty results; mismatches raise `42000`. A degree-one row quantifies over an `ANY`/`SOME`/`ALL` array operand
   like a scalar, and a NULL array yields UNKNOWN. Equality is false if any field is unequal, true if all fields
   are equal, and otherwise UNKNOWN. Ordering is lexicographic. ANY over an empty table or array is false and ALL
