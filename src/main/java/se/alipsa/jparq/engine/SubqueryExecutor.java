@@ -265,27 +265,32 @@ public final class SubqueryExecutor implements AutoCloseable {
    * Reads and caches a row-predicate value-list candidate's declared column count
    * without running it, so the degree check reports a mismatch even when the
    * candidate's execution fails. The count carries through the subquery - select
-   * lists, derived tables, joins, and set operations over UNNEST - with this
-   * executor's outer scope declaring the columns a correlated UNNEST argument
-   * needs. A candidate whose degree no static lookup can resolve (an unsupported
-   * NATURAL JOIN, an unknown source) keeps the pull path's behavior.
+   * lists, derived tables, joins, and set operations over UNNEST. A UNNEST array
+   * argument binds to the candidate's own FROM sources first, so a same-named
+   * outer column cannot misdeclare the width; only a reference the candidate's
+   * sources cannot bind consults this executor's outer scope. A candidate whose
+   * degree no static lookup can resolve (an unsupported NATURAL JOIN, an unknown
+   * source) keeps the pull path's behavior.
    *
    * @param select
    *          subquery whose column count is needed
    * @return declared column count, or null when only execution reveals it
    */
   public Integer declaredColumnCount(Select select) {
-    return declaredColumnCounts
-        .computeIfAbsent(select,
-            key -> Optional.ofNullable(SubqueryDegreeValidation.declaredDegree(key, tableColumns,
-                tableFunction -> SubqueryDegreeValidation.unnestWidth(tableFunction, this::outerColumnSchema))))
-        .orElse(null);
+    return declaredColumnCounts.computeIfAbsent(select, key -> {
+      CandidateScope scope = candidateScope(key);
+      return Optional.ofNullable(
+          SubqueryDegreeValidation.declaredDegree(key, tableColumns, tableFunction -> SubqueryDegreeValidation
+              .unnestWidth(tableFunction, column -> scopedColumnSchema(scope, column))));
+    }).orElse(null);
   }
 
   /**
    * Resolves one column reference against the executor's outer scope, the same
    * lookup the correlated binding frame uses, so a UNNEST array argument can
-   * resolve its element schema without executing.
+   * resolve its element schema without executing. Only a reference the subquery's
+   * own sources cannot bind reaches this lookup; a locally bound column resolves
+   * against its source instead.
    *
    * @param column
    *          column reference inside a UNNEST array argument
@@ -298,6 +303,241 @@ public final class SubqueryExecutor implements AutoCloseable {
     Table table = column.getTable();
     String qualifier = table == null || table.getName() == null ? null : Identifier.lookupKey(table.getName());
     return outerSchemas.apply(new CorrelatedSubqueryRewriter.QualifiedColumn(qualifier, column.getColumnName()));
+  }
+
+  /**
+   * Resolves one column of a UNNEST array argument against the candidate's own
+   * FROM sources before falling back to the outer scope. A reference whose
+   * qualifier matches one of the subquery's FROM inputs, or an unqualified
+   * reference one of those inputs could supply, binds locally and never consults
+   * the outer query, so a same-named outer column cannot misdeclare the width. A
+   * local reference whose declared schema is not statically known leaves the
+   * width unknown, keeping the candidate's degree check lazy.
+   *
+   * @param scope
+   *          the candidate subquery's FROM-source snapshot
+   * @param column
+   *          column reference inside a UNNEST array argument
+   * @return the referenced column's declared schema, or null when unknown
+   */
+  private Schema scopedColumnSchema(CandidateScope scope, Column column) {
+    String name = column.getColumnName();
+    if (name == null) {
+      return null;
+    }
+    Table table = column.getTable();
+    if (table != null && table.getName() != null) {
+      List<SourceInput> sources = scope.qualifiers().get(Identifier.lookupKey(table.getName()));
+      return sources == null ? outerColumnSchema(column) : sourceSchema(sources, name);
+    }
+    for (SourceInput source : scope.inputs()) {
+      Set<String> names = inputColumns(source.input(), source.scope()).orElse(null);
+      if (names != null && names.contains(Identifier.lookupKey(name))) {
+        return sourceSchema(List.of(source), name);
+      }
+    }
+    if (scope.unknownSource()) {
+      return null;
+    }
+    return outerColumnSchema(column);
+  }
+
+  /**
+   * Resolves one column against the single physical table a local reference binds
+   * to. A reference binding to no table, to several tables, or to a CTE whose
+   * output schema is not statically known here leaves the width unknown.
+   *
+   * @param sources
+   *          local inputs the reference could bind to
+   * @param name
+   *          referenced column name
+   * @return the column's declared schema, or null when unknown
+   */
+  private Schema sourceSchema(List<SourceInput> sources, String name) {
+    List<SourceInput> tables = sources.stream().filter(source -> source.input() instanceof Table).toList();
+    if (tables.size() != 1) {
+      return null;
+    }
+    SourceInput source = tables.getFirst();
+    Table table = (Table) source.input();
+    if (declaresCte(table, source.scope())) {
+      return null;
+    }
+    try {
+      var location = connection.resolveTable(table.getSchemaName(), table.getName());
+      Schema schema = ParquetTable.validate(location, HadoopConfigurations.create()).schema();
+      String field = MaterializedNames.lookupIndex(schema).get(Identifier.lookupKey(name));
+      if (field == null || field.isEmpty()) {
+        return null;
+      }
+      Schema.Field resolved = schema.getField(field);
+      return resolved == null ? null : resolved.schema();
+    } catch (SQLException exception) {
+      if (QueryCancellation.findCancellation(exception).isPresent()) {
+        throw new IllegalStateException("Canceled while resolving subquery column declarations", exception);
+      }
+      return null;
+    }
+  }
+
+  /**
+   * Checks whether a local table reference names a CTE declared by its query
+   * scope, whose output schema the static lookup does not resolve.
+   *
+   * @param table
+   *          local table reference
+   * @param scope
+   *          query scope declaring the reference
+   * @return true when the reference resolves to a CTE of that scope
+   */
+  private static boolean declaresCte(Table table, PlainSelect scope) {
+    if (scope == null || scope.getWithItemsList() == null) {
+      return false;
+    }
+    Map<Identifier, WithItem<?>> declarations = new LinkedHashMap<>();
+    for (var cte : scope.getWithItemsList()) {
+      declarations.put(Identifier.of(cte.getAliasName()), cte);
+    }
+    Identifier name = Identifier.of(table.getName());
+    return name != null && name.resolve(declarations) != null;
+  }
+
+  /**
+   * Snapshots the FROM sources of one row-predicate candidate, walking every
+   * query scope of its tree so a UNNEST array argument at any depth binds to the
+   * sources its own scope can see.
+   *
+   * @param select
+   *          candidate subquery whose sources are needed
+   * @return the candidate's FROM-source snapshot
+   */
+  private CandidateScope candidateScope(Select select) {
+    ScopeBuilder builder = new ScopeBuilder();
+    builder.walk(select);
+    return builder.build();
+  }
+
+  /**
+   * One FROM input of a row-predicate candidate together with the query scope
+   * declaring it.
+   *
+   * @param input
+   *          the FROM input
+   * @param scope
+   *          query scope declaring the input
+   */
+  private record SourceInput(FromItem input, PlainSelect scope) {
+  }
+
+  /**
+   * FROM-source snapshot of one row-predicate candidate: the inputs each local
+   * qualifier binds, every input of the candidate's query tree in declaration
+   * order, and whether any input's column names are unknown.
+   *
+   * @param qualifiers
+   *          local qualifier lookup keys mapped to their binding inputs
+   * @param inputs
+   *          all FROM inputs of the candidate's query tree, in declaration order
+   * @param unknownSource
+   *          whether any input's column names could not be resolved
+   */
+  private record CandidateScope(Map<String, List<SourceInput>> qualifiers, List<SourceInput> inputs,
+      boolean unknownSource) {
+  }
+
+  /**
+   * Accumulates a {@link CandidateScope} while walking a candidate's query tree,
+   * reusing the executor's per-input column-name resolution.
+   */
+  private final class ScopeBuilder {
+
+    private final Map<String, List<SourceInput>> qualifiers = new LinkedHashMap<>();
+    private final List<SourceInput> inputs = new ArrayList<>();
+    private boolean unknownSource;
+
+    /**
+     * Visits one query scope of the candidate tree.
+     *
+     * @param select
+     *          query scope to visit
+     */
+    private void walk(Select select) {
+      if (select instanceof ParenthesedSelect nested) {
+        walk(nested.getSelect());
+      } else if (select instanceof SetOperationList set) {
+        set.getSelects().forEach(this::walk);
+      } else if (select instanceof PlainSelect plain) {
+        input(plain.getFromItem(), plain);
+        if (plain.getJoins() != null) {
+          plain.getJoins().forEach(join -> input(join.getRightItem(), plain));
+        }
+        if (plain.getWithItemsList() != null) {
+          plain.getWithItemsList().forEach(cte -> walk(cte.getSelect()));
+        }
+      }
+    }
+
+    /**
+     * Records one FROM input, the qualifiers it binds, and its nested scopes.
+     *
+     * @param item
+     *          FROM input to record, possibly null
+     * @param scope
+     *          query scope declaring the input
+     */
+    private void input(FromItem item, PlainSelect scope) {
+      if (item == null) {
+        return;
+      }
+      SourceInput source = new SourceInput(item, scope);
+      inputs.add(source);
+      addQualifier(item, source);
+      if (inputColumns(item, scope).isEmpty()) {
+        unknownSource = true;
+      }
+      if (item instanceof ParenthesedSelect derived) {
+        walk(derived.getSelect());
+      } else if (item instanceof ParenthesedFromItem group) {
+        input(group.getFromItem(), scope);
+        if (group.getJoins() != null) {
+          group.getJoins().forEach(join -> input(join.getRightItem(), scope));
+        }
+      }
+    }
+
+    /**
+     * Records the qualifier names one FROM input binds; an unaliased table also
+     * binds its fully qualified name.
+     *
+     * @param item
+     *          FROM input whose qualifiers are recorded
+     * @param source
+     *          the input and its declaring scope
+     */
+    private void addQualifier(FromItem item, SourceInput source) {
+      String name = item.getAlias() != null
+          ? item.getAlias().getName()
+          : item instanceof Table table ? table.getName() : null;
+      String key = Identifier.lookupKey(name);
+      if (key != null) {
+        qualifiers.computeIfAbsent(key, ignored -> new ArrayList<>()).add(source);
+      }
+      if (item.getAlias() == null && item instanceof Table table) {
+        String full = Identifier.lookupKey(table.getFullyQualifiedName());
+        if (full != null && !full.equals(key)) {
+          qualifiers.computeIfAbsent(full, ignored -> new ArrayList<>()).add(source);
+        }
+      }
+    }
+
+    /**
+     * Builds the immutable snapshot.
+     *
+     * @return the accumulated FROM-source snapshot
+     */
+    private CandidateScope build() {
+      return new CandidateScope(qualifiers, inputs, unknownSource);
+    }
   }
 
   /**

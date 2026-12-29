@@ -3,6 +3,7 @@ package jparq;
 import static jparq.support.QueryTestSupport.rows;
 import static jparq.support.QueryTestSupport.writeEmptyIntegerFixture;
 import static jparq.support.QueryTestSupport.writeIntegerFixture;
+import static jparq.support.QueryTestSupport.writeNestedArrayFixture;
 import static jparq.support.QueryTestSupport.writePairFixture;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -294,6 +295,74 @@ class RowPredicateTest {
             "SELECT n FROM o WHERE (n, 1) IN ((0, 0), (SELECT *, 1 FROM UNNEST(ARRAY[2]) AS u"
                 + " UNION SELECT *, 1 FROM UNNEST(ARRAY[2]) AS w))")) {
           assertEquals(List.of(List.of(2)), rows(connection, sql, prepared), sql);
+        }
+      }
+    }
+  }
+
+  /**
+   * Accepts a row-predicate candidate whose UNNEST array argument binds to the
+   * subquery's own sources even though an outer source declares the same column
+   * name with a different width: the qualified and unqualified local bindings
+   * resolve the inner column's declared schema (8.4 SR 2), so the degree matches,
+   * the first candidate stays decisive, and the candidate that must run still
+   * decides the row.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void acceptsUnnestArgumentsBoundToOwnSources(boolean predicate, boolean projection) throws Exception {
+    writeNestedArrayFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        for (String sql : List.of(
+            "SELECT id FROM b x WHERE (1, 1) IN ((1, 1), (SELECT r.* FROM a x, UNNEST(x.recs) AS r))",
+            "SELECT id FROM b WHERE (1, 1) IN ((1, 1), (SELECT r.* FROM a, UNNEST(recs) AS r))",
+            "SELECT id FROM b x WHERE (1, 2) IN ((9, 9),"
+                + " (SELECT r.* FROM a x, UNNEST(x.recs) AS r WHERE x.id = 1))")) {
+          assertEquals(List.of(List.of(1), List.of(2)), rows(connection, sql, prepared), sql);
+        }
+      }
+    }
+  }
+
+  /**
+   * Rejects a row-predicate candidate whose UNNEST array argument binds to the
+   * subquery's own sources when the inner column's declared width mismatches (8.4
+   * SR 2, 7.3 SR 1): the local binding decides, so a same-named outer column with
+   * a matching width can no longer hide the mismatch, in the qualified and the
+   * unqualified form.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void rejectsUnnestArgumentsBoundToOwnSources(boolean predicate, boolean projection) throws Exception {
+    writeNestedArrayFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        for (String sql : List.of(
+            "SELECT id FROM a x WHERE (1, 1) IN ((1, 1), (SELECT r.* FROM b x, UNNEST(x.recs) AS r))",
+            "SELECT id FROM a WHERE (1, 1) IN ((1, 1), (SELECT r.* FROM b, UNNEST(recs) AS r))")) {
+          var error = assertThrows(SQLException.class, () -> rows(connection, sql, prepared), sql);
+          assertEquals("42000", error.getSQLState(), sql);
         }
       }
     }

@@ -489,8 +489,8 @@ public final class SubqueryDegreeValidation {
 
   /**
    * Resolves a subquery's declared degree with a custom UNNEST width resolver,
-   * for a runtime caller whose outer scope declares the columns a correlated
-   * UNNEST argument needs.
+   * for a runtime caller that resolves an UNNEST array argument against the
+   * candidate's own sources before falling back to its outer scope.
    *
    * @param select
    *          subquery whose degree is needed
@@ -516,12 +516,13 @@ public final class SubqueryDegreeValidation {
    *
    * @param tableFunction
    *          FROM item whose width is needed
-   * @param outerColumnSchema
-   *          resolver for columns outside the subquery, or a null-returning
-   *          resolver for a purely static count
+   * @param columnSchema
+   *          resolver for the columns the array argument references, covering
+   *          every scope the caller knows; a null-returning resolver keeps the
+   *          count purely static
    * @return UNNEST output width, or null when the width is not statically known
    */
-  static Integer unnestWidth(TableFunction tableFunction, Function<Column, Schema> outerColumnSchema) {
+  static Integer unnestWidth(TableFunction tableFunction, Function<Column, Schema> columnSchema) {
     net.sf.jsqlparser.expression.Function function = tableFunction.getFunction();
     if (function == null || function.getName() == null) {
       return null;
@@ -554,7 +555,7 @@ public final class SubqueryDegreeValidation {
         && "ORDINALITY".equalsIgnoreCase(tableFunction.getWithClause().trim());
     Schema arraySchema;
     try {
-      arraySchema = ArrayExpressionSchemas.resolve(expression, outerColumnSchema);
+      arraySchema = ArrayExpressionSchemas.resolve(expression, columnSchema);
     } catch (IllegalArgumentException incompatibleElements) {
       // Incompatible element declarations belong to the materializer's
       // diagnostic; keeping the width unknown leaves that error on the pull
