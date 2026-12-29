@@ -6,6 +6,7 @@ import static jparq.support.QueryTestSupport.writeIntegerFixture;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -142,7 +143,7 @@ class RowPredicateTest {
       for (String condition : List.of("(n, 99) IN (SELECT n FROM o)", "(n, 99) IN (SELECT n FROM e)",
           "(n, 99) = ANY (SELECT n FROM o)", "(n, 99) <> ALL (SELECT n FROM e)", "(n, n) IN ((1, 1), (2, 2, 3))",
           "(n, n) = (SELECT 1)", "(SELECT 1) < (n, n)", "(n, n) >= (1, 2, 3)", "(n, n) = (SELECT * FROM o)",
-          "(n, n) BETWEEN (SELECT 1) AND (SELECT 2, 2)")) {
+          "(n, n) BETWEEN (SELECT 1) AND (SELECT 2, 2)", "(1, 2) = ANY (ARRAY[1, 2])", "(1, 2) <> ALL (ARRAY[1, 2])")) {
         for (String source : List.of("o", "e")) {
           for (String guard : List.of("", "FALSE AND ", "TRUE OR ")) {
             String sql = "SELECT n FROM " + source + " WHERE " + guard + condition;
@@ -190,6 +191,8 @@ class RowPredicateTest {
             rows(connection, "SELECT n FROM o GROUP BY n HAVING (n, COUNT(*)) = (SELECT 2, 1)", prepared));
         assertEquals(List.of(List.of(5L)),
             rows(connection, "SELECT COUNT(*) FROM o HAVING (COUNT(*), 1) = ANY (SELECT 5, 1)", prepared));
+        assertEquals(List.of(List.of(5L)),
+            rows(connection, "SELECT COUNT(*) FROM o HAVING ROW(COUNT(*)) = ANY (ARRAY[5])", prepared));
         assertEquals(List.of(List.of(0L)),
             rows(connection, "SELECT COUNT(*) FROM o WHERE FALSE HAVING (COUNT(*), 1) IN ((0, 1))", prepared));
         assertEquals(List.of(List.of(1), List.of(1), List.of(2), List.of(3)),
@@ -286,6 +289,60 @@ class RowPredicateTest {
         }
       }
     }
+  }
+
+  /**
+   * Quantifies degree-one rows over array operands like scalar quantification
+   * (8.9).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void quantifiesRowsOverArrays(boolean predicate, boolean projection) throws Exception {
+    writeIntegerFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        for (String expression : List.of("ROW(1) = ANY (ARRAY[1, 2])", "ROW(1) = SOME (ARRAY[1, 2])",
+            "(SELECT 1) = ANY (ARRAY[1, 2])", "ROW(1) <> ANY (ARRAY[2, 3])", "ROW(1) = ALL (ARRAY[1, 1])",
+            "ROW(2) < ALL (ARRAY[3, 4])", "ANY (ARRAY[1, 2]) = ROW(1)", "ROW(1) = ALL (ARRAY[])")) {
+          assertEquals(List.of(List.of(true)), rows(connection, "SELECT " + expression, prepared), expression);
+        }
+        for (String expression : List.of("ROW(1) = ANY (ARRAY[2, 3])", "ROW(1) = ALL (ARRAY[1, 2])",
+            "ROW(1) <> ALL (ARRAY[1, 2])", "ROW(1) = ANY (ARRAY[])")) {
+          assertEquals(List.of(List.of(false)), rows(connection, "SELECT " + expression, prepared), expression);
+        }
+        assertEquals(List.of(List.of(1), List.of(1), List.of(3)),
+            rows(connection, "SELECT n FROM o WHERE ROW(n) = ANY (ARRAY[1, 3]) ORDER BY n", prepared));
+      }
+    }
+  }
+
+  /**
+   * Reports UNKNOWN for a null array quantifier, matching scalar quantification.
+   *
+   * @throws Exception
+   *           if the test predicate cannot be parsed
+   */
+  @Test
+  void quantifiesNullArrayAsUnknown() throws Exception {
+    var predicate = JSqlParserSupport.parseExpression("ROW(1) = ANY (ARRAY[1, 2])");
+    Boolean result = RowPredicates.evaluate(predicate,
+        field -> field instanceof net.sf.jsqlparser.expression.ArrayConstructor
+            ? new TemporalOperands.Operand(null, null)
+            : new TemporalOperands.Operand(1, null),
+        select -> {
+          throw new AssertionError("unexpected subquery: " + select);
+        }, SqlComparisons::compareOrUnknown);
+    assertNull(result);
   }
 
   /**

@@ -16,7 +16,9 @@ import net.sf.jsqlparser.expression.operators.relational.InExpression;
 import net.sf.jsqlparser.expression.operators.relational.IsDistinctExpression;
 import net.sf.jsqlparser.expression.operators.relational.IsNullExpression;
 import net.sf.jsqlparser.statement.select.Select;
+import org.apache.avro.Schema;
 import se.alipsa.jparq.engine.TemporalOperands.Operand;
+import se.alipsa.jparq.helper.JdbcTypeMapper;
 
 /**
  * Evaluates row predicates with fieldwise equality and lexicographic ordering.
@@ -123,12 +125,23 @@ public final class RowPredicates {
     BinaryExpression binary = (BinaryExpression) expression;
     Expression left = ExpressionEvaluator.unwrapParenthesis(binary.getLeftExpression());
     Expression right = ExpressionEvaluator.unwrapParenthesis(binary.getRightExpression());
-    boolean reversed = left instanceof AnyComparisonExpression;
+    boolean reversed = JSqlParserSupport.isQuantifiedOperand(left);
     Expression quantified = reversed ? left : right;
     if (quantified instanceof AnyComparisonExpression any) {
       List<Operand> row = evaluator.row(reversed ? right : left);
       return evaluator.quantify(row, evaluator.table(any.getSelect(), row.size()), binary.getStringExpression(),
           any.getAnyType() == AnyType.ALL, reversed);
+    }
+    if (quantified instanceof net.sf.jsqlparser.expression.Function function
+        && JSqlParserSupport.isQuantifiedOperand(function)) {
+      // 8.9: a function quantifier ranges over the elements of its array operand.
+      List<Operand> row = evaluator.row(reversed ? right : left, 1);
+      requireDegree(row.size(), 1);
+      List<List<Operand>> candidates = evaluator.arrayTable(function);
+      return candidates == null
+          ? null
+          : evaluator.quantify(row, candidates, binary.getStringExpression(),
+              "ALL".equalsIgnoreCase(function.getName()), reversed);
     }
     List<Operand> leftRow = evaluator.row(left, declaredDegree(right));
     List<Operand> rightRow = evaluator.row(right, leftRow.size());
@@ -246,6 +259,40 @@ public final class RowPredicates {
       var result = subqueries.apply(select);
       requireDegree(degree, result.columnLabels().size());
       return result.rows().stream().map(values -> operands(values, result)).toList();
+    }
+
+    /**
+     * Materializes degree-one candidates from a function ANY/SOME/ALL array
+     * operand, mirroring the scalar quantifier rules.
+     *
+     * @param function
+     *          quantified function operand
+     * @return ordered candidate rows, or null for a null array (UNKNOWN)
+     */
+    private List<List<Operand>> arrayTable(net.sf.jsqlparser.expression.Function function) {
+      if (function.getParameters() == null || function.getParameters().size() != 1) {
+        throw new IllegalArgumentException("ANY/SOME/ALL requires exactly one array operand");
+      }
+      Operand array = scalars.apply(function.getParameters().getFirst());
+      if (array.value() == null) {
+        return null;
+      }
+      Iterable<?> values = TemporalOperands.elementsOf(array.value());
+      if (values == null) {
+        throw new IllegalArgumentException("ANY/SOME/ALL requires an array operand");
+      }
+      Schema declaration = JdbcTypeMapper.nonNullSchema(array.declaration());
+      Schema element = declaration != null && declaration.getType() == Schema.Type.ARRAY
+          ? declaration.getElementType()
+          : null;
+      List<List<Operand>> candidates = new ArrayList<>();
+      for (Object value : values) {
+        if (QuantifiedComparisons.isNonScalar(value)) {
+          throw new IllegalArgumentException("ANY/SOME/ALL requires scalar candidate values");
+        }
+        candidates.add(List.of(new Operand(value, element)));
+      }
+      return candidates;
     }
 
     /**
