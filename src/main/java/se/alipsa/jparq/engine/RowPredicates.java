@@ -93,9 +93,10 @@ public final class RowPredicates {
    *          prepare-time source lookup, returning null for a candidate that
    *          preparation could not resolve
    * @param columnCounts
-   *          reads a value-list candidate subquery's declared column count from
-   *          its metadata without running it, returning null for a candidate
-   *          whose count only execution reveals
+   *          resolves a value-list candidate subquery's degree with the static
+   *          lookup prepare-time validation uses, extended with UNNEST widths and
+   *          the executor's outer scope, without running it; null marks a
+   *          candidate whose degree no static lookup can resolve
    * @return SQL truth value, including null for UNKNOWN
    * @throws IllegalArgumentException
    *           for unequal degrees, row cardinality violations, or an IN right
@@ -224,9 +225,10 @@ public final class RowPredicates {
    *          prepare-time source lookup; null marks a candidate that preparation
    *          could not resolve
    * @param columnCounts
-   *          reads a value-list candidate subquery's declared column count from
-   *          its metadata without running it; null marks a candidate whose count
-   *          only execution reveals
+   *          resolves a value-list candidate subquery's degree with the static
+   *          lookup prepare-time validation uses, extended with UNNEST widths and
+   *          the executor's outer scope, without running it; null marks a
+   *          candidate whose degree no static lookup can resolve
    */
   private record Evaluator(Function<Expression, Operand> scalars,
       Function<Select, SubqueryExecutor.SubqueryResult> subqueries, BiFunction<Operand, Operand, Integer> fields,
@@ -331,17 +333,20 @@ public final class RowPredicates {
 
     /**
      * Checks the degree of a candidate whose preparation could not resolve it,
-     * comparing the column count its metadata declares before any cardinality rule,
+     * comparing the statically declared column count before any cardinality rule,
      * so the degree error (42000) wins over the row-count error (21000) and over an
-     * execution failure: reading the count never runs the candidate. A candidate
-     * whose width only execution reveals keeps its prepare-time behavior: skipping
-     * it stays allowed under 6.3.3.3, and the pull path surfaces its execution
-     * error only if the comparison reaches it.
+     * execution failure: reading the count never runs the candidate. A degree
+     * mismatch breaks the syntax rules of 8.4 SR 2 with 7.3 SR 1, which the
+     * evaluation-order freedom of 6.3.3.3 does not excuse; only a candidate whose
+     * degree no static lookup can resolve (an unsupported NATURAL JOIN, an unknown
+     * source) keeps the pull path's behavior, because there is then no degree error
+     * to report.
      *
      * @param degree
      *          predicand degree
      * @param select
-     *          subquery candidate whose declared column count the metadata supplies
+     *          subquery candidate whose declared column count the static lookup
+     *          supplies
      */
     private void checkUnresolvedDegree(int degree, Select select) {
       Integer columns = columnCounts.apply(select);

@@ -20,7 +20,6 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 import java.util.function.Function;
-import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.select.*;
@@ -28,7 +27,6 @@ import org.apache.avro.Schema;
 import se.alipsa.jparq.JParqConnection;
 import se.alipsa.jparq.JParqPreparedStatement;
 import se.alipsa.jparq.NumericType;
-import se.alipsa.jparq.helper.JdbcTypeMapper;
 import se.alipsa.jparq.meta.InformationSchemaColumns;
 import se.alipsa.jparq.meta.InformationSchemaTables;
 
@@ -266,79 +264,22 @@ public final class SubqueryExecutor implements AutoCloseable {
   /**
    * Reads and caches a row-predicate value-list candidate's declared column count
    * without running it, so the degree check reports a mismatch even when the
-   * candidate's execution fails. Only a plain UNNEST source is resolved, through
-   * the same static array schema, alias plan, and width rule the UNNEST
-   * materializer uses; any other candidate keeps the runtime check, because its
-   * width is not known until execution.
+   * candidate's execution fails. The count carries through the subquery - select
+   * lists, derived tables, joins, and set operations over UNNEST - with this
+   * executor's outer scope declaring the columns a correlated UNNEST argument
+   * needs. A candidate whose degree no static lookup can resolve (an unsupported
+   * NATURAL JOIN, an unknown source) keeps the pull path's behavior.
    *
    * @param select
    *          subquery whose column count is needed
    * @return declared column count, or null when only execution reveals it
    */
   public Integer declaredColumnCount(Select select) {
-    return declaredColumnCounts.computeIfAbsent(select, key -> Optional.ofNullable(unnestColumnCount(key)))
+    return declaredColumnCounts
+        .computeIfAbsent(select,
+            key -> Optional.ofNullable(SubqueryDegreeValidation.declaredDegree(key, tableColumns,
+                tableFunction -> SubqueryDegreeValidation.unnestWidth(tableFunction, this::outerColumnSchema))))
         .orElse(null);
-  }
-
-  /**
-   * Counts the columns a plain UNNEST wildcard exposes, resolving the array
-   * element schema statically: declared types and typed correlated bindings carry
-   * their schemas, so no value is evaluated. An alias plan the materializer would
-   * reject leaves the count unknown, keeping the candidate lazy so the pull path
-   * reports that preparation error.
-   *
-   * @param select
-   *          subquery whose UNNEST width is needed
-   * @return UNNEST output width, or null when the width is not statically known
-   */
-  private Integer unnestColumnCount(Select select) {
-    Select unwrapped = select instanceof ParenthesedSelect nested ? nested.getSelect() : select;
-    if (!(unwrapped instanceof PlainSelect plain)) {
-      return null;
-    }
-    if (plain.getJoins() != null && !plain.getJoins().isEmpty()) {
-      return null;
-    }
-    if (!(plain.getFromItem() instanceof TableFunction tableFunction)) {
-      return null;
-    }
-    var function = tableFunction.getFunction();
-    if (function == null || function.getName() == null || !"unnest".equalsIgnoreCase(function.getName())) {
-      return null;
-    }
-    var parameters = function.getParameters();
-    List<Expression> expressions = parameters == null
-        ? List.of()
-        : parameters.stream().filter(Expression.class::isInstance).map(Expression.class::cast).toList();
-    if (expressions.size() != 1) {
-      return null;
-    }
-    Expression expression = expressions.get(0);
-    var alias = tableFunction.getAlias();
-    String aliasName = alias == null ? null : alias.getName();
-    if (aliasName == null || aliasName.isBlank()) {
-      return null;
-    }
-    boolean withOrdinality = tableFunction.getWithClause() != null
-        && "ORDINALITY".equalsIgnoreCase(tableFunction.getWithClause().trim());
-    Schema arraySchema = ArrayExpressionSchemas.resolve(expression, this::outerColumnSchema);
-    if (arraySchema == null || arraySchema.getType() != Schema.Type.ARRAY) {
-      return null;
-    }
-    Schema elementSchema = JdbcTypeMapper.nonNullSchema(arraySchema.getElementType());
-    if (elementSchema == null) {
-      return null;
-    }
-    try {
-      UnnestTableBuilder.AliasPlan.build(
-          new SqlParser.UnnestDefinition(expression, withOrdinality, SqlParser.extractAliasColumns(alias)),
-          elementSchema, aliasName);
-    } catch (SQLException invalidAliases) {
-      // The materializer would reject this alias plan, so the subquery
-      // cannot be prepared and its width stays unknown.
-      return null;
-    }
-    return UnnestTableBuilder.outputWidth(elementSchema, withOrdinality);
   }
 
   /**

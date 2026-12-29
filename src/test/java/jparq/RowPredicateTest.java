@@ -201,11 +201,13 @@ class RowPredicateTest {
    * Rejects a degree mismatch behind a decisive candidate in every evaluation
    * context: 8.4 SR 2 turns the in value list into a VALUES rows test and 7.3 SR
    * 1 requires equal degrees, so the evaluation-order freedom of 6.3.3.3 does not
-   * excuse a candidate whose degree only execution reveals. The check reads the
-   * declared column count from metadata without running the candidate, so the
-   * degree error (42000) wins over the row-count error (21000) and over an
-   * execution failure: the cast member fails only when a row is read, which the
-   * mismatched degree forbids. Both JDBC APIs are covered.
+   * excuse a mismatched candidate. The count carries through the select list -
+   * mixed UNNEST wildcards and literals, derived tables, set operations, and
+   * joins over UNNEST resolve statically at prepare time - and the runtime check
+   * never runs a candidate, so the degree error (42000) wins over the row-count
+   * error (21000) and over an execution failure: the cast member fails only when
+   * a row is read, which the mismatched degree forbids. Both JDBC APIs are
+   * covered.
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -228,7 +230,13 @@ class RowPredicateTest {
           "(1, 1) IN ((1, 1), (SELECT * FROM UNNEST(ARRAY[CAST('x' AS INTEGER)]) AS u))",
           "(1, 1) NOT IN ((1, 1), (SELECT * FROM UNNEST(ARRAY[CAST('x' AS INTEGER)]) AS u))",
           "(1, 2) IN ((1, 2), (SELECT * FROM UNNEST(ARRAY[o.n]) AS u))",
-          "(1, 1, 9) IN ((1, 1, 9), (SELECT * FROM UNNEST(ARRAY[1]) WITH ORDINALITY AS u(v, n)))")) {
+          "(1, 1, 9) IN ((1, 1, 9), (SELECT * FROM UNNEST(ARRAY[1]) WITH ORDINALITY AS u(v, n)))",
+          "(1, 1, 1) IN ((1, 1, 1), (SELECT *, 1 FROM UNNEST(ARRAY[1]) AS u))",
+          "(1, 1, 1) IN ((1, 1, 1), (SELECT 1, * FROM UNNEST(ARRAY[1]) AS u))",
+          "(1, 1, 1) IN ((1, 1, 1), (SELECT u.*, u.* FROM UNNEST(ARRAY[1]) AS u))",
+          "(1, 1) IN ((1, 1), (SELECT * FROM (SELECT * FROM UNNEST(ARRAY[1]) AS u) d))",
+          "(1, 1) IN ((1, 1), (SELECT * FROM UNNEST(ARRAY[1]) AS u UNION SELECT * FROM UNNEST(ARRAY[2]) AS w))",
+          "(1, 1, 1) IN ((1, 1, 1), (SELECT * FROM o x CROSS JOIN UNNEST(ARRAY[1]) AS u))")) {
         for (boolean prepared : List.of(false, true)) {
           String sql = "SELECT n FROM o WHERE " + condition;
           var error = assertThrows(SQLException.class, () -> rows(connection, sql, prepared), sql);
@@ -239,6 +247,54 @@ class RowPredicateTest {
       for (boolean prepared : List.of(false, true)) {
         var error = assertThrows(SQLException.class, () -> rows(connection, grouped, prepared), grouped);
         assertEquals("42000", error.getSQLState(), grouped);
+      }
+    }
+  }
+
+  /**
+   * Accepts a value-list candidate whose degree matches once the count carries
+   * through the UNNEST select list and source (8.4 SR 2): mixed wildcards and
+   * literals, derived tables, joins, and set operations over UNNEST all count
+   * their positions, so a matching candidate stays lazy behind a decisive first
+   * candidate, and a matching UNNEST candidate that must run still decides the
+   * row.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void acceptsMatchingDegreesBehindMixedUnnestCandidates(boolean predicate, boolean projection) throws Exception {
+    writeIntegerFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        // Every candidate counts the UNNEST wildcard plus its extra positions,
+        // so the degree matches and the decisive first candidate keeps the
+        // later candidate unevaluated, as 6.3.3.3 allows for General Rules.
+        for (String sql : List.of("SELECT n FROM o WHERE (1, 1) IN ((1, 1), (SELECT *, 1 FROM UNNEST(ARRAY[1]) AS u))",
+            "SELECT n FROM o WHERE (1, 1) IN ((1, 1), (SELECT 1, * FROM UNNEST(ARRAY[1]) AS u))",
+            "SELECT n FROM o WHERE (1, 1) IN ((1, 1), (SELECT u.*, u.* FROM UNNEST(ARRAY[1]) AS u))",
+            "SELECT n FROM o WHERE (1, 1) IN ((1, 1)," + " (SELECT * FROM (SELECT *, 1 FROM UNNEST(ARRAY[1]) AS u) d))",
+            "SELECT n FROM o WHERE (1, 1) IN ((1, 1)," + " (SELECT * FROM o x CROSS JOIN UNNEST(ARRAY[1]) AS u))")) {
+          assertEquals(List.of(List.of(1), List.of(1), List.of(2), List.of(3), Arrays.asList((Object) null)),
+              rows(connection, sql, prepared), sql);
+        }
+        // The first candidate never decides, so the matching UNNEST candidate
+        // runs: n = 2 is the only row whose fields equal the UNNEST value
+        // (8.2 GR 1b(i)).
+        for (String sql : List.of("SELECT n FROM o WHERE (n, n) IN ((0, 0), (SELECT *, * FROM UNNEST(ARRAY[2]) AS u))",
+            "SELECT n FROM o WHERE (n, 1) IN ((0, 0), (SELECT *, 1 FROM UNNEST(ARRAY[2]) AS u))",
+            "SELECT n FROM o WHERE (n, 1) IN ((0, 0), (SELECT *, 1 FROM UNNEST(ARRAY[2]) AS u"
+                + " UNION SELECT *, 1 FROM UNNEST(ARRAY[2]) AS w))")) {
+          assertEquals(List.of(List.of(2)), rows(connection, sql, prepared), sql);
+        }
       }
     }
   }
@@ -285,7 +341,9 @@ class RowPredicateTest {
 
   /**
    * Names a row-versus-scalar degree mismatch with the row degree wording; the
-   * scalar one-column wording stays with subqueries that return extra columns.
+   * scalar one-column wording stays with subqueries that return extra columns. A
+   * mixed UNNEST select list counts its wildcard plus literal positions, so the
+   * wording names the candidate's true degree.
    *
    * @throws Exception
    *           if fixture creation or preparing fails
@@ -298,6 +356,10 @@ class RowPredicateTest {
           () -> connection.prepareStatement("SELECT n FROM o WHERE (n, 99) IN (SELECT n FROM o)"));
       assertEquals("42000", error.getSQLState());
       assertTrue(error.getMessage().contains("Row predicate degree mismatch: 2 versus 1"), error.getMessage());
+      var mixed = assertThrows(SQLSyntaxErrorException.class, () -> connection.prepareStatement(
+          "SELECT n FROM o WHERE (1, 1, 1) IN ((1, 1, 1), (SELECT *, 1 FROM UNNEST(ARRAY[1]) AS u))"));
+      assertEquals("42000", mixed.getSQLState());
+      assertTrue(mixed.getMessage().contains("Row predicate degree mismatch: 3 versus 2"), mixed.getMessage());
     }
   }
 
