@@ -943,6 +943,7 @@ public final class SqlParser {
     SqlExpressionNormalizer.normalize(stmt);
     RelationQualifierValidation.validate(stmt);
     ArrayQueryValidation.validate(stmt, table -> null, skipIntervalOperands);
+    SubqueryDegreeValidation.validateSetOperations(stmt, table -> null);
     if (preparation != null) {
       preparation.statement = stmt;
     }
@@ -1565,7 +1566,8 @@ public final class SqlParser {
     PreparationContext preparation = new PreparationContext();
     Query query = parseQuery(sql, true, preparation, skipIntervalOperands);
     WindowFunctions.rejectDisallowedWindowClauses(preparation.statement);
-    return new PreparedQuery(query, Map.copyOf(preparation.rowCountParameters), preparation.timeDependent);
+    return new PreparedQuery(query, Map.copyOf(preparation.rowCountParameters), preparation.timeDependent,
+        preparation.statement);
   }
 
   /**
@@ -1577,8 +1579,12 @@ public final class SqlParser {
    *          parameter indexes mapped to row-count clause names
    * @param timeDependent
    *          whether any scope contains a datetime value function
+   * @param statement
+   *          normalized parser syntax tree for schema-aware validation, or null
+   *          when parsed without a preparation context
    */
-  public record PreparedQuery(Query query, Map<Integer, String> rowCountParameters, boolean timeDependent) {
+  public record PreparedQuery(Query query, Map<Integer, String> rowCountParameters, boolean timeDependent,
+      net.sf.jsqlparser.statement.select.Select statement) {
   }
 
   /** Mutable analysis destination shared by parser retries and nested scopes. */

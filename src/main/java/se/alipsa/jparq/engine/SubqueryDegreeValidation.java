@@ -35,11 +35,48 @@ import org.apache.avro.Schema;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
 
 /**
- * Validates scalar subquery and row predicate degrees without executing rows.
+ * Validates scalar subquery, row predicate, and set operation degrees without
+ * executing rows.
  */
 public final class SubqueryDegreeValidation {
   /** Prevents utility class instantiation. */
   private SubqueryDegreeValidation() {
+  }
+
+  /**
+   * Checks set operation operand degrees across every query scope of a statement,
+   * including top-level set queries and branches that filtering or grouping never
+   * evaluates. Branches whose degree is not statically known (such as a wildcard
+   * over an unresolved source) are left to schema-aware validation or runtime.
+   *
+   * @param query
+   *          root query or statement to traverse
+   * @param columns
+   *          source column resolver, returning null for unknown sources; null
+   *          itself checks only explicit select lists and other schema-free
+   *          degrees
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when two known operand degrees differ
+   */
+  public static void validateSetOperations(Select query, Function<Table, Set<String>> columns) {
+    Function<Table, Set<String>> sourceColumns = columns == null ? table -> null : columns;
+    JSqlParserSupport.visitExpressions(query, new JSqlParserSupport.StatementExpressionVisitor() {
+      private Map<Identifier, WithItem<?>> ctes = Map.of();
+
+      @Override
+      protected void visitQuery(Select select, Runnable traversal) {
+        Map<Identifier, WithItem<?>> outer = ctes;
+        ctes = declarations(select, outer);
+        try {
+          if (select instanceof SetOperationList set) {
+            commonSetDegree(set, sourceColumns, ctes, SubqueryDegreeValidation::staticUnnestWidth);
+          }
+          traversal.run();
+        } finally {
+          ctes = outer;
+        }
+      }
+    });
   }
 
   /**
@@ -258,6 +295,7 @@ public final class SubqueryDegreeValidation {
     if (select instanceof ParenthesedSelect nested) {
       visitSelect(nested.getSelect(), columns, ctes);
     } else if (select instanceof SetOperationList set) {
+      commonSetDegree(set, columns, ctes, SubqueryDegreeValidation::staticUnnestWidth);
       set.getSelects().forEach(branch -> visitSelect(branch, columns, ctes));
     } else if (select instanceof Values values) {
       visitExpressions(new ArrayList<>(values.getExpressions()), columns, ctes);
@@ -415,6 +453,9 @@ public final class SubqueryDegreeValidation {
    * @param inherited
    *          inherited CTE declarations
    * @return output degree, or null if a wildcard source cannot be resolved
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a set operation's known branch degrees
+   *           differ
    */
   private static Integer degree(Select select, Function<Table, Set<String>> columns,
       Map<Identifier, WithItem<?>> inherited) {
@@ -435,6 +476,9 @@ public final class SubqueryDegreeValidation {
    * @param unnestWidths
    *          UNNEST source width resolver
    * @return output degree, or null if a wildcard source cannot be resolved
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a set operation's known branch degrees
+   *           differ
    */
   private static Integer degree(Select select, Function<Table, Set<String>> columns,
       Map<Identifier, WithItem<?>> inherited, Function<TableFunction, Integer> unnestWidths) {
@@ -443,7 +487,7 @@ public final class SubqueryDegreeValidation {
       return degree(nested.getSelect(), columns, ctes, unnestWidths);
     }
     if (select instanceof SetOperationList set) {
-      return degree(set.getSelects().getFirst(), columns, ctes, unnestWidths);
+      return commonSetDegree(set, columns, ctes, unnestWidths);
     }
     if (select instanceof Values values) {
       ExpressionList<?> expressions = values.getExpressions();
@@ -473,6 +517,42 @@ public final class SubqueryDegreeValidation {
   }
 
   /**
+   * Verifies that the operands of a set operation have the same degree as
+   * required by 7.13 &lt;query expression&gt; SR 17 b (CORRESPONDING is not
+   * supported), and combines their common degree. Known operand degrees are
+   * compared even when another branch's degree cannot yet be resolved.
+   *
+   * @param set
+   *          set operation whose branches are checked
+   * @param columns
+   *          source column resolver, returning null for unknown sources
+   * @param ctes
+   *          visible CTE declarations
+   * @param unnestWidths
+   *          UNNEST source width resolver
+   * @return common branch degree, or null when any branch degree is unresolved
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when two known branch degrees differ
+   */
+  private static Integer commonSetDegree(SetOperationList set, Function<Table, Set<String>> columns,
+      Map<Identifier, WithItem<?>> ctes, Function<TableFunction, Integer> unnestWidths) {
+    Integer common = null;
+    boolean resolved = true;
+    for (Select branch : set.getSelects()) {
+      Integer branchDegree = degree(branch, columns, ctes, unnestWidths);
+      if (branchDegree == null) {
+        resolved = false;
+      } else if (common == null) {
+        common = branchDegree;
+      } else if (!common.equals(branchDegree)) {
+        throw SqlExceptions.syntaxFailure(
+            "Set operation components must project the same number of columns: " + common + " versus " + branchDegree);
+      }
+    }
+    return resolved ? common : null;
+  }
+
+  /**
    * Resolves a subquery's declared degree with a source resolver, the same lookup
    * prepare-time validation used, so a runtime caller treats exactly the
    * candidates validation could not resolve as unresolved. A UNNEST source
@@ -484,6 +564,9 @@ public final class SubqueryDegreeValidation {
    * @param columns
    *          source column resolver, returning null for unknown sources
    * @return output degree, or null when the sources cannot be resolved
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a set operation's known branch degrees
+   *           differ
    */
   static Integer declaredDegree(Select select, Function<Table, Set<String>> columns) {
     return degree(select, columns, Map.of());
@@ -501,6 +584,9 @@ public final class SubqueryDegreeValidation {
    * @param unnestWidths
    *          UNNEST source width resolver
    * @return output degree, or null when the sources cannot be resolved
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a set operation's known branch degrees
+   *           differ
    */
   static Integer declaredDegree(Select select, Function<Table, Set<String>> columns,
       Function<TableFunction, Integer> unnestWidths) {

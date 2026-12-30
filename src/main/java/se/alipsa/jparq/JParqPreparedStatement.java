@@ -371,6 +371,10 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
         tmpTableRefs = List.of();
         tmpJoinQuery = false;
         tmpCteResults = this.inheritedCteContext;
+        if (preparation != null && preparation.statement() != null) {
+          SubqueryDegreeValidation.validateSetOperations(preparation.statement(),
+              table -> subqueryTableColumns(table, tmpCteResults, null));
+        }
       } else {
         SqlParser.Query query = preparation != null ? preparation.query() : reusablePlan.query(originalSql);
 
@@ -385,6 +389,10 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
         }
         evaluateCommonTableExpressions(query.commonTableExpressions(), mutableCtes);
         tmpCteResults = Map.copyOf(mutableCtes);
+        if (preparation != null && preparation.statement() != null) {
+          SubqueryDegreeValidation.validateSetOperations(preparation.statement(),
+              table -> subqueryTableColumns(table, tmpCteResults, null));
+        }
 
         if (query instanceof SqlParser.SetQuery setQuery) {
           tmpSetQuery = setQuery;
@@ -1842,7 +1850,8 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
             declaredFamilies.add(SetColumnFamily.UNKNOWN);
           }
         } else if (meta.getColumnCount() != columnCount) {
-          throw new SQLException("Set operation components must project the same number of columns");
+          throw new SQLSyntaxErrorException("Set operation components must project the same number of columns",
+              "42000");
         }
         while (rs.next()) {
           List<Object> row = new ArrayList<>(columnCount);
