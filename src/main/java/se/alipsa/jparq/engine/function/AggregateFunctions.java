@@ -92,6 +92,7 @@ import se.alipsa.jparq.engine.OrderingUtil;
 import se.alipsa.jparq.engine.QuantifiedComparisons;
 import se.alipsa.jparq.engine.RecordReader;
 import se.alipsa.jparq.engine.RelationalKeys;
+import se.alipsa.jparq.engine.RowPredicates;
 import se.alipsa.jparq.engine.SqlComparisons;
 import se.alipsa.jparq.engine.SqlExceptions;
 import se.alipsa.jparq.engine.SqlParser;
@@ -3602,6 +3603,12 @@ public final class AggregateFunctions {
       }
       if (expr instanceof NotExpression not) {
         return SqlTruth.not(evalTruth(not.getExpression()));
+      }
+      if (RowPredicates.handles(expr)) {
+        return RowPredicates.evaluate(expr, this::predicateOperand, this::evaluateSubquery,
+            SqlComparisons::compareOrUnknown,
+            select -> subqueryExecutor == null ? null : subqueryExecutor.declaredDegree(select),
+            select -> subqueryExecutor == null ? null : subqueryExecutor.declaredColumnCount(select));
       }
       if (expr instanceof IsNullExpression isNull) {
         Object operand = value(isNull.getLeftExpression());

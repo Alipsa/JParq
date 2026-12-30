@@ -10,10 +10,12 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.statement.select.Select;
+import org.apache.avro.Schema;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import se.alipsa.jparq.JParqConnection;
+import se.alipsa.jparq.engine.SqlExceptions;
 import se.alipsa.jparq.engine.SubqueryExecutor;
 
 /**
@@ -95,5 +97,64 @@ class SubqueryColumnResolutionTest {
           (qualifier, column) -> fail("Unknown input must keep its names")).correlated());
     }
     assertEquals(1, lookups.get());
+  }
+
+  @Test
+  void missingSourceSchemaResolverFailsWithSqlStateInsteadOfReadingPhysicalTables() throws Exception {
+    var connection = mock(JParqConnection.class);
+    try (var executor = new SubqueryExecutor(connection, null, table -> Set.of("id", "recs"))) {
+      var select = (Select) CCJSqlParserUtil.parse("SELECT r.* FROM b x, UNNEST(x.recs) AS r");
+      var failure = assertThrows(IllegalArgumentException.class, () -> executor.declaredColumnCount(select));
+      var classified = SqlExceptions.findSqlStateFailure(failure);
+      assertNotNull(classified);
+      assertEquals("42000", classified.getSQLState());
+      assertEquals("42000", SqlExceptions.wrap("Column count lookup failed", failure).getSQLState());
+      verifyNoInteractions(connection);
+    }
+  }
+
+  @Test
+  void unnestArgumentSchemasResolveThroughDerivedTablesAndCandidateCtes() throws Exception {
+    var connection = mock(JParqConnection.class);
+    Schema schema = new Schema.Parser().parse(
+        "{\"type\":\"record\",\"name\":\"B\",\"fields\":[" + "{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"recs\","
+            + "\"type\":{\"type\":\"array\",\"items\":\"int\"}}]}");
+    List<String> queries = List.of("SELECT r.* FROM (SELECT id, recs FROM b) x, UNNEST(x.recs) AS r WHERE x.id = 1",
+        "WITH c AS (SELECT id, recs FROM b) SELECT r.* FROM c x, UNNEST(x.recs) AS r WHERE x.id = 1",
+        "WITH c(cid, vals) AS (SELECT id, recs FROM b) SELECT r.* FROM c x, UNNEST(x.vals) AS r WHERE x.cid = 1");
+    try (var executor = new SubqueryExecutor(connection, null, table -> Set.of("id", "recs"),
+        new SubqueryExecutor.ExecutionPlans(), null, null, false, table -> schema)) {
+      for (String sql : queries) {
+        var select = (Select) CCJSqlParserUtil.parse(sql);
+        assertEquals(1, executor.declaredColumnCount(select), sql);
+      }
+    }
+    verifyNoInteractions(connection);
+  }
+
+  @Test
+  void cteBodiesResolveVisibleSiblingsAndRecursiveUnionsWithoutPhysicalFallback() throws Exception {
+    var connection = mock(JParqConnection.class);
+    Schema ints = new Schema.Parser().parse(
+        "{\"type\":\"record\",\"name\":\"B\",\"fields\":[" + "{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"recs\","
+            + "\"type\":{\"type\":\"array\",\"items\":\"int\"}}]}");
+    Schema pairs = new Schema.Parser().parse("{\"type\":\"record\",\"name\":\"A\",\"fields\":["
+        + "{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"recs\",\"type\":{\"type\":\"array\",\"items\":{"
+        + "\"type\":\"record\",\"name\":\"Point\",\"fields\":[{\"name\":\"x\",\"type\":\"int\"},"
+        + "{\"name\":\"y\",\"type\":\"int\"}]}}}]}");
+    List<String> queries = List.of(
+        "WITH a AS (SELECT id, recs FROM b),"
+            + " c AS (SELECT r.* FROM a x, UNNEST(x.recs) AS r WHERE x.id = 2) SELECT * FROM c",
+        "WITH RECURSIVE q(k, v) AS (SELECT 1, recs FROM b WHERE id = 2"
+            + " UNION ALL SELECT k + 1, v FROM q WHERE k < 1)" + " SELECT r.* FROM q x, UNNEST(x.v) AS r");
+    try (var executor = new SubqueryExecutor(connection, null, table -> Set.of("id", "recs"),
+        new SubqueryExecutor.ExecutionPlans(), null, null, false,
+        table -> table.getName().equals("a") ? pairs : ints)) {
+      for (String sql : queries) {
+        var select = (Select) CCJSqlParserUtil.parse(sql);
+        assertEquals(1, executor.declaredColumnCount(select), sql);
+      }
+    }
+    verifyNoInteractions(connection);
   }
 }

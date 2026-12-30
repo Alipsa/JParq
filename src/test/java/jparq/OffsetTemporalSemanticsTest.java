@@ -122,8 +122,10 @@ class OffsetTemporalSemanticsTest {
         "a IS NOT DISTINCT FROM CAST(o AS TIMESTAMP WITH TIME ZONE)",
         "CAST(o AS TIMESTAMP WITH TIME ZONE) IN (SELECT o FROM t)", "o IN (SELECT a FROM t)",
         "CASE o WHEN a THEN TRUE ELSE FALSE END", "NULLIF(o,a) IS NULL",
-        "CAST(o AS TIMESTAMP WITH TIME ZONE) = ANY(SELECT o FROM t)", "o = ANY(SELECT a FROM t)",
-        "o = ALL(ARRAY[a])")) {
+        "CAST(o AS TIMESTAMP WITH TIME ZONE) = ANY(SELECT o FROM t)", "o = ANY(SELECT a FROM t)", "o = ALL(ARRAY[a])",
+        "(id, o) IN (SELECT id, CAST(o AS TIMESTAMP WITH TIME ZONE) FROM t)",
+        "(id, CAST(o AS TIMESTAMP WITH TIME ZONE)) IN (SELECT id, o FROM t)",
+        "(id, 0, o) = ANY (SELECT id, 0, o FROM t)", "(id, o) = (SELECT i.id, i.o FROM t i WHERE i.id = t.id)")) {
       assertCount(connection, "SELECT COUNT(*) FROM t WHERE " + predicate, 2);
     }
     for (String predicate : List.of("a = b", "a IN (b)", "ta = tb", "ta IN (tb)", "a <= b")) {

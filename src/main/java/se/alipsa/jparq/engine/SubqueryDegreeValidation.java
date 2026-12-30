@@ -1,5 +1,6 @@
 package se.alipsa.jparq.engine;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -9,11 +10,12 @@ import java.util.function.Function;
 import net.sf.jsqlparser.expression.AnyComparisonExpression;
 import net.sf.jsqlparser.expression.BinaryExpression;
 import net.sf.jsqlparser.expression.Expression;
-import net.sf.jsqlparser.expression.RowConstructor;
 import net.sf.jsqlparser.expression.operators.relational.Between;
 import net.sf.jsqlparser.expression.operators.relational.ExistsExpression;
 import net.sf.jsqlparser.expression.operators.relational.ExpressionList;
 import net.sf.jsqlparser.expression.operators.relational.InExpression;
+import net.sf.jsqlparser.expression.operators.relational.IsNullExpression;
+import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.select.AllColumns;
 import net.sf.jsqlparser.statement.select.AllTableColumns;
@@ -24,27 +26,33 @@ import net.sf.jsqlparser.statement.select.ParenthesedSelect;
 import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.Select;
 import net.sf.jsqlparser.statement.select.SetOperationList;
+import net.sf.jsqlparser.statement.select.TableFunction;
 import net.sf.jsqlparser.statement.select.Values;
 import net.sf.jsqlparser.statement.select.WithItem;
+import org.apache.avro.Schema;
+import se.alipsa.jparq.helper.JdbcTypeMapper;
 
-/** Validates scalar subquery degrees without executing their rows. */
+/**
+ * Validates scalar subquery and row predicate degrees without executing rows.
+ */
 public final class SubqueryDegreeValidation {
   /** Prevents utility class instantiation. */
   private SubqueryDegreeValidation() {
   }
 
   /**
-   * Checks scalar subquery degrees before filtering, grouping, or an empty
-   * projection can skip their evaluation. Covers the select list, WHERE, HAVING,
-   * GROUP BY, ORDER BY, and every join ON condition, including the outer-join
-   * conditions the parser keeps out of the WHERE clause.
+   * Checks scalar subquery and row predicate degrees before filtering, grouping,
+   * or an empty projection can skip their evaluation. Covers the select list,
+   * WHERE, HAVING, GROUP BY, ORDER BY, and every join ON condition, including the
+   * outer-join conditions the parser keeps out of the WHERE clause.
    *
    * @param query
    *          outer query plan
    * @param columns
    *          source column resolver, returning null for unknown sources
    * @throws IllegalArgumentException
-   *           carrying SQLState 42000 for an invalid scalar subquery degree
+   *           carrying SQLState 42000 for an invalid subquery or row predicate
+   *           degree
    */
   public static void validate(SqlParser.Select query, Function<Table, Set<String>> columns) {
     List<Expression> expressions = new ArrayList<>(query.expressions());
@@ -88,88 +96,63 @@ public final class SubqueryDegreeValidation {
   private static void visitExpressions(List<Expression> expressions, Function<Table, Set<String>> columns,
       Map<Identifier, WithItem<?>> ctes) {
     var visitor = new JSqlParserSupport.NamedArgumentVisitor() {
-      @Override
-      public <S> Void visit(InExpression in, S context) {
-        Expression right = in.getRightExpression();
-        boolean rowPredicand = isRowValue(in.getLeftExpression());
-        if (right instanceof Select nested && !rowPredicand) {
-          // A scalar predicand matches a one-column table subquery; row-value
-          // predicands keep their runtime degree rules (issue 388).
-          requireSingleColumn(nested, columns, ctes);
-        }
-        if (in.getLeftExpression() != null) {
-          in.getLeftExpression().accept(this, context);
-        }
-        if (right instanceof Select nested) {
+      /**
+       * Visits a predicand without treating its row subquery as scalar.
+       *
+       * @param <S>
+       *          visitor context type
+       * @param expression
+       *          predicand expression
+       * @param context
+       *          visitor context
+       */
+      private <S> void predicand(Expression expression, S context) {
+        Expression unwrapped = ExpressionEvaluator.unwrapParenthesis(expression);
+        if (unwrapped instanceof AnyComparisonExpression any) {
+          visitSelect(any.getSelect(), columns, ctes);
+        } else if (unwrapped instanceof Select nested) {
           visitSelect(nested, columns, ctes);
-        } else if (right instanceof ExpressionList<?> list) {
-          for (Expression element : list) {
-            Select nestedElement = rowSubquery(element);
-            if (nestedElement != null) {
-              if (!rowPredicand) {
-                requireSingleColumn(nestedElement, columns, ctes);
-              }
-              visitSelect(nestedElement, columns, ctes);
-            } else if (element != null) {
-              element.accept(this, context);
-            }
-          }
-        } else if (right != null) {
-          right.accept(this, context);
+        } else if (expression != null) {
+          expression.accept(this, context);
         }
+      }
+
+      @Override
+      public <S> Void visit(IsNullExpression isNull, S context) {
+        // 8.8 accepts row predicands of any degree.
+        predicand(isNull.getLeftExpression(), context);
         return null;
       }
 
       @Override
-      protected <S> Void visitBinaryExpression(BinaryExpression binary, S context) {
-        // A subquery opposite a row value is a row subquery (7.15 SR 3,
-        // 8.2 SR 1): its degree belongs to runtime row-value evaluation, not
-        // the scalar rule (issue 388). The row value itself is still visited.
-        Expression left = binary.getLeftExpression();
-        Expression right = binary.getRightExpression();
-        if (isRowValue(left)) {
-          Select nested = rowSubquery(right);
-          if (nested != null) {
-            left.accept(this, context);
-            visitSelect(nested, columns, ctes);
-            return null;
+      public <S> Void visit(InExpression in, S context) {
+        Expression left = in.getLeftExpression();
+        Expression right = ExpressionEvaluator.unwrapParenthesis(in.getRightExpression());
+        if (right instanceof Select) {
+          requireMatchingDegrees(left, right, columns, ctes);
+          predicand(right, context);
+        } else if (in.getRightExpression() instanceof ExpressionList<?> list) {
+          for (Expression candidate : list) {
+            requireMatchingDegrees(left, candidate, columns, ctes);
+            predicand(candidate, context);
           }
-        } else if (isRowValue(right)) {
-          Select nested = rowSubquery(left);
-          if (nested != null) {
-            visitSelect(nested, columns, ctes);
-            right.accept(this, context);
-            return null;
-          }
+        } else if (right != null) {
+          // Issue 769 rejects a bare right operand with 42000; until that
+          // lands, keep visiting it so nested subqueries are still validated.
+          right.accept(this, context);
         }
-        return super.visitBinaryExpression(binary, context);
+        predicand(left, context);
+        return null;
       }
 
       @Override
       public <S> Void visit(Between between, S context) {
-        if (isRowValue(between.getLeftExpression())) {
-          // Row subqueries between row bounds keep their runtime degree rules
-          // (issue 388); visit the bound interiors without a degree check.
-          Expression start = between.getBetweenExpressionStart();
-          Select startSubquery = rowSubquery(start);
-          if (startSubquery != null) {
-            visitSelect(startSubquery, columns, ctes);
-          } else if (start != null) {
-            start.accept(this, context);
-          }
-          Expression end = between.getBetweenExpressionEnd();
-          Select endSubquery = rowSubquery(end);
-          if (endSubquery != null) {
-            visitSelect(endSubquery, columns, ctes);
-          } else if (end != null) {
-            end.accept(this, context);
-          }
-          if (between.getLeftExpression() != null) {
-            between.getLeftExpression().accept(this, context);
-          }
-          return null;
-        }
-        return super.visit(between, context);
+        requireMatchingDegrees(between.getLeftExpression(), between.getBetweenExpressionStart(), columns, ctes);
+        requireMatchingDegrees(between.getLeftExpression(), between.getBetweenExpressionEnd(), columns, ctes);
+        predicand(between.getLeftExpression(), context);
+        predicand(between.getBetweenExpressionStart(), context);
+        predicand(between.getBetweenExpressionEnd(), context);
+        return null;
       }
 
       @Override
@@ -234,6 +217,18 @@ public final class SubqueryDegreeValidation {
       public <S> Void visit(ParenthesedSelect nested, S context) {
         return visit((Select) nested, context);
       }
+      @Override
+      protected <S> Void visitBinaryExpression(BinaryExpression binary, S context) {
+        if (RowPredicates.handles(binary) || JSqlParserSupport.isQuantifiedOperand(binary.getLeftExpression())
+            || JSqlParserSupport.isQuantifiedOperand(binary.getRightExpression())) {
+          requireMatchingDegrees(binary.getLeftExpression(), binary.getRightExpression(), columns, ctes);
+          predicand(binary.getLeftExpression(), context);
+          predicand(binary.getRightExpression(), context);
+          return null;
+        }
+        return super.visitBinaryExpression(binary, context);
+      }
+
     };
     for (Expression expression : expressions) {
       if (expression != null) {
@@ -354,34 +349,58 @@ public final class SubqueryDegreeValidation {
   }
 
   /**
-   * Identifies row value constructors and parenthesized row lists, whose opposite
-   * subquery is a row subquery rather than a scalar one (7.15 SR 3). The parser
-   * represents an explicit ROW(...) constructor (7.1 Format) as an ordinary
-   * function call in comparison operands, so both shapes count.
+   * Checks predicate degrees before execution, including skipped predicates.
    *
-   * @param expression
-   *          operand to inspect, or null
-   * @return whether the operand is a row value
+   * @param left
+   *          left predicand
+   * @param right
+   *          right predicand or quantified subquery
+   * @param columns
+   *          source schema resolver
+   * @param ctes
+   *          visible CTE declarations
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 for unequal degrees
    */
-  private static boolean isRowValue(Expression expression) {
-    Expression unwrapped = ExpressionEvaluator.unwrapParenthesis(expression);
-    return unwrapped instanceof ExpressionList<?> || unwrapped instanceof RowConstructor<?>
-        || unwrapped instanceof net.sf.jsqlparser.expression.Function function
-            && "ROW".equalsIgnoreCase(function.getName());
+  private static void requireMatchingDegrees(Expression left, Expression right, Function<Table, Set<String>> columns,
+      Map<Identifier, WithItem<?>> ctes) {
+    Integer expected = operandDegree(left, columns, ctes);
+    Integer actual = operandDegree(right, columns, ctes);
+    if (expected != null && actual != null && !expected.equals(actual)) {
+      Expression multiColumn = ExpressionEvaluator.unwrapParenthesis(expected > actual ? left : right);
+      boolean subqueryOperand = multiColumn instanceof Select || multiColumn instanceof AnyComparisonExpression;
+      if ((expected == 1 || actual == 1) && subqueryOperand) {
+        // A subquery returns several columns opposite a degree-one operand;
+        // name the one-column rule instead of the generic row degree wording.
+        throw SqlExceptions.syntaxFailure("Subquery or row predicand must return exactly one column when compared "
+            + "with a scalar: " + SqlExceptions.describe(left) + " versus " + SqlExceptions.describe(right));
+      }
+      RowPredicates.requireDegree(expected, actual);
+    }
   }
 
   /**
-   * Resolves a row subquery opposite a row value: a query primary that the parser
-   * may wrap in parentheses or a single-element list (7.13 Format), so
-   * {@code ((SELECT a, b))} still denotes one subquery.
+   * Resolves a predicand's declared degree without evaluating values.
    *
    * @param expression
-   *          operand to inspect, or null
-   * @return the subquery, or null when the operand is not a subquery
+   *          predicand or quantified operand
+   * @param columns
+   *          source schema resolver
+   * @param ctes
+   *          visible CTE declarations
+   * @return degree, or null for an unresolved wildcard
    */
-  private static Select rowSubquery(Expression expression) {
+  private static Integer operandDegree(Expression expression, Function<Table, Set<String>> columns,
+      Map<Identifier, WithItem<?>> ctes) {
     Expression unwrapped = ExpressionEvaluator.unwrapParenthesis(expression);
-    return unwrapped instanceof Select select ? select : null;
+    if (unwrapped instanceof AnyComparisonExpression any) {
+      return degree(any.getSelect(), columns, ctes);
+    }
+    if (unwrapped instanceof Select select) {
+      return degree(select, columns, ctes);
+    }
+    ExpressionList<?> fields = RowPredicates.fields(unwrapped);
+    return fields == null ? 1 : fields.size();
   }
 
   /**
@@ -397,12 +416,32 @@ public final class SubqueryDegreeValidation {
    */
   private static Integer degree(Select select, Function<Table, Set<String>> columns,
       Map<Identifier, WithItem<?>> inherited) {
+    return degree(select, columns, inherited, SubqueryDegreeValidation::staticUnnestWidth);
+  }
+
+  /**
+   * Counts output positions, preserving duplicate projection labels. A wildcard
+   * contributes the width {@code unnestWidths} resolves for its source; every
+   * other select item contributes one position.
+   *
+   * @param select
+   *          query whose degree is needed
+   * @param columns
+   *          source schema resolver
+   * @param inherited
+   *          inherited CTE declarations
+   * @param unnestWidths
+   *          UNNEST source width resolver
+   * @return output degree, or null if a wildcard source cannot be resolved
+   */
+  private static Integer degree(Select select, Function<Table, Set<String>> columns,
+      Map<Identifier, WithItem<?>> inherited, Function<TableFunction, Integer> unnestWidths) {
     Map<Identifier, WithItem<?>> ctes = declarations(select, inherited);
     if (select instanceof ParenthesedSelect nested) {
-      return degree(nested.getSelect(), columns, ctes);
+      return degree(nested.getSelect(), columns, ctes, unnestWidths);
     }
     if (select instanceof SetOperationList set) {
-      return degree(set.getSelects().getFirst(), columns, ctes);
+      return degree(set.getSelects().getFirst(), columns, ctes, unnestWidths);
     }
     if (select instanceof Values values) {
       ExpressionList<?> expressions = values.getExpressions();
@@ -419,7 +458,7 @@ public final class SubqueryDegreeValidation {
       Expression expression = item.getExpression();
       if (expression instanceof AllColumns) {
         String qualifier = expression instanceof AllTableColumns all ? all.getTable().getName() : null;
-        Integer width = inputDegree(plain.getFromItem(), plain.getJoins(), qualifier, columns, ctes);
+        Integer width = inputDegree(plain.getFromItem(), plain.getJoins(), qualifier, columns, ctes, unnestWidths);
         if (width == null || qualifier != null && width == 0) {
           return null;
         }
@@ -429,6 +468,153 @@ public final class SubqueryDegreeValidation {
       }
     }
     return count;
+  }
+
+  /**
+   * Resolves a subquery's declared degree with a source resolver, the same lookup
+   * prepare-time validation used, so a runtime caller treats exactly the
+   * candidates validation could not resolve as unresolved. A UNNEST source
+   * contributes its static output width. A null result marks a degree the
+   * resolver cannot determine; callers keep a runtime degree check there.
+   *
+   * @param select
+   *          subquery whose degree is needed
+   * @param columns
+   *          source column resolver, returning null for unknown sources
+   * @return output degree, or null when the sources cannot be resolved
+   */
+  static Integer declaredDegree(Select select, Function<Table, Set<String>> columns) {
+    return degree(select, columns, Map.of());
+  }
+
+  /**
+   * Resolves a subquery's declared degree with a custom UNNEST width resolver,
+   * for a runtime caller that resolves an UNNEST array argument against the
+   * candidate's own sources before falling back to its outer scope.
+   *
+   * @param select
+   *          subquery whose degree is needed
+   * @param columns
+   *          source column resolver, returning null for unknown sources
+   * @param unnestWidths
+   *          UNNEST source width resolver
+   * @return output degree, or null when the sources cannot be resolved
+   */
+  static Integer declaredDegree(Select select, Function<Table, Set<String>> columns,
+      Function<TableFunction, Integer> unnestWidths) {
+    return degree(select, columns, Map.of(), unnestWidths);
+  }
+
+  /**
+   * Counts the columns a UNNEST table function exposes, resolving its array
+   * element schema statically: declared types and the supplied column schemas
+   * carry their declarations, so no value is evaluated. The alias plan is
+   * validated exactly as the UNNEST materializer validates it, and the width
+   * follows {@link UnnestTableBuilder#outputWidth}. An argument whose schema
+   * cannot be resolved, incompatible element declarations, or an alias plan the
+   * materializer would reject leave the width unknown.
+   *
+   * @param tableFunction
+   *          FROM item whose width is needed
+   * @param columnSchema
+   *          resolver for the columns the array argument references, covering
+   *          every scope the argument can see; a null-returning resolver keeps
+   *          the count purely static
+   * @return UNNEST output width, or null when the width is not statically known
+   */
+  static Integer unnestWidth(TableFunction tableFunction, Function<Column, Schema> columnSchema) {
+    net.sf.jsqlparser.expression.Function function = tableFunction.getFunction();
+    if (function == null || function.getName() == null) {
+      return null;
+    }
+    if ("table".equalsIgnoreCase(function.getName())) {
+      var wrapped = function.getParameters();
+      if (wrapped == null || wrapped.size() != 1
+          || !(wrapped.get(0) instanceof net.sf.jsqlparser.expression.Function inner)) {
+        return null;
+      }
+      function = inner;
+    }
+    if (!"unnest".equalsIgnoreCase(function.getName())) {
+      return null;
+    }
+    var parameters = function.getParameters();
+    List<Expression> expressions = parameters == null
+        ? List.of()
+        : parameters.stream().filter(Expression.class::isInstance).map(Expression.class::cast).toList();
+    if (expressions.size() != 1) {
+      return null;
+    }
+    Expression expression = expressions.get(0);
+    var alias = tableFunction.getAlias();
+    String aliasName = alias == null ? null : alias.getName();
+    if (aliasName == null || aliasName.isBlank()) {
+      return null;
+    }
+    Schema arraySchema;
+    try {
+      arraySchema = ArrayExpressionSchemas.resolve(expression, column -> {
+        try {
+          return columnSchema.apply(column);
+        } catch (RuntimeException failure) {
+          throw new ColumnLookupException(failure);
+        }
+      });
+    } catch (ColumnLookupException failure) {
+      if (failure.getCause() instanceof RuntimeException runtime) {
+        throw runtime;
+      }
+      throw new IllegalArgumentException(failure.getCause());
+    } catch (IllegalArgumentException incompatibleElements) {
+      // Incompatible element declarations belong to the materializer's
+      // diagnostic; keeping the width unknown leaves that error on the pull
+      // path instead of turning it into a prepare-time degree failure.
+      return null;
+    }
+    if (arraySchema == null || arraySchema.getType() != Schema.Type.ARRAY) {
+      return null;
+    }
+    boolean withOrdinality = tableFunction.getWithClause() != null
+        && "ORDINALITY".equalsIgnoreCase(tableFunction.getWithClause().trim());
+    Schema elementSchema = JdbcTypeMapper.nonNullSchema(arraySchema.getElementType());
+    if (elementSchema == null) {
+      return null;
+    }
+    try {
+      UnnestTableBuilder.AliasPlan.build(
+          new SqlParser.UnnestDefinition(expression, withOrdinality, SqlParser.extractAliasColumns(alias)),
+          elementSchema, aliasName);
+    } catch (SQLException invalidAliases) {
+      // The materializer would reject this alias plan, so the subquery
+      // cannot be prepared and its width stays unknown.
+      return null;
+    }
+    return UnnestTableBuilder.outputWidth(elementSchema, withOrdinality);
+  }
+
+  /**
+   * Counts a UNNEST width from the function's own declaration alone, for the
+   * prepare-time lookup that has no outer scope.
+   *
+   * @param tableFunction
+   *          FROM item whose width is needed
+   * @return UNNEST output width, or null when the width is not statically known
+   */
+  private static Integer staticUnnestWidth(TableFunction tableFunction) {
+    return unnestWidth(tableFunction, column -> null);
+  }
+
+  /** Carries a column-schema callback failure past the width-inference catch. */
+  private static final class ColumnLookupException extends RuntimeException {
+    /**
+     * Wraps the callback failure.
+     *
+     * @param cause
+     *          failure thrown by the column-schema callback
+     */
+    private ColumnLookupException(Throwable cause) {
+      super(cause);
+    }
   }
 
   /**
@@ -444,12 +630,15 @@ public final class SubqueryDegreeValidation {
    *          source schema resolver
    * @param ctes
    *          visible CTE declarations
+   * @param unnestWidths
+   *          UNNEST source width resolver
    * @return input degree, zero if the qualifier matches no input, or null for an
    *         unresolved input or unsupported NATURAL JOIN
    */
   private static Integer inputDegree(FromItem first, List<Join> joins, String qualifier,
-      Function<Table, Set<String>> columns, Map<Identifier, WithItem<?>> ctes) {
-    Integer count = sourceDegree(first, qualifier, columns, ctes);
+      Function<Table, Set<String>> columns, Map<Identifier, WithItem<?>> ctes,
+      Function<TableFunction, Integer> unnestWidths) {
+    Integer count = sourceDegree(first, qualifier, columns, ctes, unnestWidths);
     if (count == null) {
       return null;
     }
@@ -458,7 +647,7 @@ public final class SubqueryDegreeValidation {
         if (join.isNatural()) {
           return null;
         }
-        Integer width = sourceDegree(join.getRightItem(), qualifier, columns, ctes);
+        Integer width = sourceDegree(join.getRightItem(), qualifier, columns, ctes, unnestWidths);
         if (width == null) {
           return null;
         }
@@ -473,7 +662,9 @@ public final class SubqueryDegreeValidation {
 
   /**
    * Resolves one source without reading its rows or evaluating expressions.
-   * Unaliased parenthesized groups expose their contained input qualifiers.
+   * Unaliased parenthesized groups expose their contained input qualifiers. A
+   * UNNEST table function contributes the width {@code unnestWidths} resolves for
+   * it; its alias columns rename, not add, positions.
    *
    * @param input
    *          source input
@@ -483,15 +674,17 @@ public final class SubqueryDegreeValidation {
    *          source schema resolver
    * @param ctes
    *          visible CTE declarations
+   * @param unnestWidths
+   *          UNNEST source width resolver
    * @return source degree, zero for another qualifier, or null if unknown
    */
   private static Integer sourceDegree(FromItem input, String qualifier, Function<Table, Set<String>> columns,
-      Map<Identifier, WithItem<?>> ctes) {
+      Map<Identifier, WithItem<?>> ctes, Function<TableFunction, Integer> unnestWidths) {
     if (input == null) {
       return 0;
     }
     if (input instanceof ParenthesedFromItem group && input.getAlias() == null) {
-      return inputDegree(group.getFromItem(), group.getJoins(), qualifier, columns, ctes);
+      return inputDegree(group.getFromItem(), group.getJoins(), qualifier, columns, ctes, unnestWidths);
     }
     String name = input.getAlias() != null
         ? input.getAlias().getName()
@@ -499,18 +692,21 @@ public final class SubqueryDegreeValidation {
     if (qualifier != null && !Identifier.of(qualifier).matches(Identifier.of(name))) {
       return 0;
     }
+    if (input instanceof TableFunction tableFunction) {
+      return unnestWidths.apply(tableFunction);
+    }
     if (input.getAlias() != null && input.getAlias().getAliasColumns() != null
         && !input.getAlias().getAliasColumns().isEmpty()) {
       return input.getAlias().getAliasColumns().size();
     }
     if (input instanceof ParenthesedSelect nested) {
-      return degree(nested, columns, ctes);
+      return degree(nested, columns, ctes, unnestWidths);
     }
     if (input instanceof Values values) {
-      return degree(values, columns, ctes);
+      return degree(values, columns, ctes, unnestWidths);
     }
     if (input instanceof ParenthesedFromItem group) {
-      return inputDegree(group.getFromItem(), group.getJoins(), null, columns, ctes);
+      return inputDegree(group.getFromItem(), group.getJoins(), null, columns, ctes, unnestWidths);
     }
     if (input instanceof Table table) {
       WithItem<?> cte = Identifier.of(table.getName()).resolve(ctes);
@@ -520,7 +716,7 @@ public final class SubqueryDegreeValidation {
         }
         Map<Identifier, WithItem<?>> preceding = new LinkedHashMap<>(ctes);
         preceding.remove(Identifier.of(cte.getAliasName()));
-        return degree(cte.getSelect(), columns, preceding);
+        return degree(cte.getSelect(), columns, preceding, unnestWidths);
       }
       Set<String> names = columns.apply(table);
       return names == null ? null : names.size();

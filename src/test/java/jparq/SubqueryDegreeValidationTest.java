@@ -239,11 +239,9 @@ class SubqueryDegreeValidationTest {
   }
 
   /**
-   * Keeps row subqueries opposite row values on their runtime degree rules:
-   * preparation must not apply the scalar degree rule to a row subquery (7.15 SR
-   * 3, 8.2 SR 1; row-value evaluation is issue 388). Explicit ROW(...)
-   * constructors (7.1 Format) and parenthesized query primaries (7.13 Format)
-   * count as row values and row subqueries.
+   * Keeps valid row subquery degrees legal during preparation (7.15 SR 3, 8.2 SR
+   * 1). Explicit ROW(...) constructors (7.1 Format) and parenthesized query
+   * primaries (7.13 Format) count as row values and row subqueries.
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -276,33 +274,24 @@ class SubqueryDegreeValidationTest {
           "SELECT n FROM o WHERE (n, n) IN (((SELECT n, n FROM o)), (4, 4))")) {
         assertDoesNotThrow(() -> {
           try (var ignored = connection.prepareStatement(sql)) {
-            // Row subqueries keep their runtime degree rules (issue 388).
+            // Valid row degrees must be accepted before runtime cardinality checks.
           }
         }, sql);
       }
-      // Row-value evaluation still applies the scalar degree rule at runtime
-      // regardless of the number of rows, so this fails with 42000 (issue
-      // 388). The standard answer for the comparison is a cardinality
-      // violation (21000); update this pin when issue 388 is fixed.
+      // Row subqueries now enforce cardinality independently of their degree.
       var error = assertThrows(SQLException.class,
           () -> rows(connection, "SELECT n FROM o WHERE (n, n) = (SELECT n, n FROM o)", false));
-      assertEquals("42000", error.getSQLState());
-      // A parenthesized query primary keeps the same runtime rule.
+      assertEquals("21000", error.getSQLState());
       var wrapped = assertThrows(SQLException.class,
           () -> rows(connection, "SELECT n FROM o WHERE (n, n) = ((SELECT n, n FROM o))", false));
-      assertEquals("42000", wrapped.getSQLState());
+      assertEquals("21000", wrapped.getSQLState());
     }
   }
 
   /**
-   * Resolves guarded row subqueries and ROW(...) constructors (7.1 Format) per
-   * predicate pushdown: a pushed-down predicate removes every row, so the
-   * standard's empty result holds without evaluating the issue 388 row-value
-   * rules or the issue 778 unsupported-ROW runtime. Without pushdown the
-   * expression filter evaluates the row subquery for every row and the known
-   * deviations fire - the ROW(...) forms fail with #778's "Unsupported function:
-   * ROW" and the wrapped row subqueries with #388's scalar degree rule; update
-   * these pins when those issues are fixed.
+   * Checks guarded row subqueries with and without predicate pushdown. When the
+   * row comparison executes its multirow subquery raises 21000; predicate
+   * pushdown can discard all input before the comparison is evaluated.
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -319,28 +308,16 @@ class SubqueryDegreeValidationTest {
     writeIntegerFixture(directory);
     String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
     try (var connection = DriverManager.getConnection(url)) {
-      for (String sql : List.of("SELECT n FROM o WHERE ROW(n, n) = (SELECT n, n FROM o) AND n = 99",
-          "SELECT n FROM o WHERE n = 99 AND ROW(n, n) = (SELECT n, n FROM o)")) {
-        if (predicate) {
-          assertEquals(List.of(), rows(connection, sql, false), sql);
-        } else {
-          // #778: ROW(...) is unsupported at runtime, and without predicate
-          // pushdown the filter evaluates it for every row.
-          var error = assertThrows(SQLException.class, () -> rows(connection, sql, false), sql);
-          assertEquals("42000", error.getSQLState(), sql);
-          assertTrue(error.getMessage().contains("Unsupported function: ROW"), error.getMessage());
-        }
-      }
-      for (String sql : List.of("SELECT n FROM o WHERE n = 99 AND (n, n) = ((SELECT n, n FROM o))",
-          "SELECT n FROM o WHERE (n, n) = ((SELECT n, n FROM o)) AND n = 99")) {
-        if (predicate) {
-          assertEquals(List.of(), rows(connection, sql, false), sql);
-        } else {
-          // #388: row-value evaluation applies the scalar degree rule at
-          // runtime, and without predicate pushdown it runs for every row.
-          var error = assertThrows(SQLException.class, () -> rows(connection, sql, false), sql);
-          assertEquals("42000", error.getSQLState(), sql);
-          assertTrue(error.getMessage().contains("exactly one column"), error.getMessage());
+      for (String row : List.of("ROW(n, n)", "(n, n)")) {
+        String comparison = row + " = ((SELECT n, n FROM o))";
+        for (String sql : List.of("SELECT n FROM o WHERE n = 99 AND " + comparison,
+            "SELECT n FROM o WHERE " + comparison + " AND n = 99")) {
+          if (predicate) {
+            assertEquals(List.of(), rows(connection, sql, false), sql);
+          } else {
+            var error = assertThrows(SQLException.class, () -> rows(connection, sql, false), sql);
+            assertEquals("21000", error.getSQLState(), sql);
+          }
         }
       }
     }

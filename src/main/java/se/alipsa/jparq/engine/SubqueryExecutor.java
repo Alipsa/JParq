@@ -6,6 +6,7 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -38,6 +39,7 @@ public final class SubqueryExecutor implements AutoCloseable {
   private final Map<String, PreparedStatement> preparedStatements = new LinkedHashMap<>();
   private final Map<String, ProjectionDeclaration> declarations;
   private final Map<String, Optional<Schema>> temporalDeclarations = new LinkedHashMap<>();
+  private final Map<String, List<Schema>> projectionFieldSchemas = new LinkedHashMap<>();
   private final Map<Select, Optional<Schema>> projectionNodes;
   private final Map<Select, Optional<Schema>> projectionResultNodes;
   private final Map<Select, Optional<NumericType>> projectionNumericNodes;
@@ -51,9 +53,12 @@ public final class SubqueryExecutor implements AutoCloseable {
   private final Map<String, SubqueryResult> existenceCache = new ConcurrentHashMap<>();
   private final StatementFactory statementFactory;
   private final Function<Table, Set<String>> tableColumns;
+  private final Function<Table, Schema> tableSchemas;
   private final Function<CorrelatedSubqueryRewriter.QualifiedColumn, Schema> outerSchemas;
   private final Map<PlainSelect, Optional<Set<String>>> scopeColumns = new IdentityHashMap<>();
   private final Map<String, Optional<Set<String>>> sourceColumns = new ConcurrentHashMap<>();
+  private final Map<Select, Optional<Integer>> declaredDegrees = new IdentityHashMap<>();
+  private final Map<Select, Optional<Integer>> declaredColumnCounts = new IdentityHashMap<>();
 
   /**
    * Create a new executor bound to the provided connection.
@@ -158,7 +163,7 @@ public final class SubqueryExecutor implements AutoCloseable {
   public SubqueryExecutor(JParqConnection connection, StatementFactory statementFactory,
       Function<Table, Set<String>> tableColumns, ExecutionPlans executionPlans,
       Function<CorrelatedSubqueryRewriter.QualifiedColumn, Schema> outerSchemas, SharedDeclarations shared) {
-    this(connection, statementFactory, tableColumns, executionPlans, outerSchemas, shared, true);
+    this(connection, statementFactory, tableColumns, executionPlans, outerSchemas, shared, true, null);
   }
 
   /**
@@ -190,10 +195,49 @@ public final class SubqueryExecutor implements AutoCloseable {
       Function<Table, Set<String>> tableColumns, ExecutionPlans executionPlans,
       Function<CorrelatedSubqueryRewriter.QualifiedColumn, Schema> outerSchemas, SharedDeclarations shared,
       boolean reuseDeclarationStatements) {
+    this(connection, statementFactory, tableColumns, executionPlans, outerSchemas, shared, reuseDeclarationStatements,
+        null);
+  }
+
+  /**
+   * Creates an executor with an optional source schema resolver. The resolver
+   * lets the owning statement resolve table references that are visible common
+   * table expressions against the materialized CTE results, so row predicates see
+   * the declared degree of a CTE column instead of a same-named physical table;
+   * return null for names the resolver cannot resolve statically.
+   *
+   * @param connection
+   *          active connection
+   * @param statementFactory
+   *          factory using the same execution plans, or null
+   * @param tableColumns
+   *          source column resolver, or null
+   * @param executionPlans
+   *          shape cache belonging only to this execution
+   * @param outerSchemas
+   *          resolver mapping outer references to their declared column schemas
+   *          in the owning statement's scope, or null when unavailable
+   * @param shared
+   *          statement-level declaration caches, or null for executor-local
+   *          caches
+   * @param reuseDeclarationStatements
+   *          whether stable statements prepared for metadata are retained so this
+   *          executor's row execution reuses them; false for declaration-only
+   *          executors
+   * @param tableSchemas
+   *          source schema resolver preferring visible CTE results, or null only
+   *          for callers that never resolve table-backed UNNEST column widths
+   *          (such lookups fail with SQLState 42000)
+   */
+  public SubqueryExecutor(JParqConnection connection, StatementFactory statementFactory,
+      Function<Table, Set<String>> tableColumns, ExecutionPlans executionPlans,
+      Function<CorrelatedSubqueryRewriter.QualifiedColumn, Schema> outerSchemas, SharedDeclarations shared,
+      boolean reuseDeclarationStatements, Function<Table, Schema> tableSchemas) {
     this.executionPlans = Objects.requireNonNull(executionPlans, "executionPlans");
     this.connection = Objects.requireNonNull(connection, "connection");
     this.statementFactory = statementFactory;
     this.tableColumns = tableColumns == null ? this::physicalColumns : tableColumns;
+    this.tableSchemas = tableSchemas;
     this.outerSchemas = outerSchemas;
     this.sharedDeclarations = shared != null;
     this.reuseDeclarationStatements = reuseDeclarationStatements;
@@ -239,6 +283,226 @@ public final class SubqueryExecutor implements AutoCloseable {
     SubqueryResult result = cache.computeIfAbsent(sql, this::runQuery);
     projectionNodes.put(subSelect, Optional.ofNullable(result.projectionSchema()));
     return result;
+  }
+
+  /**
+   * Resolves and caches a row-predicate subquery's declared degree with this
+   * executor's source resolver, the same lookup prepare-time degree validation
+   * used, so the runtime keeps a degree check exactly for the candidates
+   * validation could not resolve.
+   *
+   * @param select
+   *          subquery whose degree is needed
+   * @return output degree, or null when the sources cannot be resolved
+   */
+  public Integer declaredDegree(Select select) {
+    return declaredDegrees
+        .computeIfAbsent(select, key -> Optional.ofNullable(SubqueryDegreeValidation.declaredDegree(key, tableColumns)))
+        .orElse(null);
+  }
+
+  /**
+   * Reads and caches a row-predicate value-list candidate's declared column count
+   * without running it, so the degree check reports a mismatch even when the
+   * candidate's execution fails. The count carries through the subquery - select
+   * lists, derived tables, joins, and set operations over UNNEST. A UNNEST array
+   * argument binds to the query levels it can see, resolving columns through
+   * physical tables, materialized CTEs, candidate-local CTEs, and derived tables
+   * before falling back to this executor's outer scope, so a same-named outer
+   * column cannot misdeclare the width. A candidate whose degree no static lookup
+   * can resolve (an unsupported NATURAL JOIN, an unknown source) keeps the pull
+   * path's behavior.
+   *
+   * @param select
+   *          subquery whose column count is needed
+   * @return declared column count, or null when only execution reveals it
+   */
+  public Integer declaredColumnCount(Select select) {
+    return declaredColumnCounts.computeIfAbsent(select, key -> {
+      Map<TableFunction, List<ArrayQueryValidation.ScopeLevel>> scopes = unnestScopes(key);
+      return Optional.ofNullable(SubqueryDegreeValidation.declaredDegree(key, tableColumns,
+          tableFunction -> candidateUnnestWidth(tableFunction, scopes)));
+    }).orElse(null);
+  }
+
+  /**
+   * Resolves one UNNEST source's output width using the enclosing scope steps
+   * recorded for it in the candidate.
+   *
+   * @param tableFunction
+   *          UNNEST source in the candidate
+   * @param scopes
+   *          enclosing scope steps keyed by UNNEST source
+   * @return UNNEST output width, or null when unknown
+   */
+  private Integer candidateUnnestWidth(TableFunction tableFunction,
+      Map<TableFunction, List<ArrayQueryValidation.ScopeLevel>> scopes) {
+    List<ArrayQueryValidation.ScopeLevel> levels = scopes.get(tableFunction);
+    return SubqueryDegreeValidation.unnestWidth(tableFunction,
+        levels == null ? column -> null : column -> unnestColumnSchema(levels, column));
+  }
+
+  /**
+   * Resolves one column reference against the executor's outer scope, the same
+   * lookup the correlated binding frame uses, so a UNNEST array argument can
+   * resolve its element schema without executing. Only a reference the
+   * candidate's query levels cannot bind reaches this lookup; a bound column
+   * resolves against its source instead.
+   *
+   * @param column
+   *          column reference inside a UNNEST array argument
+   * @return the referenced column's declared schema, or null when unknown
+   */
+  private Schema outerColumnSchema(Column column) {
+    if (outerSchemas == null) {
+      return null;
+    }
+    Table table = column.getTable();
+    String qualifier = table == null || table.getName() == null ? null : Identifier.lookupKey(table.getName());
+    return outerSchemas.apply(new CorrelatedSubqueryRewriter.QualifiedColumn(qualifier, column.getColumnName()));
+  }
+
+  /**
+   * Resolves one column of a UNNEST array argument against the lexical scope
+   * steps the argument can see, then against this executor's outer scope.
+   *
+   * @param levels
+   *          scope steps enclosing the UNNEST, outermost first
+   * @param column
+   *          column reference inside a UNNEST array argument
+   * @return the referenced column's declared schema, or null when unknown
+   */
+  private Schema unnestColumnSchema(List<ArrayQueryValidation.ScopeLevel> levels, Column column) {
+    return ArrayQueryValidation.columnSchema(levels, column, this::outerColumnSchema, this::tableSchema);
+  }
+
+  /**
+   * Resolves a local source table's schema through this executor's source schema
+   * resolver.
+   *
+   * @param table
+   *          local table reference
+   * @return the source schema, or null when unknown
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when this executor has no source schema
+   *           resolver
+   */
+  private Schema tableSchema(Table table) {
+    if (tableSchemas == null) {
+      throw SqlExceptions.syntaxFailure("Resolving UNNEST column schemas requires a source schema resolver");
+    }
+    return tableSchemas.apply(table);
+  }
+
+  /**
+   * Collects the enclosing scope steps for every UNNEST source in a candidate.
+   *
+   * @param select
+   *          candidate subquery
+   * @return the enclosing scope steps of each UNNEST, outermost first
+   */
+  private Map<TableFunction, List<ArrayQueryValidation.ScopeLevel>> unnestScopes(Select select) {
+    Map<TableFunction, List<ArrayQueryValidation.ScopeLevel>> scopes = new IdentityHashMap<>();
+    collectUnnestScopes(select, List.of(), scopes);
+    return scopes;
+  }
+
+  /**
+   * Walks query branches recording the lexical WITH visibility of 7.13 SR 3e-f: a
+   * CTE body sees preceding sibling declarations, or the whole WITH list when the
+   * clause is RECURSIVE, but never the declaring SELECT's FROM inputs.
+   *
+   * @param select
+   *          query node to visit
+   * @param enclosing
+   *          enclosing scope steps outermost first
+   * @param scopes
+   *          map collecting enclosing scope steps per UNNEST source
+   */
+  private void collectUnnestScopes(Select select, List<ArrayQueryValidation.ScopeLevel> enclosing,
+      Map<TableFunction, List<ArrayQueryValidation.ScopeLevel>> scopes) {
+    if (select instanceof ParenthesedSelect nested) {
+      collectUnnestScopes(nested.getSelect(), withOnlyScope(enclosing, nested.getWithItemsList()), scopes);
+    } else if (select instanceof SetOperationList set) {
+      List<ArrayQueryValidation.ScopeLevel> branches = withOnlyScope(enclosing, set.getWithItemsList());
+      set.getSelects().forEach(branch -> collectUnnestScopes(branch, branches, scopes));
+    } else if (select instanceof PlainSelect plain) {
+      List<WithItem<?>> withItems = plain.getWithItemsList();
+      List<ArrayQueryValidation.ScopeLevel> levels = new ArrayList<>(enclosing);
+      levels.add(new ArrayQueryValidation.ScopeLevel(withItems, plain));
+      collectUnnestFrom(plain.getFromItem(), plain.getJoins(), levels, scopes);
+      if (withItems != null && !withItems.isEmpty()) {
+        boolean recursive = JSqlParserSupport.isRecursiveWith(withItems);
+        for (int index = 0; index < withItems.size(); index++) {
+          WithItem<?> cte = withItems.get(index);
+          List<WithItem<?>> visible = recursive ? withItems : withItems.subList(0, index);
+          List<ArrayQueryValidation.ScopeLevel> bodyLevels = new ArrayList<>(enclosing);
+          bodyLevels.add(new ArrayQueryValidation.ScopeLevel(visible, null));
+          collectUnnestScopes(cte.getSelect(), bodyLevels, scopes);
+        }
+      }
+    }
+  }
+
+  /**
+   * Prepends a WITH-only scope step when a query node carries WITH declarations.
+   *
+   * @param enclosing
+   *          enclosing scope steps outermost first
+   * @param withItems
+   *          WITH declarations to add, possibly null or empty
+   * @return the enclosing steps followed by the WITH-only step
+   */
+  private List<ArrayQueryValidation.ScopeLevel> withOnlyScope(List<ArrayQueryValidation.ScopeLevel> enclosing,
+      List<WithItem<?>> withItems) {
+    if (withItems == null || withItems.isEmpty()) {
+      return enclosing;
+    }
+    List<ArrayQueryValidation.ScopeLevel> levels = new ArrayList<>(enclosing);
+    levels.add(new ArrayQueryValidation.ScopeLevel(withItems, null));
+    return levels;
+  }
+
+  /**
+   * Records UNNEST sources in one FROM item and its joins and descends into
+   * derived tables and parenthesized FROM groups.
+   *
+   * @param from
+   *          base FROM item, possibly null
+   * @param joins
+   *          joins at the same query level, possibly null
+   * @param levels
+   *          enclosing scope steps outermost first
+   * @param scopes
+   *          map collecting enclosing scope steps per UNNEST source
+   */
+  private void collectUnnestFrom(FromItem from, List<Join> joins, List<ArrayQueryValidation.ScopeLevel> levels,
+      Map<TableFunction, List<ArrayQueryValidation.ScopeLevel>> scopes) {
+    collectUnnestItem(from, levels, scopes);
+    if (joins != null) {
+      joins.forEach(join -> collectUnnestItem(join.getFromItem(), levels, scopes));
+    }
+  }
+
+  /**
+   * Records one FROM item when it is a UNNEST source or contains nested scopes.
+   *
+   * @param item
+   *          FROM item, possibly null
+   * @param levels
+   *          enclosing scope steps outermost first
+   * @param scopes
+   *          map collecting enclosing scope steps per UNNEST source
+   */
+  private void collectUnnestItem(FromItem item, List<ArrayQueryValidation.ScopeLevel> levels,
+      Map<TableFunction, List<ArrayQueryValidation.ScopeLevel>> scopes) {
+    if (item instanceof TableFunction tableFunction) {
+      scopes.put(tableFunction, List.copyOf(levels));
+    } else if (item instanceof ParenthesedSelect derived) {
+      collectUnnestScopes(derived.getSelect(), levels, scopes);
+    } else if (item instanceof ParenthesedFromItem group) {
+      collectUnnestFrom(group.getFromItem(), group.getJoins(), levels, scopes);
+    }
   }
 
   /**
@@ -636,7 +900,7 @@ public final class SubqueryExecutor implements AutoCloseable {
         if (existenceOnly) {
           return new SubqueryResult(List.of(), rs.next() ? List.of(List.of()) : List.of());
         }
-        return consume(rs, projectionSchema(sql, prepared));
+        return consume(sql, rs, projectionSchema(sql, prepared), prepared);
       }
     } catch (SQLException | RuntimeException e) {
       // The description may be rewritten SQL carrying private correlated
@@ -648,15 +912,20 @@ public final class SubqueryExecutor implements AutoCloseable {
   /**
    * Captures a per-call result without retaining a live reader.
    *
+   * @param sql
+   *          stable executable query shape used to cache field declarations
    * @param rs
    *          nested result owned by the caller
    * @param projectionSchema
    *          first projection declaration resolved in the active inner scope
+   * @param prepared
+   *          executing statement whose row field declarations are available
    * @return materialized rows, labels, and temporal metadata
    * @throws SQLException
    *           if metadata or iteration fails
    */
-  private SubqueryResult consume(ResultSet rs, Schema projectionSchema) throws SQLException {
+  private SubqueryResult consume(String sql, ResultSet rs, Schema projectionSchema, PreparedStatement prepared)
+      throws SQLException {
     ResultSetMetaData meta = rs.getMetaData();
     int columnCount = meta.getColumnCount();
     List<String> columnLabels = new ArrayList<>(columnCount);
@@ -676,7 +945,13 @@ public final class SubqueryExecutor implements AutoCloseable {
       }
       rows.add(row);
     }
-    return new SubqueryResult(List.copyOf(columnLabels), List.copyOf(rows), projectionSchema);
+    List<Schema> fieldSchemas = projectionFieldSchemas.get(sql);
+    if (fieldSchemas == null && columnCount > 1 && prepared instanceof ProjectionSchemaProvider nested) {
+      fieldSchemas = nested.declaredProjectionSchemas();
+      projectionFieldSchemas.put(sql, fieldSchemas);
+    }
+    return new SubqueryResult(List.copyOf(columnLabels), List.copyOf(rows), projectionSchema,
+        fieldSchemas == null ? List.of() : fieldSchemas);
   }
 
   /**
@@ -708,6 +983,7 @@ public final class SubqueryExecutor implements AutoCloseable {
       projectionShapes.clear();
     }
     temporalDeclarations.clear();
+    projectionFieldSchemas.clear();
     cache.clear();
     existenceCache.clear();
     if (failure != null) {
@@ -1348,8 +1624,25 @@ public final class SubqueryExecutor implements AutoCloseable {
    *          list of rows, each row is a list of column values
    * @param projectionSchema
    *          first projection declaration from the bound inner scope, or null
+   * @param fieldSchemas
+   *          row field declarations in projection order, possibly empty
    */
-  public record SubqueryResult(List<String> columnLabels, List<List<Object>> rows, Schema projectionSchema) {
+  public record SubqueryResult(List<String> columnLabels, List<List<Object>> rows, Schema projectionSchema,
+      List<Schema> fieldSchemas) {
+
+    /**
+     * Creates a result with an optional scalar declaration.
+     *
+     * @param columnLabels
+     *          column labels
+     * @param rows
+     *          materialized rows
+     * @param projectionSchema
+     *          scalar projection declaration, or null
+     */
+    public SubqueryResult(List<String> columnLabels, List<List<Object>> rows, Schema projectionSchema) {
+      this(columnLabels, rows, projectionSchema, List.of());
+    }
 
     /**
      * Creates a result without an optional temporal declaration.
@@ -1372,10 +1665,15 @@ public final class SubqueryExecutor implements AutoCloseable {
      *          rows
      * @param projectionSchema
      *          first projection declaration, possibly null
+     * @param fieldSchemas
+     *          row field declarations in projection order, never null; entries may
+     *          be null when a declaration is unknown
      */
     public SubqueryResult {
       Objects.requireNonNull(columnLabels, "columnLabels");
       Objects.requireNonNull(rows, "rows");
+      Objects.requireNonNull(fieldSchemas, "fieldSchemas");
+      fieldSchemas = Collections.unmodifiableList(new ArrayList<>(fieldSchemas));
     }
 
     /**
@@ -1398,8 +1696,7 @@ public final class SubqueryExecutor implements AutoCloseable {
     /**
      * Validates single-column cardinality and returns the value of each row,
      * including for empty results used by scalar IN and quantified comparisons.
-     * Row-value predicates require degree-aware access to {@link #rows()}; this
-     * scalar accessor does not implement row-value comparisons (issue 388).
+     * Row-value predicates use degree-aware access to {@link #rows()} instead.
      *
      * @return list of values from the single column
      * @throws IllegalArgumentException

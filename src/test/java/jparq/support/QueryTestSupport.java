@@ -66,6 +66,83 @@ public final class QueryTestSupport {
   }
 
   /**
+   * Writes table {@code t(a, b)} with the nullable INTEGER pairs (1, 1), (2, 2),
+   * and (3, 3): a multirow two-column source for wildcard degree checks.
+   *
+   * @param directory
+   *          existing directory in which to create {@code t.parquet}
+   * @throws IOException
+   *           if fixture creation fails
+   */
+  public static void writePairFixture(Path directory) throws IOException {
+    Schema schema = SchemaBuilder.record("Pair").fields().optionalInt("a").optionalInt("b").endRecord();
+    var configuration = new Configuration(false);
+    var file = new org.apache.hadoop.fs.Path(directory.resolve("t.parquet").toUri());
+    try (var writer = AvroParquetWriter.<GenericRecord>builder(HadoopOutputFile.fromPath(file, configuration))
+        .withSchema(schema).withConf(configuration).build()) {
+      for (int i = 1; i <= 3; i++) {
+        var row = new GenericData.Record(schema);
+        row.put("a", i);
+        row.put("b", i);
+        writer.write(row);
+      }
+    }
+  }
+
+  /**
+   * Writes tables {@code a(id, recs)} with rows (1, 2, 3) whose {@code recs} hold
+   * one two-field row each, and {@code b(id, recs)} with rows (1, 2) whose
+   * {@code recs} hold one integer each: a subquery UNNEST over one table's
+   * {@code recs} sees a different declared width than the same column name
+   * declared outside it.
+   *
+   * @param directory
+   *          existing directory in which to create {@code a.parquet} and
+   *          {@code b.parquet}
+   * @throws IOException
+   *           if fixture creation fails
+   */
+  public static void writeNestedArrayFixture(Path directory) throws IOException {
+    Schema.Parser parser = new Schema.Parser();
+    Schema aSchema = parser.parse("{\"type\":\"record\",\"name\":\"A\",\"fields\":["
+        + "{\"name\":\"id\",\"type\":[\"null\",\"int\"],\"default\":null},{\"name\":\"recs\","
+        + "\"type\":[\"null\",{\"type\":\"array\",\"items\":{\"type\":\"record\",\"name\":\"Point\","
+        + "\"fields\":[{\"name\":\"x\",\"type\":[\"null\",\"int\"],\"default\":null},"
+        + "{\"name\":\"y\",\"type\":[\"null\",\"int\"],\"default\":null}]}}],\"default\":null}]}");
+    Schema bSchema = parser.parse("{\"type\":\"record\",\"name\":\"B\",\"fields\":["
+        + "{\"name\":\"id\",\"type\":[\"null\",\"int\"],\"default\":null},{\"name\":\"recs\","
+        + "\"type\":[\"null\",{\"type\":\"array\",\"items\":\"int\"}],\"default\":null}]}");
+    Schema rows = aSchema.getField("recs").schema().getTypes().stream()
+        .filter(type -> type.getType() == Schema.Type.ARRAY).findFirst().orElseThrow();
+    Schema point = rows.getElementType();
+    List<GenericRecord> aRows = new ArrayList<>();
+    for (int[] fields : List.of(new int[]{
+        1, 2
+    }, new int[]{
+        3, 4
+    }, new int[]{
+        5, 6
+    })) {
+      var element = new GenericData.Record(point);
+      element.put("x", fields[0]);
+      element.put("y", fields[1]);
+      var row = new GenericData.Record(aSchema);
+      row.put("id", aRows.size() + 1);
+      row.put("recs", List.of(element));
+      aRows.add(row);
+    }
+    List<GenericRecord> bRows = new ArrayList<>();
+    for (int value : List.of(1, 2)) {
+      var row = new GenericData.Record(bSchema);
+      row.put("id", bRows.size() + 1);
+      row.put("recs", List.of(value));
+      bRows.add(row);
+    }
+    writeParquet(directory, "a", aSchema, aRows);
+    writeParquet(directory, "b", bSchema, bRows);
+  }
+
+  /**
    * Writes a single-column nullable INTEGER table to the given directory.
    *
    * @param directory
@@ -86,6 +163,32 @@ public final class QueryTestSupport {
       for (Integer value : values) {
         var row = new GenericData.Record(schema);
         row.put("n", value);
+        writer.write(row);
+      }
+    }
+  }
+
+  /**
+   * Writes one Parquet fixture file from prebuilt rows.
+   *
+   * @param directory
+   *          existing directory holding the fixture file
+   * @param table
+   *          table name, which also names the parquet file
+   * @param schema
+   *          record schema of the fixture
+   * @param rows
+   *          rows to write, in file order
+   * @throws IOException
+   *           if fixture creation fails
+   */
+  private static void writeParquet(Path directory, String table, Schema schema, List<GenericRecord> rows)
+      throws IOException {
+    var configuration = new Configuration(false);
+    var file = new org.apache.hadoop.fs.Path(directory.resolve(table + ".parquet").toUri());
+    try (var writer = AvroParquetWriter.<GenericRecord>builder(HadoopOutputFile.fromPath(file, configuration))
+        .withSchema(schema).withConf(configuration).build()) {
+      for (GenericRecord row : rows) {
         writer.write(row);
       }
     }

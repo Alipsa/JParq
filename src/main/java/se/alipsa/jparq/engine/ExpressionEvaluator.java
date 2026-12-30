@@ -203,6 +203,17 @@ public final class ExpressionEvaluator {
       return evalNot(not, rec);
     }
 
+    if (RowPredicates.handles(expr)) {
+      return RowPredicates.evaluate(expr, field -> {
+        Operand value = operand(field, rec);
+        return new TemporalOperands.Operand(value.value, value.schemaOrNull);
+      }, select -> executeCorrelatedSubquery(select, rec),
+          (left, right) -> compare(new Operand(left.value(), left.declaration()),
+              new Operand(right.value(), right.declaration())),
+          select -> subqueryExecutor == null ? null : subqueryExecutor.declaredDegree(select),
+          select -> subqueryExecutor == null ? null : subqueryExecutor.declaredColumnCount(select));
+    }
+
     // Null checks, LIKE, BETWEEN, IN
     if (expr instanceof IsNullExpression isNull) {
       return evalIsNull(isNull, rec);
@@ -588,10 +599,7 @@ public final class ExpressionEvaluator {
   private Operand operand(Expression e, GenericRecord rec) {
     Expression expr = unwrapParenthesis(e);
     if (expr instanceof ParenthesedExpressionList<?> pel) {
-      if (!pel.isEmpty()) {
-        return operand(pel.getFirst(), rec);
-      }
-      return new Operand(null, null);
+      throw SqlExceptions.syntaxFailure("Row value requires a row predicate: " + pel);
     }
     if (expr instanceof Column c) {
       String qualifier = c.getTable() == null ? null : c.getTable().getName();

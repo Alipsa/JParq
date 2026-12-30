@@ -133,13 +133,13 @@ public final class QuantifiedComparisons {
 
   /**
    * Identifies structured candidates that cannot participate in scalar
-   * comparison.
+   * comparison. Shared with {@link RowPredicates} for row quantification.
    *
    * @param value
    *          the candidate value
    * @return whether the value is an array, map, or record
    */
-  private static boolean isNonScalar(Object value) {
+  static boolean isNonScalar(Object value) {
     if (value instanceof TemporalOperands.Operand operand) {
       return isNonScalar(operand.value());
     }

@@ -109,6 +109,7 @@ import se.alipsa.jparq.engine.ParquetFilterBuilder;
 import se.alipsa.jparq.engine.ParquetTable;
 import se.alipsa.jparq.engine.PredicateColumnRenamer;
 import se.alipsa.jparq.engine.ProjectionFields;
+import se.alipsa.jparq.engine.ProjectionSchemaProvider;
 import se.alipsa.jparq.engine.QueryCancellation;
 import se.alipsa.jparq.engine.RecordReader;
 import se.alipsa.jparq.engine.RelationalKeys;
@@ -190,7 +191,7 @@ import se.alipsa.jparq.meta.InformationSchemaTables;
     "checkstyle:AbbreviationAsWordInName", "checkstyle:OverloadMethodsDeclarationOrder",
     "PMD.AvoidCatchingGenericException"
 })
-public class JParqPreparedStatement implements PreparedStatement {
+public class JParqPreparedStatement implements PreparedStatement, ProjectionSchemaProvider {
   private static final Logger LOG = LoggerFactory.getLogger(JParqPreparedStatement.class);
   private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ISO_LOCAL_DATE;
   private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ISO_LOCAL_TIME;
@@ -999,14 +1000,17 @@ public class JParqPreparedStatement implements PreparedStatement {
 
   /**
    * Resolves every projection column's interval or datetime declaration without
-   * reading rows, preparing each set operation branch only once.
+   * reading rows, preparing each set operation branch only once. Exposed to the
+   * engine through {@link ProjectionSchemaProvider} for subquery execution; not
+   * part of the JDBC API.
    *
    * @return declared schemas in projection order, empty when the statement has no
    *         resolvable select list
    * @throws SQLException
    *           if an input schema cannot be inspected
    */
-  List<Schema> declaredProjectionSchemas() throws SQLException {
+  @Override
+  public List<Schema> declaredProjectionSchemas() throws SQLException {
     if (setOperationQuery && parsedSetQuery != null) {
       List<Schema> common = null;
       for (SqlParser.SetComponent component : parsedSetQuery.components()) {
@@ -1331,7 +1335,7 @@ public class JParqPreparedStatement implements PreparedStatement {
             : executionPlans;
         try (var executor = new SubqueryExecutor(stmt.getConn(),
             sql -> prepareSubqueryStatement(sql, cteResults, inheritedCancellation, plans), this::subqueryTableColumns,
-            plans, reference -> columns.apply(correlatedColumn(reference)))) {
+            plans, reference -> columns.apply(correlatedColumn(reference)), null, true, this::subqueryTableSchema)) {
           return ArrayExpressionSchemas.resolve(expression, columns, executor::projectionResultSchema);
         }
       }
@@ -1633,7 +1637,8 @@ public class JParqPreparedStatement implements PreparedStatement {
   private SubqueryExecutor createSubqueryExecutor(QueryCancellation cancellation, SubqueryExecutor.ExecutionPlans plans,
       boolean executesRows) {
     return new SubqueryExecutor(stmt.getConn(), sql -> prepareSubqueryStatement(sql, cteResults, cancellation, plans),
-        this::subqueryTableColumns, plans, this::resolveOuterReference, sharedDeclarations, executesRows);
+        this::subqueryTableColumns, plans, this::resolveOuterReference, sharedDeclarations, executesRows,
+        this::subqueryTableSchema);
   }
 
   /**
@@ -3953,7 +3958,9 @@ public class JParqPreparedStatement implements PreparedStatement {
     Object evaluated;
     Schema arraySchema;
     try (var executor = new SubqueryExecutor(stmt.getConn(), sql -> prepareSubqueryStatement(sql, cteContext),
-        table -> subqueryTableColumns(table, cteContext, null))) {
+        table -> subqueryTableColumns(table, cteContext, null),
+        new SubqueryExecutor.ExecutionPlans(validatedTables, operandsPreValidated), null, null, true,
+        table -> subqueryTableSchema(table, cteContext, null))) {
       ValueExpressionEvaluator evaluator = new ValueExpressionEvaluator(literalSchema, executor);
       validateUnnestColumns(baseRef.unnest().expression());
       evaluated = evaluator.eval(baseRef.unnest().expression(), emptyRecord);
@@ -4608,7 +4615,7 @@ public class JParqPreparedStatement implements PreparedStatement {
     preceding.forEach(table -> columns.addAll(MaterializedNames.lookupIndex(table.schema()).keySet()));
     SubqueryExecutor.LateralQuery query;
     try (var executor = new SubqueryExecutor(stmt.getConn(), sqlText -> prepareSubqueryStatement(sqlText, cteResults),
-        this::subqueryTableColumns, executionPlans)) {
+        this::subqueryTableColumns, executionPlans, null, null, true, this::subqueryTableSchema)) {
       query = executor.lateral(ref, collectQualifiers(preceding), columns);
     }
     List<Schema> bindingSchemas = new ArrayList<>();
@@ -5377,6 +5384,20 @@ public class JParqPreparedStatement implements PreparedStatement {
       }
       return null;
     }
+  }
+
+  /**
+   * Resolves a subquery source schema during execution, the lookup prepare-time
+   * validation used: a materialized CTE visible to this statement contributes its
+   * schema, and any other name reads the statement's cached physical table, so a
+   * CTE shadowing a same-named table cannot misdeclare a row-predicate degree.
+   *
+   * @param table
+   *          local table reference
+   * @return its declared schema, or null when unknown
+   */
+  private Schema subqueryTableSchema(Table table) {
+    return subqueryTableSchema(table, cteResults, conf);
   }
 
   /**

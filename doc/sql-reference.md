@@ -530,8 +530,9 @@ SELECT a FROM employees e(a, b, c);                                 -- Parquet t
 - `ARRAY(<table subquery>)` requires degree one as well (6.38 SR 3a) and reports the same `42000` classification
   when the degree is known; an unresolvable wildcard degree defers to the runtime check.
 - A subquery opposite a row value — a parenthesized column list or an explicit `ROW(...)` constructor — is a row
-  subquery and keeps the runtime row-value rules tracked in #388. Parentheses around the subquery itself, as in
-  `((SELECT a, b))`, do not change this.
+  subquery. Both sides must have equal degrees; every field participates in the comparison. More than one row
+  raises `21000`, while an empty row subquery supplies a row of NULL fields (7.15 GR 2). Parentheses around the
+  subquery itself, as in `((SELECT a, b))`, do not change this.
 - Statements with `?` parameters, set operations, and correlated `LATERAL` bodies validate when the statement is
   executed rather than when it is prepared; both moments precede reading any row. Subqueries inside named `WINDOW`
   definitions are not validated (#638).
@@ -542,6 +543,15 @@ SELECT a FROM employees e(a, b, c);                                 -- Parquet t
 - Single-value `IN`/`NOT IN` and `ANY`/`SOME`/`ALL` subqueries require exactly one column, even for empty results.
   Extra columns raise `SQLSyntaxErrorException` with SQLState `42000` in `WHERE` and `HAVING`.
 - Column counts are validated during planning, before predicate pushdown or empty grouping can skip evaluation.
+- Row-value `IN`/`NOT IN` and `ANY`/`SOME`/`ALL` compare every corresponding field. The right operand of `IN` must
+  be a table subquery or a parenthesized value list; any other operand raises `42000` (8.4). The row degree must
+  match each list candidate, the subquery's declared column count, or an array operand's element degree, including
+  empty results; mismatches raise `42000`. A degree-one row quantifies over an `ANY`/`SOME`/`ALL` array operand
+  like a scalar, and a NULL array yields UNKNOWN. Equality is false if any field is unequal, true if all fields
+  are equal, and otherwise UNKNOWN. Ordering is lexicographic. ANY over an empty table or array is false and ALL
+  is true, including for NULL predicands (8.2 SR 1, GR 1b(i); 8.4 SR 5; 8.9 SR 1, GR 2).
+- Row-value `IS NULL` requires every field to be NULL, and `IS NOT NULL` requires every field to be non-NULL.
+  A partially NULL row satisfies neither predicate (8.8 GR 2b).
 - These predicates allow multiple rows. `EXISTS` allows multiple columns.
 - `EXISTS` and `NOT EXISTS` test row existence, including in correlated subqueries, `HAVING` predicates, and set
   operations.
@@ -1380,7 +1390,6 @@ These are known gaps relative to the SQL standard or expected behavior. Each is 
 | Window functions outside `SELECT` lists are not validated | [#350](https://github.com/Alipsa/JParq/issues/350) |
 | Scalar function result types (and `UNNEST` type propagation through them) | [#424](https://github.com/Alipsa/JParq/issues/424) |
 | Character metadata for concatenation and `CASE` | [#460](https://github.com/Alipsa/JParq/issues/460) |
-| Row value `IN`/`ANY`/`ALL` comparisons | [#388](https://github.com/Alipsa/JParq/issues/388) |
 | Some type checks run at execution instead of preparation | [#464](https://github.com/Alipsa/JParq/issues/464) |
 | Source-first `CONVERT` rejects NULL inputs and parameterized decimal targets | [#465](https://github.com/Alipsa/JParq/issues/465) |
 | Standard binary `SUBSTRING`, `POSITION`, `TRIM`, `OVERLAY`, and binary `LIKE` | [#461](https://github.com/Alipsa/JParq/issues/461) |
