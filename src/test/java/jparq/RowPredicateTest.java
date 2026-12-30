@@ -654,6 +654,53 @@ class RowPredicateTest {
   }
 
   /**
+   * Resolves UNNEST arguments inside a candidate's CTE body against the WITH
+   * declarations visible there (7.13 SR 3e-f): preceding siblings in a
+   * non-recursive WITH, the whole WITH list in a WITH RECURSIVE clause (whose
+   * UNION column types come from the anchor branch), and never the declaring
+   * SELECT's FROM inputs or same-named physical tables. Degree mismatches are
+   * rejected with SQLState 42000 in every pushdown setting (8.4 SR 2, 7.3 SR 1).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void resolvesSiblingAndRecursiveCteUnnestSchemas(boolean predicate, boolean projection) throws Exception {
+    writeNestedArrayFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    String siblingMismatch = "SELECT id FROM b WHERE id = 1 AND (id, 1) IN ((1, 1),"
+        + " (WITH k AS (SELECT id, recs FROM b),"
+        + " c AS (SELECT r.* FROM k x, UNNEST(x.recs) AS r WHERE x.id = 2) SELECT * FROM c))";
+    String recursiveMismatch = "SELECT id FROM b WHERE id = 1 AND (id, 1) IN ((1, 1),"
+        + " (WITH RECURSIVE q(k, v) AS (SELECT 1, recs FROM b WHERE id = 2"
+        + " UNION ALL SELECT k + 1, v FROM q WHERE k < 1)" + " SELECT r.* FROM q x, UNNEST(x.v) AS r))";
+    String shadowedSiblingValid = "SELECT id FROM b WHERE ROW(id) IN (1," + " (WITH a AS (SELECT id, recs FROM b),"
+        + " c AS (SELECT r.* FROM a x, UNNEST(x.recs) AS r WHERE x.id = 2) SELECT * FROM c)) ORDER BY id";
+    String recursiveValid = "SELECT id FROM b WHERE ROW(id) IN (1,"
+        + " (WITH RECURSIVE q(k, v) AS (SELECT 1, recs FROM b WHERE id = 2"
+        + " UNION ALL SELECT k + 1, v FROM q WHERE k < 1)" + " SELECT r.* FROM q x, UNNEST(x.v) AS r)) ORDER BY id";
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        for (String sql : List.of(siblingMismatch, recursiveMismatch)) {
+          var error = assertThrows(SQLException.class, () -> rows(connection, sql, prepared), sql);
+          assertEquals("42000", error.getSQLState(), sql);
+          assertTrue(error.getMessage().contains("Row predicate degree mismatch: 2 versus 1"), error.getMessage());
+        }
+        assertEquals(List.of(List.of(1), List.of(2)), rows(connection, shadowedSiblingValid, prepared),
+            shadowedSiblingValid);
+        assertEquals(List.of(List.of(1), List.of(2)), rows(connection, recursiveValid, prepared), recursiveValid);
+      }
+    }
+  }
+
+  /**
    * Resolves row-predicate CTE schemas inside a literal UNNEST array argument,
    * which is evaluated by its own executor at prepare time: a visible CTE
    * shadowing a physical table must supply the candidate's degree there too (8.4

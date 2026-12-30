@@ -516,13 +516,29 @@ public final class ArrayQueryValidation {
   }
 
   /**
-   * Resolves one column reference in the lexical scope of a chain of query levels
-   * ordered outermost first, applying local inputs and WITH declarations at each
-   * level before falling back to the enclosing scope's columns. Derived tables,
-   * CTE projections, and table functions resolve through their declared schemas.
+   * One lexical scope step when resolving a column reference: the WITH
+   * declarations visible at that step and, separately, the SELECT body whose FROM
+   * inputs are visible there. A WITH-only step exposes sibling CTE declarations
+   * without exposing the declaring query's FROM inputs.
+   *
+   * @param withItems
+   *          WITH declarations visible at this step, possibly null or empty
+   * @param from
+   *          SELECT body whose FROM inputs are visible at this step, or null for
+   *          a WITH-only step
+   */
+  record ScopeLevel(List<WithItem<?>> withItems, PlainSelect from) {
+  }
+
+  /**
+   * Resolves one column reference in the lexical scope of a chain of scope steps
+   * ordered outermost first, applying visible WITH declarations and, when
+   * present, local FROM inputs at each step before falling back to the enclosing
+   * scope's columns. Derived tables, CTE projections, and table functions resolve
+   * through their declared schemas.
    *
    * @param levels
-   *          enclosing query levels outermost first, ending with the level where
+   *          enclosing scope steps outermost first, ending with the step where
    *          the reference appears
    * @param column
    *          column reference to resolve
@@ -532,11 +548,16 @@ public final class ArrayQueryValidation {
    *          source table schema resolver, returning null for unknown tables
    * @return the column's declared schema, or null when unknown
    */
-  static Schema columnSchema(List<PlainSelect> levels, Column column, Function<Column, Schema> outerColumns,
+  static Schema columnSchema(List<ScopeLevel> levels, Column column, Function<Column, Schema> outerColumns,
       Function<Table, Schema> tables) {
     Scope scope = new Scope(outerColumns, tables, Map.of(), new HashSet<>(), true, false);
-    for (PlainSelect level : levels) {
-      scope = localScope(level, withDeclarations(level, scope));
+    for (ScopeLevel level : levels) {
+      Map<Identifier, WithItem<?>> ctes = new HashMap<>(scope.ctes());
+      if (level.withItems() != null) {
+        level.withItems().forEach(cte -> ctes.put(Identifier.of(cte.getAliasName()), cte));
+      }
+      Scope merged = new Scope(scope.columns(), scope.tables(), ctes, scope.resolving(), scope.bound(), false);
+      scope = level.from() == null ? merged : localScope(level.from(), merged);
     }
     return scope.columns().apply(column);
   }
@@ -815,6 +836,11 @@ public final class ArrayQueryValidation {
       Scope inherited = withDeclarations(query, outer);
       if (query instanceof ParenthesedSelect nested) {
         return projectedColumn(nested.getSelect(), name, aliases, inherited);
+      }
+      if (query instanceof SetOperationList set) {
+        return set.getSelects().isEmpty()
+            ? new Binding(true, null)
+            : projectedColumn(set.getSelects().getFirst(), name, aliases, inherited);
       }
       if (query instanceof PlainSelect plain) {
         if (!aliases.isEmpty()

@@ -131,4 +131,30 @@ class SubqueryColumnResolutionTest {
     }
     verifyNoInteractions(connection);
   }
+
+  @Test
+  void cteBodiesResolveVisibleSiblingsAndRecursiveUnionsWithoutPhysicalFallback() throws Exception {
+    var connection = mock(JParqConnection.class);
+    Schema ints = new Schema.Parser().parse(
+        "{\"type\":\"record\",\"name\":\"B\",\"fields\":[" + "{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"recs\","
+            + "\"type\":{\"type\":\"array\",\"items\":\"int\"}}]}");
+    Schema pairs = new Schema.Parser().parse("{\"type\":\"record\",\"name\":\"A\",\"fields\":["
+        + "{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"recs\",\"type\":{\"type\":\"array\",\"items\":{"
+        + "\"type\":\"record\",\"name\":\"Point\",\"fields\":[{\"name\":\"x\",\"type\":\"int\"},"
+        + "{\"name\":\"y\",\"type\":\"int\"}]}}}]}");
+    List<String> queries = List.of(
+        "WITH a AS (SELECT id, recs FROM b),"
+            + " c AS (SELECT r.* FROM a x, UNNEST(x.recs) AS r WHERE x.id = 2) SELECT * FROM c",
+        "WITH RECURSIVE q(k, v) AS (SELECT 1, recs FROM b WHERE id = 2"
+            + " UNION ALL SELECT k + 1, v FROM q WHERE k < 1)" + " SELECT r.* FROM q x, UNNEST(x.v) AS r");
+    try (var executor = new SubqueryExecutor(connection, null, table -> Set.of("id", "recs"),
+        new SubqueryExecutor.ExecutionPlans(), null, null, false,
+        table -> table.getName().equals("a") ? pairs : ints)) {
+      for (String sql : queries) {
+        var select = (Select) CCJSqlParserUtil.parse(sql);
+        assertEquals(1, executor.declaredColumnCount(select), sql);
+      }
+    }
+    verifyNoInteractions(connection);
+  }
 }

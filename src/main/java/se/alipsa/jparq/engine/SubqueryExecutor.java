@@ -319,24 +319,25 @@ public final class SubqueryExecutor implements AutoCloseable {
    */
   public Integer declaredColumnCount(Select select) {
     return declaredColumnCounts.computeIfAbsent(select, key -> {
-      Map<TableFunction, List<PlainSelect>> scopes = unnestScopes(key);
+      Map<TableFunction, List<ArrayQueryValidation.ScopeLevel>> scopes = unnestScopes(key);
       return Optional.ofNullable(SubqueryDegreeValidation.declaredDegree(key, tableColumns,
           tableFunction -> candidateUnnestWidth(tableFunction, scopes)));
     }).orElse(null);
   }
 
   /**
-   * Resolves one UNNEST source's output width using the enclosing levels recorded
-   * for it in the candidate.
+   * Resolves one UNNEST source's output width using the enclosing scope steps
+   * recorded for it in the candidate.
    *
    * @param tableFunction
    *          UNNEST source in the candidate
    * @param scopes
-   *          enclosing levels keyed by UNNEST source
+   *          enclosing scope steps keyed by UNNEST source
    * @return UNNEST output width, or null when unknown
    */
-  private Integer candidateUnnestWidth(TableFunction tableFunction, Map<TableFunction, List<PlainSelect>> scopes) {
-    List<PlainSelect> levels = scopes.get(tableFunction);
+  private Integer candidateUnnestWidth(TableFunction tableFunction,
+      Map<TableFunction, List<ArrayQueryValidation.ScopeLevel>> scopes) {
+    List<ArrayQueryValidation.ScopeLevel> levels = scopes.get(tableFunction);
     return SubqueryDegreeValidation.unnestWidth(tableFunction,
         levels == null ? column -> null : column -> unnestColumnSchema(levels, column));
   }
@@ -362,16 +363,16 @@ public final class SubqueryExecutor implements AutoCloseable {
   }
 
   /**
-   * Resolves one column of a UNNEST array argument against the lexical query
-   * levels the argument can see, then against this executor's outer scope.
+   * Resolves one column of a UNNEST array argument against the lexical scope
+   * steps the argument can see, then against this executor's outer scope.
    *
    * @param levels
-   *          query levels enclosing the UNNEST, outermost first
+   *          scope steps enclosing the UNNEST, outermost first
    * @param column
    *          column reference inside a UNNEST array argument
    * @return the referenced column's declared schema, or null when unknown
    */
-  private Schema unnestColumnSchema(List<PlainSelect> levels, Column column) {
+  private Schema unnestColumnSchema(List<ArrayQueryValidation.ScopeLevel> levels, Column column) {
     return ArrayQueryValidation.columnSchema(levels, column, this::outerColumnSchema, this::tableSchema);
   }
 
@@ -394,43 +395,72 @@ public final class SubqueryExecutor implements AutoCloseable {
   }
 
   /**
-   * Collects the enclosing query levels for every UNNEST source in a candidate.
+   * Collects the enclosing scope steps for every UNNEST source in a candidate.
    *
    * @param select
    *          candidate subquery
-   * @return the enclosing levels of each UNNEST, outermost first
+   * @return the enclosing scope steps of each UNNEST, outermost first
    */
-  private Map<TableFunction, List<PlainSelect>> unnestScopes(Select select) {
-    Map<TableFunction, List<PlainSelect>> scopes = new IdentityHashMap<>();
+  private Map<TableFunction, List<ArrayQueryValidation.ScopeLevel>> unnestScopes(Select select) {
+    Map<TableFunction, List<ArrayQueryValidation.ScopeLevel>> scopes = new IdentityHashMap<>();
     collectUnnestScopes(select, List.of(), scopes);
     return scopes;
   }
 
   /**
-   * Walks query branches without treating sibling branches or the declaring
-   * SELECT's FROM inputs of a CTE body as enclosing scopes of nested sources.
+   * Walks query branches recording the lexical WITH visibility of 7.13 SR 3e-f: a
+   * CTE body sees preceding sibling declarations, or the whole WITH list when the
+   * clause is RECURSIVE, but never the declaring SELECT's FROM inputs.
    *
    * @param select
    *          query node to visit
    * @param enclosing
-   *          enclosing query levels outermost first
+   *          enclosing scope steps outermost first
    * @param scopes
-   *          map collecting enclosing levels per UNNEST source
+   *          map collecting enclosing scope steps per UNNEST source
    */
-  private void collectUnnestScopes(Select select, List<PlainSelect> enclosing,
-      Map<TableFunction, List<PlainSelect>> scopes) {
+  private void collectUnnestScopes(Select select, List<ArrayQueryValidation.ScopeLevel> enclosing,
+      Map<TableFunction, List<ArrayQueryValidation.ScopeLevel>> scopes) {
     if (select instanceof ParenthesedSelect nested) {
-      collectUnnestScopes(nested.getSelect(), enclosing, scopes);
+      collectUnnestScopes(nested.getSelect(), withOnlyScope(enclosing, nested.getWithItemsList()), scopes);
     } else if (select instanceof SetOperationList set) {
-      set.getSelects().forEach(branch -> collectUnnestScopes(branch, enclosing, scopes));
+      List<ArrayQueryValidation.ScopeLevel> branches = withOnlyScope(enclosing, set.getWithItemsList());
+      set.getSelects().forEach(branch -> collectUnnestScopes(branch, branches, scopes));
     } else if (select instanceof PlainSelect plain) {
-      List<PlainSelect> levels = new ArrayList<>(enclosing);
-      levels.add(plain);
+      List<WithItem<?>> withItems = plain.getWithItemsList();
+      List<ArrayQueryValidation.ScopeLevel> levels = new ArrayList<>(enclosing);
+      levels.add(new ArrayQueryValidation.ScopeLevel(withItems, plain));
       collectUnnestFrom(plain.getFromItem(), plain.getJoins(), levels, scopes);
-      if (plain.getWithItemsList() != null) {
-        plain.getWithItemsList().forEach(cte -> collectUnnestScopes(cte.getSelect(), enclosing, scopes));
+      if (withItems != null && !withItems.isEmpty()) {
+        boolean recursive = JSqlParserSupport.isRecursiveWith(withItems);
+        for (int index = 0; index < withItems.size(); index++) {
+          WithItem<?> cte = withItems.get(index);
+          List<WithItem<?>> visible = recursive ? withItems : withItems.subList(0, index);
+          List<ArrayQueryValidation.ScopeLevel> bodyLevels = new ArrayList<>(enclosing);
+          bodyLevels.add(new ArrayQueryValidation.ScopeLevel(visible, null));
+          collectUnnestScopes(cte.getSelect(), bodyLevels, scopes);
+        }
       }
     }
+  }
+
+  /**
+   * Prepends a WITH-only scope step when a query node carries WITH declarations.
+   *
+   * @param enclosing
+   *          enclosing scope steps outermost first
+   * @param withItems
+   *          WITH declarations to add, possibly null or empty
+   * @return the enclosing steps followed by the WITH-only step
+   */
+  private List<ArrayQueryValidation.ScopeLevel> withOnlyScope(List<ArrayQueryValidation.ScopeLevel> enclosing,
+      List<WithItem<?>> withItems) {
+    if (withItems == null || withItems.isEmpty()) {
+      return enclosing;
+    }
+    List<ArrayQueryValidation.ScopeLevel> levels = new ArrayList<>(enclosing);
+    levels.add(new ArrayQueryValidation.ScopeLevel(withItems, null));
+    return levels;
   }
 
   /**
@@ -442,12 +472,12 @@ public final class SubqueryExecutor implements AutoCloseable {
    * @param joins
    *          joins at the same query level, possibly null
    * @param levels
-   *          enclosing query levels outermost first
+   *          enclosing scope steps outermost first
    * @param scopes
-   *          map collecting enclosing levels per UNNEST source
+   *          map collecting enclosing scope steps per UNNEST source
    */
-  private void collectUnnestFrom(FromItem from, List<Join> joins, List<PlainSelect> levels,
-      Map<TableFunction, List<PlainSelect>> scopes) {
+  private void collectUnnestFrom(FromItem from, List<Join> joins, List<ArrayQueryValidation.ScopeLevel> levels,
+      Map<TableFunction, List<ArrayQueryValidation.ScopeLevel>> scopes) {
     collectUnnestItem(from, levels, scopes);
     if (joins != null) {
       joins.forEach(join -> collectUnnestItem(join.getFromItem(), levels, scopes));
@@ -460,12 +490,12 @@ public final class SubqueryExecutor implements AutoCloseable {
    * @param item
    *          FROM item, possibly null
    * @param levels
-   *          enclosing query levels outermost first
+   *          enclosing scope steps outermost first
    * @param scopes
-   *          map collecting enclosing levels per UNNEST source
+   *          map collecting enclosing scope steps per UNNEST source
    */
-  private void collectUnnestItem(FromItem item, List<PlainSelect> levels,
-      Map<TableFunction, List<PlainSelect>> scopes) {
+  private void collectUnnestItem(FromItem item, List<ArrayQueryValidation.ScopeLevel> levels,
+      Map<TableFunction, List<ArrayQueryValidation.ScopeLevel>> scopes) {
     if (item instanceof TableFunction tableFunction) {
       scopes.put(tableFunction, List.copyOf(levels));
     } else if (item instanceof ParenthesedSelect derived) {
