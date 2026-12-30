@@ -2,6 +2,8 @@ package se.alipsa.jparq.engine;
 
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -633,7 +635,11 @@ public final class SubqueryDegreeValidation {
    * @param unnestWidths
    *          UNNEST source width resolver
    * @return input degree, zero if the qualifier matches no input, or null for an
-   *         unresolved input or unsupported NATURAL JOIN
+   *         unresolved input or NATURAL common names that cannot be resolved
+   *         statically
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42702 when statically known NATURAL common names
+   *           are duplicated on either side (7.7 SR 9.a)
    */
   private static Integer inputDegree(FromItem first, List<Join> joins, String qualifier,
       Function<Table, Set<String>> columns, Map<Identifier, WithItem<?>> ctes,
@@ -642,22 +648,353 @@ public final class SubqueryDegreeValidation {
     if (count == null) {
       return null;
     }
+    List<String> leftNames = qualifier == null ? sourceColumnNames(first, null, columns, ctes, unnestWidths) : null;
     if (joins != null) {
       for (Join join : joins) {
-        if (join.isNatural()) {
-          return null;
-        }
-        Integer width = sourceDegree(join.getRightItem(), qualifier, columns, ctes, unnestWidths);
+        Integer width = sourceDegree(join.getFromItem(), qualifier, columns, ctes, unnestWidths);
         if (width == null) {
           return null;
         }
         count += width;
-        if (qualifier == null && join.getUsingColumns() != null) {
-          count -= join.getUsingColumns().size();
+        if (qualifier == null) {
+          List<String> rightNames = sourceColumnNames(join.getFromItem(), null, columns, ctes, unnestWidths);
+          if (join.isNatural()) {
+            int common = commonColumnCount(leftNames, rightNames);
+            if (common < 0) {
+              return null;
+            }
+            count -= common;
+          } else if (join.getUsingColumns() != null) {
+            count -= join.getUsingColumns().size();
+          }
+          leftNames = mergedLeftNames(leftNames, rightNames, join);
         }
       }
     }
     return count;
+  }
+
+  /**
+   * Resolves a source's visible output column names without executing rows, in
+   * projection order where known. Derived tables, CTEs, set operations, VALUES,
+   * and parenthesized groups are resolved from their select lists and source
+   * schemas. Unaliased computed items and unaliased VALUES use the engine's
+   * generated names; UNNEST without column aliases has unknown names.
+   *
+   * @param input
+   *          source input
+   * @param qualifier
+   *          optional source qualifier for qualified wildcards, or null
+   * @param columns
+   *          source column resolver
+   * @param ctes
+   *          visible CTE declarations
+   * @param unnestWidths
+   *          UNNEST source width resolver
+   * @return visible column names in source order, or null when unknown
+   */
+  private static List<String> sourceColumnNames(FromItem input, String qualifier, Function<Table, Set<String>> columns,
+      Map<Identifier, WithItem<?>> ctes, Function<TableFunction, Integer> unnestWidths) {
+    if (input == null) {
+      return List.of();
+    }
+    if (input instanceof ParenthesedFromItem group && input.getAlias() == null) {
+      return joinedColumnNames(group.getFromItem(), group.getJoins(), qualifier, columns, ctes, unnestWidths);
+    }
+    String name = input.getAlias() != null
+        ? input.getAlias().getName()
+        : input instanceof Table table ? table.getName() : null;
+    if (qualifier != null && !Identifier.of(qualifier).matches(Identifier.of(name))) {
+      return List.of();
+    }
+    if (input.getAlias() != null && input.getAlias().getAliasColumns() != null
+        && !input.getAlias().getAliasColumns().isEmpty()) {
+      List<String> names = new ArrayList<>();
+      input.getAlias().getAliasColumns().forEach(alias -> names.add(alias.name));
+      return names;
+    }
+    if (input instanceof ParenthesedSelect nested) {
+      return selectColumnNames(nested.getSelect(), columns, ctes, unnestWidths);
+    }
+    if (input instanceof Values values) {
+      return valuesColumnNames(values);
+    }
+    if (input instanceof ParenthesedFromItem group) {
+      return joinedColumnNames(group.getFromItem(), group.getJoins(), null, columns, ctes, unnestWidths);
+    }
+    if (input instanceof Table table) {
+      WithItem<?> cte = Identifier.of(table.getName()).resolve(ctes);
+      if (cte != null) {
+        if (cte.getWithItemList() != null && !cte.getWithItemList().isEmpty()) {
+          List<String> names = new ArrayList<>();
+          for (var item : cte.getWithItemList()) {
+            names.add(item.toString());
+          }
+          return names;
+        }
+        Map<Identifier, WithItem<?>> preceding = new LinkedHashMap<>(ctes);
+        preceding.remove(Identifier.of(cte.getAliasName()));
+        return selectColumnNames(cte.getSelect(), columns, preceding, unnestWidths);
+      }
+      Set<String> names = columns.apply(table);
+      return names == null ? null : new ArrayList<>(names);
+    }
+    return null;
+  }
+
+  /**
+   * Resolves the names produced by a SELECT's projection for wildcard name
+   * expansion, matching {@link #degree} scope handling.
+   *
+   * @param select
+   *          query whose output names are needed
+   * @param columns
+   *          source column resolver
+   * @param inherited
+   *          inherited CTE declarations
+   * @param unnestWidths
+   *          UNNEST source width resolver
+   * @return output column names, or null when any name cannot be determined
+   */
+  private static List<String> selectColumnNames(Select select, Function<Table, Set<String>> columns,
+      Map<Identifier, WithItem<?>> inherited, Function<TableFunction, Integer> unnestWidths) {
+    Map<Identifier, WithItem<?>> ctes = declarations(select, inherited);
+    if (select instanceof ParenthesedSelect nested) {
+      return selectColumnNames(nested.getSelect(), columns, ctes, unnestWidths);
+    }
+    if (select instanceof SetOperationList set) {
+      return selectColumnNames(set.getSelects().getFirst(), columns, ctes, unnestWidths);
+    }
+    if (select instanceof Values values) {
+      return valuesColumnNames(values);
+    }
+    if (!(select instanceof PlainSelect plain)) {
+      return null;
+    }
+    List<String> names = new ArrayList<>();
+    for (var item : plain.getSelectItems()) {
+      Expression expression = item.getExpression();
+      if (expression instanceof AllColumns) {
+        String qualifier = expression instanceof AllTableColumns all ? all.getTable().getName() : null;
+        List<String> wildcard = joinedColumnNames(plain.getFromItem(), plain.getJoins(), qualifier, columns, ctes,
+            unnestWidths);
+        if (wildcard == null || qualifier != null && wildcard.isEmpty()) {
+          return null;
+        }
+        names.addAll(wildcard);
+      } else if (item.getAlias() != null) {
+        names.add(item.getAlias().getName());
+      } else if (expression instanceof Column column) {
+        names.add(column.getColumnName());
+      } else {
+        // Same generated label as SqlParser.parseProjectionList.
+        names.add(expression.toString());
+      }
+    }
+    return names;
+  }
+
+  /**
+   * Resolves the default column names of a VALUES constructor without column
+   * aliases ({@code column1..columnN}), matching SqlParser's VALUES naming.
+   *
+   * @param values
+   *          VALUES constructor
+   * @return generated column names in ordinal order
+   */
+  private static List<String> valuesColumnNames(Values values) {
+    ExpressionList<?> expressions = values.getExpressions();
+    if (expressions == null || expressions.isEmpty()) {
+      return List.of();
+    }
+    int width = expressions.getFirst() instanceof ExpressionList<?> row ? row.size() : expressions.size();
+    List<String> names = new ArrayList<>(width);
+    for (int i = 0; i < width; i++) {
+      names.add("column" + (i + 1));
+    }
+    return names;
+  }
+
+  /**
+   * Computes visible column names of a joined input for wildcard projections.
+   *
+   * @param first
+   *          first input
+   * @param joins
+   *          joined inputs, or null
+   * @param qualifier
+   *          wildcard qualifier, or null
+   * @param columns
+   *          source column resolver
+   * @param ctes
+   *          visible CTE declarations
+   * @param unnestWidths
+   *          UNNEST source width resolver
+   * @return visible column names, or null when unknown
+   */
+  private static List<String> joinedColumnNames(FromItem first, List<Join> joins, String qualifier,
+      Function<Table, Set<String>> columns, Map<Identifier, WithItem<?>> ctes,
+      Function<TableFunction, Integer> unnestWidths) {
+    List<String> left = sourceColumnNames(first, qualifier, columns, ctes, unnestWidths);
+    if (left == null) {
+      return null;
+    }
+    if (joins != null) {
+      for (Join join : joins) {
+        List<String> right = sourceColumnNames(join.getFromItem(), qualifier, columns, ctes, unnestWidths);
+        left = qualifier == null ? mergedLeftNames(left, right, join) : concatNames(left, right);
+        if (left == null) {
+          return null;
+        }
+      }
+    }
+    return left;
+  }
+
+  /**
+   * Concatenates two name lists, or returns null when either is absent.
+   *
+   * @param left
+   *          left names
+   * @param right
+   *          right names
+   * @return concatenated names, or null
+   */
+  private static List<String> concatNames(List<String> left, List<String> right) {
+    if (left == null || right == null) {
+      return null;
+    }
+    List<String> result = new ArrayList<>(left);
+    result.addAll(right);
+    return result;
+  }
+
+  /**
+   * Tracks the accumulated visible names after one join step. Natural joins place
+   * merged common names first per 7.7 SR 9.h; duplicate common names make static
+   * tracking defer (return null) to runtime validation.
+   *
+   * @param left
+   *          left accumulated names
+   * @param right
+   *          right input names
+   * @param join
+   *          join introducing the right input
+   * @return merged visible names, or null when unknown or deferred
+   */
+  private static List<String> mergedLeftNames(List<String> left, List<String> right, Join join) {
+    if (left == null || right == null) {
+      return null;
+    }
+    if (join.isNatural()) {
+      Map<String, Integer> leftCounts = groupCounts(left);
+      Map<String, Integer> rightCounts = groupCounts(right);
+      List<String> merged = new ArrayList<>();
+      for (String name : left) {
+        String key = naturalGroupKey(name);
+        int rightCount = rightCounts.getOrDefault(key, 0);
+        if (rightCount > 0 && leftCounts.get(key) == 1 && rightCount == 1) {
+          merged.add(name);
+        } else if (rightCount > 0) {
+          return null;
+        }
+      }
+      for (String name : left) {
+        String key = naturalGroupKey(name);
+        if (!rightCounts.containsKey(key)) {
+          merged.add(name);
+        }
+      }
+      for (String name : right) {
+        if (!leftCounts.containsKey(naturalGroupKey(name))) {
+          merged.add(name);
+        }
+      }
+      return merged;
+    }
+    if (join.getUsingColumns() != null && !join.getUsingColumns().isEmpty()) {
+      Set<String> usingKeys = new HashSet<>();
+      for (Column column : join.getUsingColumns()) {
+        usingKeys.add(naturalGroupKey(column.getColumnName()));
+      }
+      List<String> merged = new ArrayList<>();
+      for (Column column : join.getUsingColumns()) {
+        merged.add(column.getColumnName());
+      }
+      for (String name : left) {
+        if (!usingKeys.contains(naturalGroupKey(name))) {
+          merged.add(name);
+        }
+      }
+      for (String name : right) {
+        if (!usingKeys.contains(naturalGroupKey(name))) {
+          merged.add(name);
+        }
+      }
+      return merged;
+    }
+    return concatNames(left, right);
+  }
+
+  /**
+   * Counts distinct common names shared by two NATURAL JOIN inputs. A duplicate
+   * common name violates 7.7 SR 9.a and is raised immediately as 42702 rather
+   * than deferred, so it is reported even when the query reads no rows.
+   *
+   * @param left
+   *          left accumulated names
+   * @param right
+   *          right input names
+   * @return common name count, or -1 when either name list is unknown
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42702 when a common name is duplicated on either
+   *           side
+   */
+  private static int commonColumnCount(List<String> left, List<String> right) {
+    if (left == null || right == null) {
+      return -1;
+    }
+    Map<String, Integer> leftCounts = groupCounts(left);
+    Map<String, Integer> rightCounts = groupCounts(right);
+    int common = 0;
+    for (var entry : leftCounts.entrySet()) {
+      Integer rightCount = rightCounts.get(entry.getKey());
+      if (rightCount != null) {
+        if (entry.getValue() > 1 || rightCount > 1) {
+          String duplicate = left.stream().filter(name -> naturalGroupKey(name).equals(entry.getKey())).findFirst()
+              .orElse(entry.getKey());
+          throw SqlExceptions.ambiguousColumn(duplicate);
+        }
+        common++;
+      }
+    }
+    return common;
+  }
+
+  /**
+   * Counts names per quoting-equivalence group.
+   *
+   * @param names
+   *          source names
+   * @return map of group key to occurrence count
+   */
+  private static Map<String, Integer> groupCounts(List<String> names) {
+    Map<String, Integer> counts = new HashMap<>();
+    for (String name : names) {
+      counts.merge(naturalGroupKey(name), 1, Integer::sum);
+    }
+    return counts;
+  }
+
+  /**
+   * Computes the column equivalence group key of a SQL column name.
+   *
+   * @param name
+   *          SQL column name, optionally delimited
+   * @return equivalence group key
+   */
+  private static String naturalGroupKey(String name) {
+    return ColumnMappingUtil.canonicalGroupKey(Identifier.lookupKey(name));
   }
 
   /**

@@ -328,7 +328,7 @@ public final class JoinRecordReader implements RecordReader, ColumnMappingProvid
           if (usingColumn == null || usingColumn.isBlank()) {
             continue;
           }
-          String normalized = Identifier.lookupKey(usingColumn);
+          String normalized = ColumnMappingUtil.canonicalGroupKey(Identifier.lookupKey(usingColumn));
           if (normalized == null) {
             continue;
           }
@@ -390,9 +390,10 @@ public final class JoinRecordReader implements RecordReader, ColumnMappingProvid
       if (direct != null && MaterializedNames.isVisible(direct)) {
         return direct.name();
       }
+      String groupKey = ColumnMappingUtil.canonicalGroupKey(Identifier.lookupKey(column));
       for (Schema.Field field : schema.getFields()) {
         if (MaterializedNames.isVisible(field)
-            && Identifier.lookupKey(column).equals(Identifier.lookupKey(MaterializedNames.sqlLabel(field)))) {
+            && groupKey.equals(ColumnMappingUtil.canonicalGroupKey(MaterializedNames.lookupKey(field)))) {
           return field.name();
         }
       }
@@ -483,6 +484,96 @@ public final class JoinRecordReader implements RecordReader, ColumnMappingProvid
     canonical = MaterializedNames.sqlReference(context.schema(), name, canonical);
     Schema.Field field = canonical == null ? null : context.schema().getField(canonical);
     return field == null ? null : field.schema();
+  }
+
+  /**
+   * Common columns and merged visible row type produced by one
+   * {@code NATURAL JOIN} step.
+   *
+   * @param usingColumns
+   *          common column physical field names in left ordinal order, for
+   *          resolution against both input schemas
+   * @param rowTypeFields
+   *          visible fields of the joined row type in 7.7 SR 9.h order
+   */
+  public record NaturalColumns(List<String> usingColumns, List<Schema.Field> rowTypeFields) {
+    /** Copies the lists so the value stays immutable. */
+    public NaturalColumns {
+      usingColumns = List.copyOf(usingColumns);
+      rowTypeFields = List.copyOf(rowTypeFields);
+    }
+  }
+
+  /**
+   * Resolves one {@code NATURAL JOIN} step against the left row type (7.7 SR 9).
+   * Field names match under the same quoting equivalence the column mappings use
+   * (delimited lowercase names match unquoted lowercase names; delimited
+   * mixed-case names match only themselves). Only SQL-visible fields participate,
+   * so qualified-only fields retained for {@code a.c} references never become
+   * join keys. A common column name matching more than one field on either side
+   * is rejected as ambiguous per 7.7 SR 9.a.
+   *
+   * @param leftFields
+   *          visible fields of the accumulated left row type in ordinal order
+   * @param rightSchema
+   *          schema of the right join input
+   * @return common column labels for {@code usingColumns} and the merged visible
+   *         row type fields
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42702 if a common name is ambiguous on either
+   *           side
+   */
+  public static NaturalColumns naturalColumns(List<Schema.Field> leftFields, Schema rightSchema) {
+    List<Schema.Field> leftVisible = new ArrayList<>();
+    if (leftFields != null) {
+      for (Schema.Field field : leftFields) {
+        if (MaterializedNames.isVisible(field)) {
+          leftVisible.add(field);
+        }
+      }
+    }
+    List<Schema.Field> rightVisible = new ArrayList<>();
+    if (rightSchema != null) {
+      for (Schema.Field field : rightSchema.getFields()) {
+        if (MaterializedNames.isVisible(field)) {
+          rightVisible.add(field);
+        }
+      }
+    }
+    Map<String, Integer> leftCounts = new HashMap<>();
+    for (Schema.Field field : leftVisible) {
+      leftCounts.merge(ColumnMappingUtil.canonicalGroupKey(MaterializedNames.lookupKey(field)), 1, Integer::sum);
+    }
+    Map<String, Integer> rightCounts = new HashMap<>();
+    for (Schema.Field field : rightVisible) {
+      rightCounts.merge(ColumnMappingUtil.canonicalGroupKey(MaterializedNames.lookupKey(field)), 1, Integer::sum);
+    }
+    List<Schema.Field> commonLeft = new ArrayList<>();
+    List<Schema.Field> leftOnly = new ArrayList<>();
+    List<String> using = new ArrayList<>();
+    for (Schema.Field field : leftVisible) {
+      String key = ColumnMappingUtil.canonicalGroupKey(MaterializedNames.lookupKey(field));
+      int rightCount = rightCounts.getOrDefault(key, 0);
+      if (rightCount == 0) {
+        leftOnly.add(field);
+      } else {
+        if (leftCounts.get(key) > 1 || rightCount > 1) {
+          throw SqlExceptions.ambiguousColumn(MaterializedNames.sqlLabel(field));
+        }
+        commonLeft.add(field);
+        using.add(field.name());
+      }
+    }
+    List<Schema.Field> rowType = new ArrayList<>(leftVisible.size() + rightVisible.size() - using.size());
+    rowType.addAll(commonLeft);
+    rowType.addAll(leftOnly);
+    for (Schema.Field field : rightVisible) {
+      String key = ColumnMappingUtil.canonicalGroupKey(MaterializedNames.lookupKey(field));
+      if (!leftCounts.containsKey(key)) {
+        rowType.add(field);
+      }
+    }
+    return new NaturalColumns(using, rowType);
   }
 
   private static SchemaContext buildSchema(List<JoinTable> tables, List<FieldMapping> mappings,

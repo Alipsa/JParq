@@ -338,9 +338,9 @@ public final class RowPredicates {
      * execution failure: reading the count never runs the candidate. A degree
      * mismatch breaks the syntax rules of 8.4 SR 2 with 7.3 SR 1, which the
      * evaluation-order freedom of 6.3.3.3 does not excuse; only a candidate whose
-     * degree no static lookup can resolve (an unsupported NATURAL JOIN, an unknown
-     * source) keeps the pull path's behavior, because there is then no degree error
-     * to report.
+     * degree no static lookup can resolve (an unresolved NATURAL JOIN source, an
+     * unknown source) keeps the pull path's behavior, because there is then no
+     * degree error to report.
      *
      * @param degree
      *          predicand degree

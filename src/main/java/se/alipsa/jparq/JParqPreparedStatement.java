@@ -1150,7 +1150,7 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
       }
       if (schema != null) {
         if (result != null) {
-          if (input.usingColumns().stream()
+          if (!input.naturalJoin() && input.usingColumns().stream()
               .noneMatch(name -> Identifier.of(name).matches(Identifier.of(column.getColumnName())))) {
             return null;
           }
@@ -3317,11 +3317,60 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
       registerQualifierIndexes(qualifierIndex, table, tables.size() - 1);
     }
     try (var executor = createSubqueryExecutor(cancellation)) {
+      tables = resolveNaturalUsingColumns(references, tables);
       validateJoinConditions(tables);
       return new JoinRecordReader(tables, executor);
     } catch (IllegalArgumentException e) {
       throw SqlExceptions.wrap("Failed to build join reader", e);
     }
+  }
+
+  /**
+   * Resolves each {@code NATURAL JOIN} participant's common columns now that all
+   * input schemas are materialized, and merges them like a {@code USING} list
+   * (7.7 SR 9, GR 1.c). Matching runs through the reader's {@code usingColumns}
+   * path rather than an {@code ON} expression so NULL keys never match and outer
+   * joins coalesce the merged column.
+   *
+   * @param references
+   *          table references at this join level
+   * @param tables
+   *          materialized join inputs in declaration order
+   * @return join inputs with resolved NATURAL common columns
+   */
+  private static List<JoinRecordReader.JoinTable> resolveNaturalUsingColumns(List<SqlParser.TableReference> references,
+      List<JoinRecordReader.JoinTable> tables) {
+    List<Schema.Field> leftFields = null;
+    List<JoinRecordReader.JoinTable> resolved = new ArrayList<>(tables.size());
+    for (int index = 0; index < tables.size(); index++) {
+      JoinRecordReader.JoinTable table = tables.get(index);
+      if (index == 0) {
+        leftFields = visibleFields(table.schema());
+        resolved.add(table);
+        continue;
+      }
+      if (!references.get(index).naturalJoin()) {
+        leftFields.addAll(visibleFields(table.schema()));
+        resolved.add(table);
+        continue;
+      }
+      JoinRecordReader.NaturalColumns natural = JoinRecordReader.naturalColumns(leftFields, table.schema());
+      leftFields = new ArrayList<>(natural.rowTypeFields());
+      resolved.add(new JoinRecordReader.JoinTable(table.tableName(), table.alias(), table.schema(), table.rows(),
+          table.joinType(), null, natural.usingColumns(), table.correlatedRowsSupplier(), table.nestedQualifiers()));
+    }
+    return List.copyOf(resolved);
+  }
+
+  /**
+   * Lists the SQL-visible fields of a join input schema.
+   *
+   * @param schema
+   *          join input schema
+   * @return mutable list of visible fields in ordinal order
+   */
+  private static List<Schema.Field> visibleFields(Schema schema) {
+    return schema.getFields().stream().filter(MaterializedNames::isVisible).collect(Collectors.toList());
   }
 
   /**

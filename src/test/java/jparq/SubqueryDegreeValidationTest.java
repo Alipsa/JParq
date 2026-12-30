@@ -1,8 +1,10 @@
 package jparq;
 
 import static jparq.support.QueryTestSupport.rows;
+import static jparq.support.QueryTestSupport.writeEmptyIntegerFixture;
 import static jparq.support.QueryTestSupport.writeIntegerFixture;
 import static jparq.support.QueryTestSupport.writeNestedArrayFixture;
+import static jparq.support.QueryTestSupport.writePairFixture;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -16,6 +18,7 @@ import java.sql.SQLException;
 import java.sql.SQLSyntaxErrorException;
 import java.util.List;
 import java.util.Set;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -470,10 +473,131 @@ class SubqueryDegreeValidationTest {
         assertEquals(List.of(List.of(1), List.of(1), List.of(2), List.of(3)),
             rows(connection, "SELECT n FROM o WHERE n IN (" + subquery + ") ORDER BY n", false));
       }
-      for (String subquery : List.of("SELECT x.* FROM o", "SELECT * FROM o a NATURAL JOIN o b")) {
-        var error = assertThrows(SQLException.class,
-            () -> rows(connection, "SELECT n FROM o WHERE n IN (" + subquery + ")", false));
-        assertFalse(error.getMessage().contains("Subquery must return exactly one column"), error.getMessage());
+      assertEquals(List.of(List.of(1), List.of(1), List.of(2), List.of(3)),
+          rows(connection, "SELECT n FROM o WHERE n IN (SELECT * FROM o a NATURAL JOIN o b) ORDER BY n", false));
+      var error = assertThrows(SQLException.class,
+          () -> rows(connection, "SELECT n FROM o WHERE n IN (SELECT x.* FROM o)", false));
+      assertFalse(error.getMessage().contains("Subquery must return exactly one column"), error.getMessage());
+    }
+  }
+
+  /**
+   * Resolves NATURAL JOIN wildcard degree from common columns and rejects a
+   * multi-column result in a single-column quantified comparison.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void rejectsMultiColumnNaturalJoinSubqueryDegree(boolean predicate, boolean projection) throws Exception {
+    writePairFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      String sql = "SELECT a FROM t WHERE a IN (SELECT * FROM t a NATURAL JOIN t b)";
+      for (boolean prepared : List.of(true, false)) {
+        var error = assertThrows(SQLSyntaxErrorException.class, () -> rows(connection, sql, prepared), sql);
+        assertEquals("42000", error.getSQLState(), sql);
+        assertTrue(error.getMessage().contains("exactly one column"), error.getMessage());
+      }
+    }
+  }
+
+  /**
+   * NATURAL JOIN wildcard degrees over derived tables and CTEs are resolved at
+   * prepare time even when the outer table is empty and no rows are pulled (#390
+   * review, #713).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "false,false"
+  })
+  void naturalJoinDerivedAndCteDegreesCheckedOnEmptyInput(boolean predicate, boolean projection) throws Exception {
+    writeEmptyIntegerFixture(directory);
+    writePairFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    List<String> degreeTwo = List.of(
+        "SELECT n FROM e WHERE n IN (SELECT * FROM (SELECT a, b FROM t) x NATURAL JOIN (SELECT a, b FROM t) y)",
+        "SELECT n FROM e WHERE n IN (WITH c AS (SELECT a, b FROM t) SELECT * FROM c x NATURAL JOIN t y)");
+    String degreeOne = "SELECT n FROM e WHERE n IN"
+        + " (SELECT * FROM (SELECT a FROM t) x NATURAL JOIN (SELECT a FROM t) y)";
+    try (var connection = DriverManager.getConnection(url)) {
+      for (String sql : degreeTwo) {
+        for (boolean prepared : List.of(true, false)) {
+          var error = assertThrows(SQLSyntaxErrorException.class, () -> rows(connection, sql, prepared), sql);
+          assertEquals("42000", error.getSQLState(), sql);
+        }
+      }
+      for (boolean prepared : List.of(true, false)) {
+        assertEquals(List.of(), rows(connection, degreeOne, prepared));
+      }
+    }
+  }
+
+  /**
+   * Duplicate NATURAL common names (7.7 SR 9.a) are reported as 42702 at prepare
+   * time even when an IN subquery reads zero rows from an empty outer table.
+   *
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @Test
+  void duplicateNaturalCommonNamesFailPrepareTimeOnEmptyInput() throws Exception {
+    writeEmptyIntegerFixture(directory);
+    writePairFixture(directory);
+    String outer = "SELECT n FROM e WHERE n IN (";
+    List<String> subqueries = List.of("SELECT * FROM t x CROSS JOIN t y NATURAL JOIN t z",
+        "SELECT * FROM t x JOIN t y USING (a) NATURAL JOIN t z",
+        "SELECT * FROM t x NATURAL JOIN (SELECT a, b AS a FROM t) y");
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      for (String subquery : subqueries) {
+        String sql = outer + subquery + ")";
+        for (boolean prepared : List.of(true, false)) {
+          var error = assertThrows(SQLSyntaxErrorException.class, () -> rows(connection, sql, prepared), sql);
+          assertEquals("42702", error.getSQLState(), sql);
+        }
+      }
+    }
+  }
+
+  /**
+   * Generated names for unaliased VALUES columns ({@code column1..N}) and
+   * unaliased expressions participate in NATURAL common-name resolution, so
+   * multi-column results are rejected at prepare time on empty inputs.
+   *
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @Test
+  void naturalJoinGeneratedNamesResolveDegreesOnEmptyInput() throws Exception {
+    writeEmptyIntegerFixture(directory);
+    writePairFixture(directory);
+    List<String> nonUnitDegree = List.of("SELECT n FROM e WHERE n IN (SELECT * FROM (VALUES (1, 2)) x NATURAL JOIN t)",
+        "SELECT n FROM e WHERE n IN" + " (SELECT * FROM (SELECT a, a + 1 FROM t) x NATURAL JOIN (SELECT a FROM t) y)");
+    String unitDegree = "SELECT n FROM e WHERE n IN"
+        + " (SELECT * FROM (VALUES (1)) x NATURAL JOIN (SELECT 1 AS column1) y)";
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      for (String sql : nonUnitDegree) {
+        for (boolean prepared : List.of(true, false)) {
+          var error = assertThrows(SQLSyntaxErrorException.class, () -> rows(connection, sql, prepared), sql);
+          assertEquals("42000", error.getSQLState(), sql);
+        }
+      }
+      for (boolean prepared : List.of(true, false)) {
+        assertEquals(List.of(), rows(connection, unitDegree, prepared));
       }
     }
   }
@@ -482,11 +606,12 @@ class SubqueryDegreeValidationTest {
    * Leaves unresolved wildcard shapes to source and runtime validation.
    *
    * @param subquery
-   *          query with unknown source columns or an unsupported join shape
+   *          query with unknown source columns or an unresolvable NATURAL JOIN
+   *          source
    */
   @ParameterizedTest
   @ValueSource(strings = {
-      "SELECT x.* FROM unresolved x", "SELECT * FROM o a NATURAL JOIN o b"
+      "SELECT x.* FROM unresolved x", "SELECT * FROM o a NATURAL JOIN unresolved b"
   })
   void defersUnresolvedWildcardDegrees(String subquery) {
     var query = (SqlParser.Select) SqlParser.parseQuery("SELECT n FROM o WHERE n IN (" + subquery + ")");
