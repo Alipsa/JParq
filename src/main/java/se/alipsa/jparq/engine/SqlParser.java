@@ -551,14 +551,63 @@ public final class SqlParser {
    *          derived-table output names in ordinal order, empty when absent
    * @param joinGroup
    *          nested join participants, empty for an ordinary input
+   * @param naturalJoin
+   *          {@code true} when this participant is introduced by a
+   *          {@code NATURAL JOIN} clause, whose common columns are resolved once
+   *          input schemas are known
    */
   public record TableReference(String schemaName, String tableName, String tableAlias, JoinType joinType,
       Expression joinCondition, Select subquery, String subquerySql, CommonTableExpression commonTableExpression,
       List<String> usingColumns, ValueTableDefinition valueTable, UnnestDefinition unnest, boolean lateral,
-      TableSampleDefinition tableSample, List<String> columnAliases, List<TableReference> joinGroup) {
+      TableSampleDefinition tableSample, List<String> columnAliases, List<TableReference> joinGroup,
+      boolean naturalJoin) {
     /** Copies the nested inputs so a prepared join plan remains immutable. */
     public TableReference {
       joinGroup = List.copyOf(joinGroup);
+    }
+
+    /**
+     * Creates an ordinary reference without a NATURAL JOIN flag. Retains the
+     * signature for callers passing nested join groups.
+     *
+     * @param schemaName
+     *          referenced schema
+     * @param tableName
+     *          referenced table
+     * @param tableAlias
+     *          visible alias
+     * @param joinType
+     *          introducing join type
+     * @param joinCondition
+     *          ON predicate
+     * @param subquery
+     *          parsed derived query
+     * @param subquerySql
+     *          derived SQL
+     * @param commonTableExpression
+     *          referenced CTE
+     * @param usingColumns
+     *          merged columns
+     * @param valueTable
+     *          inline values
+     * @param unnest
+     *          table function
+     * @param lateral
+     *          whether correlated
+     * @param tableSample
+     *          sampling specification
+     * @param columnAliases
+     *          positional column aliases
+     * @param joinGroup
+     *          nested join participants
+     */
+    @SuppressWarnings("PMD.ExcessiveParameterList")
+    public TableReference(String schemaName, String tableName, String tableAlias, JoinType joinType,
+        Expression joinCondition, Select subquery, String subquerySql, CommonTableExpression commonTableExpression,
+        List<String> usingColumns, ValueTableDefinition valueTable, UnnestDefinition unnest, boolean lateral,
+        TableSampleDefinition tableSample, List<String> columnAliases, List<TableReference> joinGroup) {
+      this(schemaName, tableName, tableAlias, joinType, joinCondition, subquery, subquerySql, commonTableExpression,
+          usingColumns, valueTable, unnest, lateral, tableSample, columnAliases, joinGroup, false);
     }
 
     /**
@@ -600,7 +649,7 @@ public final class SqlParser {
         List<String> usingColumns, ValueTableDefinition valueTable, UnnestDefinition unnest, boolean lateral,
         TableSampleDefinition tableSample, List<String> columnAliases) {
       this(schemaName, tableName, tableAlias, joinType, joinCondition, subquery, subquerySql, commonTableExpression,
-          usingColumns, valueTable, unnest, lateral, tableSample, columnAliases, List.of());
+          usingColumns, valueTable, unnest, lateral, tableSample, columnAliases, List.of(), false);
     }
 
     /**
@@ -4774,7 +4823,8 @@ public final class SqlParser {
   private record GroupByInfo(List<Expression> expressions, List<List<Integer>> groupingSets) {
   }
 
-  private record JoinInfo(FromInfo table, Expression condition, JoinType joinType, List<String> usingColumns) {
+  private record JoinInfo(FromInfo table, Expression condition, JoinType joinType, List<String> usingColumns,
+      boolean naturalJoin) {
   }
 
   /**
@@ -4803,8 +4853,17 @@ public final class SqlParser {
     }
     List<JoinInfo> joinInfos = new ArrayList<>(joins.size());
     for (Join join : joins) {
-      if (join.isNatural()) {
-        throw new IllegalArgumentException("NATURAL JOIN is not supported");
+      boolean natural = join.isNatural();
+      if (natural) {
+        // 7.7 format: <natural join> takes only <join type> and <table factor>,
+        // never CROSS or an ON/USING <join specification>.
+        if (join.isCross()) {
+          throw SqlExceptions.syntaxFailure("NATURAL JOIN cannot be combined with CROSS JOIN");
+        }
+        if (join.getOnExpressions() != null && !join.getOnExpressions().isEmpty()
+            || join.getUsingColumns() != null && !join.getUsingColumns().isEmpty()) {
+          throw SqlExceptions.syntaxFailure("NATURAL JOIN cannot specify an ON or USING clause");
+        }
       }
       JoinType joinType;
       if (join.isFull()) {
@@ -4841,11 +4900,11 @@ public final class SqlParser {
           condition = combineExpressions(condition, on);
         }
       }
-      List<String> usingColumns = parseUsingColumns(join);
+      List<String> usingColumns = natural ? List.of() : parseUsingColumns(join);
       if (!usingColumns.isEmpty() && condition != null) {
         throw new IllegalArgumentException("JOIN cannot specify both USING and ON clauses");
       }
-      joinInfos.add(new JoinInfo(info, condition, joinType, usingColumns));
+      joinInfos.add(new JoinInfo(info, natural ? null : condition, joinType, usingColumns, natural));
     }
     return List.copyOf(joinInfos);
   }
@@ -4854,7 +4913,7 @@ public final class SqlParser {
     List<TableReference> refs = new ArrayList<>();
     refs.add(new TableReference(base.schemaName(), base.tableName(), base.tableAlias(), JoinType.BASE, null,
         base.innerSelect(), base.subquerySql(), base.commonTableExpression(), List.of(), base.valueTable(),
-        base.unnest(), base.lateral(), base.tableSample(), base.columnAliases(), base.joinGroup()));
+        base.unnest(), base.lateral(), base.tableSample(), base.columnAliases(), base.joinGroup(), false));
     if (joins != null) {
       for (JoinInfo join : joins) {
         FromInfo info = join.table();
@@ -4863,7 +4922,7 @@ public final class SqlParser {
         refs.add(new TableReference(info.schemaName(), info.tableName(), info.tableAlias(), join.joinType(),
             combinedCondition, info.innerSelect(), info.subquerySql(), info.commonTableExpression(),
             join.usingColumns(), info.valueTable(), info.unnest(), info.lateral(), info.tableSample(),
-            info.columnAliases(), info.joinGroup()));
+            info.columnAliases(), info.joinGroup(), join.naturalJoin()));
       }
     }
     return List.copyOf(refs);

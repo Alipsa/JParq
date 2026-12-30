@@ -637,6 +637,7 @@ public final class ArrayQueryValidation {
       return new Binding(true, null);
     }
     List<JoinRecordReader.JoinTable> tables = new ArrayList<>();
+    List<Schema.Field> leftFields = new ArrayList<>();
     List<FromItem> sources = inputs(query);
     for (int i = 0; i < sources.size(); i++) {
       FromItem input = sources.get(i);
@@ -658,11 +659,16 @@ public final class ArrayQueryValidation {
             : join.isRight()
                 ? SqlParser.JoinType.RIGHT_OUTER
                 : join.isLeft() ? SqlParser.JoinType.LEFT_OUTER : SqlParser.JoinType.INNER;
-        using = join.isNatural()
-            ? List.of(column.getColumnName())
-            : join.getUsingColumns() == null
-                ? List.of()
-                : join.getUsingColumns().stream().map(Column::getColumnName).toList();
+        if (join.isNatural()) {
+          using = JoinRecordReader.naturalUsingColumns(leftFields, schema);
+        } else if (join.getUsingColumns() != null) {
+          using = join.getUsingColumns().stream().map(Column::getColumnName).toList();
+        }
+      }
+      for (Schema.Field field : schema.getFields()) {
+        if (MaterializedNames.isVisible(field)) {
+          leftFields.add(field);
+        }
       }
       tables.add(new JoinRecordReader.JoinTable(table.getName(),
           input.getAlias() == null ? null : input.getAlias().getName(), schema, List.of(), type, null, using, null));

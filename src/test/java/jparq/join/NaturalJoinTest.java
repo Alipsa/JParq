@@ -1,0 +1,282 @@
+package jparq.join;
+
+import static java.util.Arrays.asList;
+import static jparq.support.QueryTestSupport.rows;
+import static jparq.support.QueryTestSupport.writeEmptyIntegerFixture;
+import static jparq.support.QueryTestSupport.writeIntegerFixture;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import java.nio.file.Path;
+import java.sql.DriverManager;
+import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/**
+ * Integration tests for {@code NATURAL JOIN} semantics (7.7 SR 9, GR 1) and its
+ * column-count validation in subqueries (issue #390).
+ */
+class NaturalJoinTest {
+
+  @TempDir
+  Path directory;
+
+  /**
+   * Reproduces the fixture and result from issue #390 on a physical Parquet
+   * table, and checks that the merged column is the only wildcard column.
+   *
+   * @param pushdown
+   *          whether predicate pushdown is enabled
+   * @throws Exception
+   *           if setup or querying fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void innerNaturalJoinMergesCommonColumn(boolean pushdown) throws Exception {
+    writeIntegerFixture(directory);
+    try (var connection = open(pushdown)) {
+      String sql = "SELECT * FROM o a NATURAL JOIN o b ORDER BY n";
+      assertEquals(List.of(List.of(1), List.of(1), List.of(1), List.of(1), List.of(2), List.of(3)),
+          rows(connection, sql, false), sql);
+      assertEquals(List.of(List.of(1), List.of(1), List.of(1), List.of(1), List.of(2), List.of(3)),
+          rows(connection, sql, true), sql);
+      try (var statement = connection.createStatement(); var result = statement.executeQuery(sql)) {
+        ResultSetMetaData meta = result.getMetaData();
+        assertEquals(1, meta.getColumnCount());
+        assertEquals("n", meta.getColumnLabel(1));
+      }
+      assertEquals(List.of(List.of(2), List.of(3)),
+          rows(connection, "SELECT n FROM o a NATURAL JOIN o b WHERE n > 1 ORDER BY n", true));
+      assertEquals(List.of(List.of(2, 2)),
+          rows(connection, "SELECT a.n, b.n FROM o a NATURAL JOIN o b WHERE n = 2", true));
+      assertEquals(List.of(List.of(1), List.of(1), List.of(1), List.of(1)),
+          rows(connection, "SELECT a.* FROM o a NATURAL JOIN o b WHERE n = 1 ORDER BY a.n", true));
+      assertEquals(List.of(List.of(1)),
+          rows(connection, "SELECT n FROM o a NATURAL JOIN o b GROUP BY n HAVING COUNT(*) = 4", true));
+    }
+  }
+
+  /**
+   * Verifies LEFT, RIGHT, and FULL NATURAL JOIN coalesce the merged key from the
+   * non-null side and null-extend non-common columns, including NULL join keys.
+   *
+   * @param pushdown
+   *          whether predicate pushdown is enabled
+   * @throws Exception
+   *           if setup or querying fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void outerNaturalJoinsCoalesceKeys(boolean pushdown) throws Exception {
+    String from = " FROM (VALUES (1, 'a1'), (2, 'a2'), (CAST(NULL AS INTEGER), 'a0')) a(x, l)"
+        + " %s JOIN (VALUES (2, 'b2'), (3, 'b3'), (CAST(NULL AS INTEGER), 'b0')) b(x, r)";
+    try (var connection = open(pushdown)) {
+      assertEquals(List.of(List.of(2, "a2", "b2")),
+          rows(connection, "SELECT *" + from.formatted("NATURAL") + " ORDER BY l", false));
+      assertEquals(List.of(asList(null, "a0", null), asList(1, "a1", null), asList(2, "a2", "b2")),
+          rows(connection, "SELECT *" + from.formatted("NATURAL LEFT") + " ORDER BY l", true));
+      assertEquals(List.of(asList(null, null, "b0"), asList(2, "a2", "b2"), asList(3, null, "b3")),
+          rows(connection, "SELECT *" + from.formatted("NATURAL RIGHT") + " ORDER BY r", true));
+      assertEquals(
+          List.of(asList(null, null, "b0"), asList(2, "a2", "b2"), asList(3, null, "b3"), asList(null, "a0", null),
+              asList(1, "a1", null)),
+          rows(connection, "SELECT *" + from.formatted("NATURAL FULL OUTER") + " ORDER BY r NULLS LAST, l", true));
+      assertEquals(List.of(asList(2, "a2", "b2")),
+          rows(connection, "SELECT *" + from.formatted("NATURAL FULL") + " WHERE x = 2", true));
+      assertEquals(List.of(asList(null, null, "b0"), asList(null, "a0", null)), rows(connection,
+          "SELECT *" + from.formatted("NATURAL FULL") + " WHERE x IS NULL ORDER BY l NULLS FIRST", true));
+    }
+  }
+
+  /**
+   * Checks 7.7 SR 9 column order: common columns in left ordinal order first,
+   * then remaining left columns, then remaining right columns.
+   *
+   * @param pushdown
+   *          whether predicate pushdown is enabled
+   * @throws Exception
+   *           if setup or querying fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void commonColumnsFollowLeftOrdinalOrder(boolean pushdown) throws Exception {
+    String sql = "SELECT * FROM (VALUES (1, 10, 100), (2, 20, 200)) l(b, a, c)"
+        + " NATURAL JOIN (VALUES (10, 1, 1000), (30, 3, 3000)) r(a, b, d)";
+    try (var connection = open(pushdown)) {
+      try (var statement = connection.createStatement(); var result = statement.executeQuery(sql)) {
+        List<String> labels = new ArrayList<>();
+        for (int i = 1; i <= result.getMetaData().getColumnCount(); i++) {
+          labels.add(result.getMetaData().getColumnLabel(i));
+        }
+        assertEquals(List.of("b", "a", "c", "d"), labels);
+        assertEquals(1, countRows(result));
+      }
+      assertEquals(List.of(List.of(1, 10, 100, 1000)), rows(connection, sql, false));
+      assertEquals(List.of(List.of(10, 1000, 100, 1)),
+          rows(connection, "SELECT a, r.d, c, l.b FROM (VALUES (1, 10, 100)) l(b, a, c)"
+              + " NATURAL JOIN (VALUES (10, 1, 1000)) r(a, b, d)", true));
+    }
+  }
+
+  /**
+   * A NATURAL JOIN without common columns uses Cartesian-product matching (7.7 GR
+   * 1.c), including outer-join behavior on empty inputs.
+   *
+   * @param pushdown
+   *          whether predicate pushdown is enabled
+   * @throws Exception
+   *           if setup or querying fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void noCommonColumnsActsAsCrossProduct(boolean pushdown) throws Exception {
+    try (var connection = open(pushdown)) {
+      assertEquals(List.of(List.of(1, 10), List.of(1, 20), List.of(2, 10), List.of(2, 20)), rows(connection,
+          "SELECT * FROM (VALUES (1), (2)) a(x)" + " NATURAL JOIN (VALUES (10), (20)) b(y) ORDER BY x, y", false));
+      assertEquals(List.of(asList(1, null)), rows(connection,
+          "SELECT * FROM (VALUES (1)) a(x) NATURAL LEFT JOIN" + " (SELECT CAST(NULL AS INTEGER) AS y WHERE 1 = 0) b",
+          true));
+    }
+  }
+
+  /**
+   * Later natural joins match common columns against the accumulated merged row
+   * type, and parenthesized groups expose merged columns to outer joins.
+   *
+   * @param pushdown
+   *          whether predicate pushdown is enabled
+   * @throws Exception
+   *           if setup or querying fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void chainedAndGroupedNaturalJoins(boolean pushdown) throws Exception {
+    writeIntegerFixture(directory);
+    try (var connection = open(pushdown)) {
+      assertEquals(List.of(List.of(1, 10)),
+          rows(connection, "SELECT * FROM (VALUES (1), (2)) a(x) NATURAL JOIN (VALUES (1, 10), (2, 20)) b(x, y)"
+              + " NATURAL JOIN (VALUES (10), (99)) c(y) ORDER BY x", false));
+      assertEquals(List.of(List.of(1), List.of(1)),
+          rows(connection, "SELECT g.n FROM ((VALUES (1), (2)) a(n) NATURAL JOIN (VALUES (1), (3)) b(n)) g"
+              + " NATURAL JOIN (VALUES (1), (1)) c(n) ORDER BY g.n", true));
+      assertEquals(List.of(List.of(2, "b", "c")),
+          rows(connection, "SELECT * FROM (VALUES (1, 'a'), (2, 'b')) t(x, label)"
+              + " NATURAL JOIN (VALUES (2, 'c'), (3, 'd')) u(x, other)", true));
+      assertEquals(List.of(List.of(1), List.of(2)),
+          rows(connection, "WITH b AS (SELECT n FROM o WHERE n <= 2) SELECT n FROM o a NATURAL JOIN b"
+              + " WHERE n IS NOT NULL GROUP BY n ORDER BY n", true));
+    }
+  }
+
+  /**
+   * Positional column aliases rename inputs before common columns are found, and
+   * derived tables over NATURAL JOINs export their merged schema.
+   *
+   * @throws Exception
+   *           if setup or querying fails
+   */
+  @Test
+  void columnAliasesAndDerivedNaturalJoins() throws Exception {
+    writeIntegerFixture(directory);
+    try (var connection = open(true)) {
+      assertEquals(List.of(List.of(1), List.of(1), List.of(1), List.of(1), List.of(2), List.of(3)),
+          rows(connection, "SELECT x FROM (SELECT * FROM o a(x) NATURAL JOIN o b(x)) d ORDER BY x", false));
+      assertEquals(25, rows(connection, "SELECT * FROM o a(x) NATURAL JOIN o b(n)", false).size());
+    }
+  }
+
+  /**
+   * The NATURAL JOIN example that motivated degree validation inside ARRAY
+   * subqueries (issues #389 and #390) now executes with a one-column degree.
+   *
+   * @throws Exception
+   *           if setup or querying fails
+   */
+  @Test
+  void arrayOfNaturalJoinSubqueryExecutes() throws Exception {
+    writeIntegerFixture(directory);
+    try (var connection = open(false);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT ARRAY(SELECT * FROM o a NATURAL JOIN o b ORDER BY n)")) {
+      result.next();
+      Object[] values = (Object[]) result.getArray(1).getArray();
+      assertEquals(List.of(1, 1, 1, 1, 2, 3),
+          Arrays.stream(values).map(Number.class::cast).map(Number::intValue).toList());
+    }
+  }
+
+  /**
+   * Invalid NATURAL JOIN combinations are syntax errors carrying SQLState 42000
+   * (7.7 format, SR 1 / join specification rules).
+   *
+   * @param pushdown
+   *          whether predicate pushdown is enabled
+   * @throws Exception
+   *           if setup fails
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {
+      true, false
+  })
+  void rejectsInvalidNaturalJoinClauses(boolean pushdown) throws Exception {
+    writeIntegerFixture(directory);
+    List<String> invalid = List.of("SELECT * FROM o a NATURAL JOIN o b ON a.n = b.n",
+        "SELECT * FROM o a NATURAL JOIN o b USING (n)", "SELECT * FROM o a NATURAL CROSS JOIN o b");
+    try (var connection = open(pushdown)) {
+      for (String sql : invalid) {
+        var error = assertThrows(SQLException.class, () -> connection.prepareStatement(sql), sql);
+        assertEquals("42000", error.getSQLState(), sql);
+      }
+    }
+  }
+
+  /**
+   * Opening a reader over an empty NATURAL partner with common columns still
+   * yields an empty inner result with the merged schema.
+   *
+   * @throws Exception
+   *           if setup or querying fails
+   */
+  @Test
+  void emptyNaturalPartnerKeepsMergedSchema() throws Exception {
+    writeIntegerFixture(directory);
+    writeEmptyIntegerFixture(directory);
+    try (var connection = open(true);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT * FROM o NATURAL JOIN e")) {
+      assertEquals(1, result.getMetaData().getColumnCount());
+      assertEquals("n", result.getMetaData().getColumnLabel(1));
+      assertEquals(0, countRows(result));
+    }
+  }
+
+  private java.sql.Connection open(boolean pushdown) throws SQLException {
+    return DriverManager.getConnection("jdbc:jparq:" + directory + "?predicatePushdown=" + pushdown);
+  }
+
+  private static int countRows(java.sql.ResultSet result) throws SQLException {
+    int count = 0;
+    while (result.next()) {
+      count++;
+    }
+    return count;
+  }
+
+}

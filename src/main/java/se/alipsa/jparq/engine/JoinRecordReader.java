@@ -485,6 +485,43 @@ public final class JoinRecordReader implements RecordReader, ColumnMappingProvid
     return field == null ? null : field.schema();
   }
 
+  /**
+   * Computes the common columns of a {@code NATURAL JOIN} in the ordinal order of
+   * the left row type (7.7 SR 9.a, SR 9.e.i.1). Only SQL-visible fields
+   * participate, so qualified-only fields retained for {@code a.c} references
+   * never become join keys.
+   *
+   * @param leftFields
+   *          visible fields of the accumulated left row type in ordinal order
+   * @param rightSchema
+   *          schema of the right join input
+   * @return SQL labels of common columns in left ordinal order, empty when there
+   *         are no common columns or either schema is absent
+   */
+  public static List<String> naturalUsingColumns(List<Schema.Field> leftFields, Schema rightSchema) {
+    if (leftFields == null || leftFields.isEmpty() || rightSchema == null) {
+      return List.of();
+    }
+    Set<String> rightKeys = new HashSet<>();
+    for (Schema.Field field : rightSchema.getFields()) {
+      if (MaterializedNames.isVisible(field)) {
+        rightKeys.add(MaterializedNames.lookupKey(field));
+      }
+    }
+    Set<String> seen = new HashSet<>();
+    List<String> common = new ArrayList<>();
+    for (Schema.Field field : leftFields) {
+      if (!MaterializedNames.isVisible(field)) {
+        continue;
+      }
+      String key = MaterializedNames.lookupKey(field);
+      if (rightKeys.contains(key) && seen.add(key)) {
+        common.add(MaterializedNames.sqlLabel(field));
+      }
+    }
+    return List.copyOf(common);
+  }
+
   private static SchemaContext buildSchema(List<JoinTable> tables, List<FieldMapping> mappings,
       UsingMetadata usingMetadata) {
     Map<String, UsingFieldState> usingFieldStates = new LinkedHashMap<>();

@@ -130,8 +130,16 @@ full result, and any positive percentage down to `1E-12` retains a single row. I
 
 ### Joins
 
-`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, and self joins, with `ON` or `USING`. `ON` conditions can reference only
-columns from inputs joined so far.
+`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `NATURAL`, and self joins, with `ON`, `USING`, or natural join keys.
+`ON` conditions can reference only columns from inputs joined so far.
+
+**`NATURAL JOIN`**
+
+- Equivalent to a `USING` join over all common column names (7.7 SR 9): `NATURAL LEFT`, `NATURAL RIGHT`, and
+  `NATURAL FULL [OUTER]` joins are supported. A common column is exposed once with `COALESCE` of the two inputs.
+- Result column order is common columns (in left column order), then remaining left columns, then remaining right
+  columns. If there are no common columns, the join has Cartesian-product matching (GR 1.c).
+- A `NATURAL JOIN` cannot specify `ON` or `USING` and cannot be a `CROSS JOIN`; violations raise SQLState `42000`.
 
 **`JOIN ... USING (x)`**
 

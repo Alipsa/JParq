@@ -2,6 +2,7 @@ package se.alipsa.jparq.engine;
 
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -633,7 +634,8 @@ public final class SubqueryDegreeValidation {
    * @param unnestWidths
    *          UNNEST source width resolver
    * @return input degree, zero if the qualifier matches no input, or null for an
-   *         unresolved input or unsupported NATURAL JOIN
+   *         unresolved input or NATURAL common columns that cannot be resolved
+   *         statically
    */
   private static Integer inputDegree(FromItem first, List<Join> joins, String qualifier,
       Function<Table, Set<String>> columns, Map<Identifier, WithItem<?>> ctes,
@@ -642,22 +644,91 @@ public final class SubqueryDegreeValidation {
     if (count == null) {
       return null;
     }
+    Set<String> leftKeys = qualifier == null ? sourceColumnKeys(first, columns, ctes) : null;
     if (joins != null) {
       for (Join join : joins) {
-        if (join.isNatural()) {
-          return null;
-        }
-        Integer width = sourceDegree(join.getRightItem(), qualifier, columns, ctes, unnestWidths);
+        Integer width = sourceDegree(join.getFromItem(), qualifier, columns, ctes, unnestWidths);
         if (width == null) {
           return null;
         }
         count += width;
-        if (qualifier == null && join.getUsingColumns() != null) {
-          count -= join.getUsingColumns().size();
+        if (qualifier == null) {
+          Set<String> rightKeys = sourceColumnKeys(join.getFromItem(), columns, ctes);
+          if (join.isNatural()) {
+            if (leftKeys == null || rightKeys == null) {
+              return null;
+            }
+            Set<String> common = new HashSet<>(leftKeys);
+            common.retainAll(rightKeys);
+            count -= common.size();
+          } else if (join.getUsingColumns() != null) {
+            count -= join.getUsingColumns().size();
+          }
+          if (leftKeys == null || rightKeys == null) {
+            leftKeys = null;
+          } else {
+            Set<String> union = new HashSet<>(leftKeys);
+            union.addAll(rightKeys);
+            leftKeys = union;
+          }
         }
       }
     }
     return count;
+  }
+
+  /**
+   * Resolves a source's visible column names as normalized lookup keys without
+   * executing rows. Only sources whose names are directly known are resolved;
+   * unaliased derived tables and joins inside parenthesized groups defer to
+   * runtime degree validation.
+   *
+   * @param input
+   *          source input
+   * @param columns
+   *          source column resolver
+   * @param ctes
+   *          visible CTE declarations
+   * @return normalized column lookup keys, or null when unknown
+   */
+  private static Set<String> sourceColumnKeys(FromItem input, Function<Table, Set<String>> columns,
+      Map<Identifier, WithItem<?>> ctes) {
+    if (input == null) {
+      return Set.of();
+    }
+    if (input.getAlias() != null && input.getAlias().getAliasColumns() != null
+        && !input.getAlias().getAliasColumns().isEmpty()) {
+      Set<String> keys = new HashSet<>();
+      input.getAlias().getAliasColumns().forEach(alias -> keys.add(Identifier.lookupKey(alias.name)));
+      return keys;
+    }
+    if (input instanceof Table table) {
+      WithItem<?> cte = Identifier.of(table.getName()).resolve(ctes);
+      if (cte != null) {
+        if (cte.getWithItemList() == null || cte.getWithItemList().isEmpty()) {
+          return null;
+        }
+        Set<String> keys = new HashSet<>();
+        cte.getWithItemList().forEach(item -> keys.add(Identifier.lookupKey(item.toString())));
+        return keys;
+      }
+      Set<String> names = columns.apply(table);
+      if (names == null) {
+        return null;
+      }
+      Set<String> keys = new HashSet<>();
+      for (String name : names) {
+        String key = name == null ? null : Identifier.lookupKey(name);
+        if (key != null) {
+          keys.add(key);
+        }
+      }
+      return keys;
+    }
+    if (input instanceof ParenthesedFromItem group && (group.getJoins() == null || group.getJoins().isEmpty())) {
+      return sourceColumnKeys(group.getFromItem(), columns, ctes);
+    }
+    return null;
   }
 
   /**

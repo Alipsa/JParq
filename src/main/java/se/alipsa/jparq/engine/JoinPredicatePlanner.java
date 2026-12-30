@@ -95,8 +95,8 @@ public final class JoinPredicatePlanner {
         }
         if (qualifier == null || qualifier.isBlank()) {
           for (var reference : references) {
-            if (reference.joinType() == SqlParser.JoinType.FULL_OUTER
-                && reference.usingColumns().stream().anyMatch(name -> same(name, column.getColumnName()))) {
+            if (reference.joinType() == SqlParser.JoinType.FULL_OUTER && (reference.naturalJoin()
+                || reference.usingColumns().stream().anyMatch(name -> same(name, column.getColumnName())))) {
               safe[0] = false;
             }
           }

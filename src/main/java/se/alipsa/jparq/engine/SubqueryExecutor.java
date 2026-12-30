@@ -310,8 +310,8 @@ public final class SubqueryExecutor implements AutoCloseable {
    * physical tables, materialized CTEs, candidate-local CTEs, and derived tables
    * before falling back to this executor's outer scope, so a same-named outer
    * column cannot misdeclare the width. A candidate whose degree no static lookup
-   * can resolve (an unsupported NATURAL JOIN, an unknown source) keeps the pull
-   * path's behavior.
+   * can resolve (an unresolved NATURAL JOIN source, an unknown source) keeps the
+   * pull path's behavior.
    *
    * @param select
    *          subquery whose column count is needed

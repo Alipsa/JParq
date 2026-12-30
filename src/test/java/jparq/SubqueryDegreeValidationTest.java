@@ -3,6 +3,7 @@ package jparq;
 import static jparq.support.QueryTestSupport.rows;
 import static jparq.support.QueryTestSupport.writeIntegerFixture;
 import static jparq.support.QueryTestSupport.writeNestedArrayFixture;
+import static jparq.support.QueryTestSupport.writePairFixture;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -470,10 +471,38 @@ class SubqueryDegreeValidationTest {
         assertEquals(List.of(List.of(1), List.of(1), List.of(2), List.of(3)),
             rows(connection, "SELECT n FROM o WHERE n IN (" + subquery + ") ORDER BY n", false));
       }
-      for (String subquery : List.of("SELECT x.* FROM o", "SELECT * FROM o a NATURAL JOIN o b")) {
-        var error = assertThrows(SQLException.class,
-            () -> rows(connection, "SELECT n FROM o WHERE n IN (" + subquery + ")", false));
-        assertFalse(error.getMessage().contains("Subquery must return exactly one column"), error.getMessage());
+      assertEquals(List.of(List.of(1), List.of(1), List.of(2), List.of(3)),
+          rows(connection, "SELECT n FROM o WHERE n IN (SELECT * FROM o a NATURAL JOIN o b) ORDER BY n", false));
+      var error = assertThrows(SQLException.class,
+          () -> rows(connection, "SELECT n FROM o WHERE n IN (SELECT x.* FROM o)", false));
+      assertFalse(error.getMessage().contains("Subquery must return exactly one column"), error.getMessage());
+    }
+  }
+
+  /**
+   * Resolves NATURAL JOIN wildcard degree from common columns and rejects a
+   * multi-column result in a single-column quantified comparison.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void rejectsMultiColumnNaturalJoinSubqueryDegree(boolean predicate, boolean projection) throws Exception {
+    writePairFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      String sql = "SELECT a FROM t WHERE a IN (SELECT * FROM t a NATURAL JOIN t b)";
+      for (boolean prepared : List.of(true, false)) {
+        var error = assertThrows(SQLSyntaxErrorException.class, () -> rows(connection, sql, prepared), sql);
+        assertEquals("42000", error.getSQLState(), sql);
+        assertTrue(error.getMessage().contains("exactly one column"), error.getMessage());
       }
     }
   }
@@ -482,11 +511,12 @@ class SubqueryDegreeValidationTest {
    * Leaves unresolved wildcard shapes to source and runtime validation.
    *
    * @param subquery
-   *          query with unknown source columns or an unsupported join shape
+   *          query with unknown source columns or an unresolvable NATURAL JOIN
+   *          source
    */
   @ParameterizedTest
   @ValueSource(strings = {
-      "SELECT x.* FROM unresolved x", "SELECT * FROM o a NATURAL JOIN o b"
+      "SELECT x.* FROM unresolved x", "SELECT * FROM o a NATURAL JOIN unresolved b"
   })
   void defersUnresolvedWildcardDegrees(String subquery) {
     var query = (SqlParser.Select) SqlParser.parseQuery("SELECT n FROM o WHERE n IN (" + subquery + ")");
