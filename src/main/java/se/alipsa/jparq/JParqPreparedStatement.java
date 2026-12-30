@@ -6244,8 +6244,12 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
           throw new SQLException("Recursive CTE '" + cte.name() + "' uses unsupported operator " + operator);
         }
         CteResult partial = executeCteQuery(component.sql(), iterationContext, cte.name(), cte.columnAliases());
-        if (!schemasCompatible(schema, partial.schema())) {
-          throw new SQLException("Recursive CTE '" + cte.name().text() + "' produced mismatched schemas");
+        if (!sameDegree(schema, partial.schema())) {
+          int partialColumns = partial.schema() == null ? -1 : partial.schema().getFields().size();
+          throw new SQLSyntaxErrorException(
+              "Recursive CTE '" + cte.name().text() + "' components must project the same number of columns: "
+                  + schema.getFields().size() + " versus " + partialColumns,
+              "42000");
         }
         List<GenericRecord> alignedRows = new ArrayList<>(partial.rows().size());
         for (GenericRecord record : partial.rows()) {
@@ -6410,25 +6414,36 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     return key.resolve(available);
   }
 
-  private boolean schemasCompatible(Schema expected, Schema actual) {
-    if (expected == null || actual == null) {
-      return false;
-    }
-    if (expected.getType() != actual.getType()) {
-      return false;
-    }
-    List<Field> expectedFields = expected.getFields();
-    if (expectedFields.size() != actual.getFields().size()) {
-      return false;
-    }
-    for (Field expectedField : expectedFields) {
-      if (actual.getField(expectedField.name()) == null) {
-        return false;
-      }
-    }
-    return true;
+  /**
+   * Checks whether two materialized records have the same column degree. Set
+   * operation branches align by ordinal position, so their column labels may
+   * differ (ISO/IEC 9075-2 7.13 SR 17 b).
+   *
+   * @param expected
+   *          the anchor schema
+   * @param actual
+   *          the recursive term schema
+   * @return whether both schemas are records with the same number of fields
+   */
+  private boolean sameDegree(Schema expected, Schema actual) {
+    return expected != null && actual != null && expected.getType() == Schema.Type.RECORD
+        && actual.getType() == Schema.Type.RECORD && expected.getFields().size() == actual.getFields().size();
   }
 
+  /**
+   * Aligns a recursive term row to the anchor schema by ordinal position and
+   * stores each value in the anchor column's declared type (ISO/IEC 9075-2 7.13
+   * SR 21 b iv and GR 3 b).
+   *
+   * @param record
+   *          the recursive term row
+   * @param targetSchema
+   *          the anchor schema
+   * @return the aligned row, or {@code record} when already in the target schema
+   * @throws SQLException
+   *           if a value overflows or loses precision (SQLState 22003), or cannot
+   *           be converted to the anchor column's type (SQLState 42000)
+   */
   private GenericRecord alignRecord(GenericRecord record, Schema targetSchema) throws SQLException {
     if (record == null || targetSchema == null) {
       return record;
@@ -6436,26 +6451,21 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     if (record.getSchema() == targetSchema) {
       return record;
     }
+    List<Field> sourceFields = record.getSchema().getFields();
     GenericData.Record converted = new GenericData.Record(targetSchema);
-    for (Field field : targetSchema.getFields()) {
-      Schema fieldSchema = field.schema();
-      Schema nonNullSchema;
-      if (fieldSchema.getType() == Schema.Type.UNION) {
-        nonNullSchema = null;
-        for (Schema type : fieldSchema.getTypes()) {
-          if (type.getType() != Schema.Type.NULL) {
-            nonNullSchema = type;
-            break;
-          }
+    for (int i = 0; i < targetSchema.getFields().size(); i++) {
+      Field field = targetSchema.getFields().get(i);
+      Schema nonNullSchema = JdbcTypeMapper.nonNullSchema(field.schema());
+      Object raw = AvroCoercions.unwrap(record.get(i), sourceFields.get(i).schema());
+      try {
+        converted.put(field.name(), toAvroValue(raw, nonNullSchema));
+      } catch (SQLException | RuntimeException e) {
+        if (e instanceof SQLException sql && sql.getSQLState() != null) {
+          throw sql;
         }
-        if (nonNullSchema == null) {
-          nonNullSchema = Schema.create(Schema.Type.NULL);
-        }
-      } else {
-        nonNullSchema = fieldSchema;
+        throw new SQLException("Recursive CTE column '" + field.name() + "' value '"
+            + SqlExceptions.diagnosticValue(raw) + "' cannot be converted to the anchor column type", "42000", e);
       }
-      Object raw = AvroCoercions.unwrap(record.get(field.name()), record.getSchema().getField(field.name()).schema());
-      converted.put(field.name(), toAvroValue(raw, nonNullSchema));
     }
     return converted;
   }
