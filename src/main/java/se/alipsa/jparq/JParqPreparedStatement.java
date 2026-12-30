@@ -371,6 +371,7 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
         tmpTableRefs = List.of();
         tmpJoinQuery = false;
         tmpCteResults = this.inheritedCteContext;
+        validateSetOperationDegrees(preparation == null ? null : preparation.statement(), this.inheritedCteContext);
       } else {
         SqlParser.Query query = preparation != null ? preparation.query() : reusablePlan.query(originalSql);
 
@@ -383,6 +384,7 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
             }
           }
         }
+        validateSetOperationDegrees(preparation == null ? null : preparation.statement(), this.inheritedCteContext);
         evaluateCommonTableExpressions(query.commonTableExpressions(), mutableCtes);
         tmpCteResults = Map.copyOf(mutableCtes);
 
@@ -1842,7 +1844,8 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
             declaredFamilies.add(SetColumnFamily.UNKNOWN);
           }
         } else if (meta.getColumnCount() != columnCount) {
-          throw new SQLException("Set operation components must project the same number of columns");
+          throw new SQLSyntaxErrorException("Set operation components must project the same number of columns: "
+              + columnCount + " versus " + meta.getColumnCount(), "42000");
         }
         while (rs.next()) {
           List<Object> row = new ArrayList<>(columnCount);
@@ -6782,6 +6785,25 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
    */
   private void validateSubqueryDegrees(SqlParser.Select select, Map<Identifier, CteResult> ctes) {
     SubqueryDegreeValidation.validate(select, table -> subqueryTableColumns(table, ctes, null));
+  }
+
+  /**
+   * Validates set operation operand degrees against input schemas before CTE
+   * materialization, reusing one Hadoop configuration across schema lookups.
+   * Local CTEs are resolved statically from their declarations, so only physical
+   * tables and already materialized enclosing CTEs reach the source resolver.
+   *
+   * @param statement
+   *          normalized parser syntax tree, or null when unavailable
+   * @param ctes
+   *          already materialized enclosing CTE results
+   */
+  private void validateSetOperationDegrees(Select statement, Map<Identifier, CteResult> ctes) {
+    if (statement == null) {
+      return;
+    }
+    Configuration lookupConf = HadoopConfigurations.create();
+    SubqueryDegreeValidation.validateSetOperations(statement, table -> subqueryTableColumns(table, ctes, lookupConf));
   }
 
   private record ColumnRequirement(Set<String> required, Set<String> referenced) {

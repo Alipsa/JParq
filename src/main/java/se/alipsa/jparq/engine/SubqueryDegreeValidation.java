@@ -1,12 +1,17 @@
 package se.alipsa.jparq.engine;
 
 import java.sql.SQLException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import net.sf.jsqlparser.expression.AnyComparisonExpression;
@@ -35,11 +40,59 @@ import org.apache.avro.Schema;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
 
 /**
- * Validates scalar subquery and row predicate degrees without executing rows.
+ * Validates scalar subquery, row predicate, and set operation degrees without
+ * executing rows.
  */
 public final class SubqueryDegreeValidation {
   /** Prevents utility class instantiation. */
   private SubqueryDegreeValidation() {
+  }
+
+  /**
+   * Checks set operation operand degrees across every query scope of a statement,
+   * including top-level set queries and branches that filtering or grouping never
+   * evaluates. Branches whose degree is not statically known (such as a wildcard
+   * over an unresolved source) are left to schema-aware validation or runtime.
+   *
+   * @param query
+   *          root query or statement to traverse
+   * @param columns
+   *          source column resolver, returning null for unknown sources; null
+   *          checks only explicit select lists and other schema-free degrees
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when two known operand degrees differ
+   */
+  public static void validateSetOperations(Select query, Function<Table, Set<String>> columns) {
+    DegreeContext context = new DegreeContext(columns == null ? table -> null : columns,
+        SubqueryDegreeValidation::staticUnnestWidth);
+    JSqlParserSupport.visitExpressions(query, new JSqlParserSupport.StatementExpressionVisitor() {
+      private final Deque<CteScope> scopes = new ArrayDeque<>(List.of(CteScope.ROOT));
+
+      @Override
+      protected void visitQuery(Select select, Runnable traversal) {
+        CteScope scope = enterScope(select, scopes.peek(), context);
+        scopes.push(scope);
+        try {
+          if (select instanceof SetOperationList set) {
+            commonSetDegree(set, scope, context);
+          }
+          traversal.run();
+        } finally {
+          scopes.pop();
+        }
+      }
+
+      @Override
+      protected void visitWithItem(WithItem<?> item, Runnable traversal) {
+        CteScope bodyScope = context.cteBodyScopes.get(item);
+        scopes.push(bodyScope != null ? bodyScope : scopes.peek());
+        try {
+          traversal.run();
+        } finally {
+          scopes.pop();
+        }
+      }
+    });
   }
 
   /**
@@ -63,7 +116,8 @@ public final class SubqueryDegreeValidation {
     expressions.addAll(query.groupByExpressions());
     query.orderBy().forEach(key -> expressions.add(key.expression()));
     query.tableReferences().forEach(reference -> collectJoinConditions(reference, expressions));
-    visitExpressions(expressions, columns, Map.of());
+    visitExpressions(expressions, new DegreeContext(columns, SubqueryDegreeValidation::staticUnnestWidth),
+        CteScope.ROOT);
   }
 
   /**
@@ -90,13 +144,12 @@ public final class SubqueryDegreeValidation {
    *
    * @param expressions
    *          expressions in the current scope
-   * @param columns
-   *          source schema resolver
-   * @param ctes
-   *          visible local CTE declarations
+   * @param degreeContext
+   *          per-pass resolvers and degree caches
+   * @param cteScope
+   *          visible CTE scope for the expressions
    */
-  private static void visitExpressions(List<Expression> expressions, Function<Table, Set<String>> columns,
-      Map<Identifier, WithItem<?>> ctes) {
+  private static void visitExpressions(List<Expression> expressions, DegreeContext degreeContext, CteScope cteScope) {
     var visitor = new JSqlParserSupport.NamedArgumentVisitor() {
       /**
        * Visits a predicand without treating its row subquery as scalar.
@@ -111,9 +164,9 @@ public final class SubqueryDegreeValidation {
       private <S> void predicand(Expression expression, S context) {
         Expression unwrapped = ExpressionEvaluator.unwrapParenthesis(expression);
         if (unwrapped instanceof AnyComparisonExpression any) {
-          visitSelect(any.getSelect(), columns, ctes);
+          visitSelect(any.getSelect(), cteScope, degreeContext);
         } else if (unwrapped instanceof Select nested) {
-          visitSelect(nested, columns, ctes);
+          visitSelect(nested, cteScope, degreeContext);
         } else if (expression != null) {
           expression.accept(this, context);
         }
@@ -131,11 +184,11 @@ public final class SubqueryDegreeValidation {
         Expression left = in.getLeftExpression();
         Expression right = ExpressionEvaluator.unwrapParenthesis(in.getRightExpression());
         if (right instanceof Select) {
-          requireMatchingDegrees(left, right, columns, ctes);
+          requireMatchingDegrees(left, right, degreeContext, cteScope);
           predicand(right, context);
         } else if (in.getRightExpression() instanceof ExpressionList<?> list) {
           for (Expression candidate : list) {
-            requireMatchingDegrees(left, candidate, columns, ctes);
+            requireMatchingDegrees(left, candidate, degreeContext, cteScope);
             predicand(candidate, context);
           }
         } else if (right != null) {
@@ -149,8 +202,9 @@ public final class SubqueryDegreeValidation {
 
       @Override
       public <S> Void visit(Between between, S context) {
-        requireMatchingDegrees(between.getLeftExpression(), between.getBetweenExpressionStart(), columns, ctes);
-        requireMatchingDegrees(between.getLeftExpression(), between.getBetweenExpressionEnd(), columns, ctes);
+        requireMatchingDegrees(between.getLeftExpression(), between.getBetweenExpressionStart(), degreeContext,
+            cteScope);
+        requireMatchingDegrees(between.getLeftExpression(), between.getBetweenExpressionEnd(), degreeContext, cteScope);
         predicand(between.getLeftExpression(), context);
         predicand(between.getBetweenExpressionStart(), context);
         predicand(between.getBetweenExpressionEnd(), context);
@@ -159,8 +213,8 @@ public final class SubqueryDegreeValidation {
 
       @Override
       public <S> Void visit(AnyComparisonExpression any, S context) {
-        requireSingleColumn(any.getSelect(), columns, ctes);
-        visitSelect(any.getSelect(), columns, ctes);
+        requireSingleColumn(any.getSelect(), degreeContext, cteScope);
+        visitSelect(any.getSelect(), cteScope, degreeContext);
         return null;
       }
 
@@ -170,7 +224,7 @@ public final class SubqueryDegreeValidation {
         // subquery interior without a degree check.
         Expression right = exists.getRightExpression();
         if (right instanceof Select nested) {
-          visitSelect(nested, columns, ctes);
+          visitSelect(nested, cteScope, degreeContext);
         } else if (right != null) {
           right.accept(this, context);
         }
@@ -198,8 +252,8 @@ public final class SubqueryDegreeValidation {
         }
         for (Expression parameter : parameters) {
           if (parameter instanceof Select nested) {
-            requireArraySingleColumn(nested, columns, ctes);
-            visitSelect(nested, columns, ctes);
+            requireArraySingleColumn(nested, degreeContext, cteScope);
+            visitSelect(nested, cteScope, degreeContext);
           } else if (parameter != null) {
             parameter.accept(this, context);
           }
@@ -210,8 +264,8 @@ public final class SubqueryDegreeValidation {
       @Override
       public <S> Void visit(Select nested, S context) {
         // Every remaining expression position is a scalar subquery.
-        requireSingleColumn(nested, columns, ctes);
-        visitSelect(nested, columns, ctes);
+        requireSingleColumn(nested, degreeContext, cteScope);
+        visitSelect(nested, cteScope, degreeContext);
         return null;
       }
 
@@ -223,7 +277,7 @@ public final class SubqueryDegreeValidation {
       protected <S> Void visitBinaryExpression(BinaryExpression binary, S context) {
         if (RowPredicates.handles(binary) || JSqlParserSupport.isQuantifiedOperand(binary.getLeftExpression())
             || JSqlParserSupport.isQuantifiedOperand(binary.getRightExpression())) {
-          requireMatchingDegrees(binary.getLeftExpression(), binary.getRightExpression(), columns, ctes);
+          requireMatchingDegrees(binary.getLeftExpression(), binary.getRightExpression(), degreeContext, cteScope);
           predicand(binary.getLeftExpression(), context);
           predicand(binary.getRightExpression(), context);
           return null;
@@ -244,23 +298,27 @@ public final class SubqueryDegreeValidation {
    *
    * @param select
    *          nested query
-   * @param columns
-   *          source schema resolver
-   * @param inherited
-   *          inherited CTE declarations
+   * @param context
+   *          per-pass resolvers and degree caches
+   * @param enclosing
+   *          CTE scope enclosing the nested query, before its own WITH items
    */
-  private static void visitSelect(Select select, Function<Table, Set<String>> columns,
-      Map<Identifier, WithItem<?>> inherited) {
-    Map<Identifier, WithItem<?>> ctes = declarations(select, inherited);
+  private static void visitSelect(Select select, CteScope enclosing, DegreeContext context) {
+    CteScope scope = enterScope(select, enclosing, context);
     if (select.getWithItemsList() != null) {
-      select.getWithItemsList().forEach(cte -> visitSelect(cte.getSelect(), columns, ctes));
+      for (WithItem<?> cte : select.getWithItemsList()) {
+        if (cte != null && cte.getSelect() != null) {
+          visitSelect(cte.getSelect(), cteBodyScope(cte, scope, context), context);
+        }
+      }
     }
     if (select instanceof ParenthesedSelect nested) {
-      visitSelect(nested.getSelect(), columns, ctes);
+      visitSelect(nested.getSelect(), scope, context);
     } else if (select instanceof SetOperationList set) {
-      set.getSelects().forEach(branch -> visitSelect(branch, columns, ctes));
+      commonSetDegree(set, scope, context);
+      set.getSelects().forEach(branch -> visitSelect(branch, scope, context));
     } else if (select instanceof Values values) {
-      visitExpressions(new ArrayList<>(values.getExpressions()), columns, ctes);
+      visitExpressions(new ArrayList<>(values.getExpressions()), context, scope);
     } else if (select instanceof PlainSelect plain) {
       List<Expression> expressions = new ArrayList<>();
       plain.getSelectItems().forEach(item -> expressions.add(item.getExpression()));
@@ -272,14 +330,14 @@ public final class SubqueryDegreeValidation {
       if (plain.getOrderByElements() != null) {
         plain.getOrderByElements().forEach(key -> expressions.add(key.getExpression()));
       }
-      visitInput(plain.getFromItem(), columns, ctes);
+      visitInput(plain.getFromItem(), context, scope);
       if (plain.getJoins() != null) {
         for (Join join : plain.getJoins()) {
           expressions.addAll(join.getOnExpressions());
-          visitInput(join.getRightItem(), columns, ctes);
+          visitInput(join.getRightItem(), context, scope);
         }
       }
-      visitExpressions(expressions, columns, ctes);
+      visitExpressions(expressions, context, scope);
     }
   }
 
@@ -288,21 +346,20 @@ public final class SubqueryDegreeValidation {
    *
    * @param input
    *          input to inspect, or null
-   * @param columns
-   *          source schema resolver
-   * @param ctes
-   *          visible CTE declarations
+   * @param context
+   *          per-pass resolvers and degree caches
+   * @param scope
+   *          visible CTE scope
    */
-  private static void visitInput(FromItem input, Function<Table, Set<String>> columns,
-      Map<Identifier, WithItem<?>> ctes) {
+  private static void visitInput(FromItem input, DegreeContext context, CteScope scope) {
     if (input instanceof ParenthesedSelect nested) {
-      visitSelect(nested, columns, ctes);
+      visitSelect(nested, scope, context);
     } else if (input instanceof ParenthesedFromItem group) {
-      visitInput(group.getFromItem(), columns, ctes);
+      visitInput(group.getFromItem(), context, scope);
       if (group.getJoins() != null) {
         for (Join join : group.getJoins()) {
-          visitExpressions(new ArrayList<>(join.getOnExpressions()), columns, ctes);
-          visitInput(join.getRightItem(), columns, ctes);
+          visitExpressions(new ArrayList<>(join.getOnExpressions()), context, scope);
+          visitInput(join.getRightItem(), context, scope);
         }
       }
     }
@@ -313,16 +370,15 @@ public final class SubqueryDegreeValidation {
    *
    * @param select
    *          subquery whose degree is checked
-   * @param columns
-   *          source schema resolver
-   * @param ctes
-   *          visible CTE declarations
+   * @param context
+   *          per-pass resolvers and degree caches
+   * @param scope
+   *          visible CTE scope
    * @throws IllegalArgumentException
    *           carrying SQLState 42000 when the degree differs from one
    */
-  private static void requireSingleColumn(Select select, Function<Table, Set<String>> columns,
-      Map<Identifier, WithItem<?>> ctes) {
-    Integer count = degree(select, columns, ctes);
+  private static void requireSingleColumn(Select select, DegreeContext context, CteScope scope) {
+    Integer count = degree(select, scope, context);
     if (count != null && count != 1) {
       throw SqlExceptions.syntaxFailure("Subquery must return exactly one column: " + SqlExceptions.describe(select));
     }
@@ -334,16 +390,15 @@ public final class SubqueryDegreeValidation {
    *
    * @param select
    *          subquery whose degree is checked
-   * @param columns
-   *          source schema resolver
-   * @param ctes
-   *          visible CTE declarations
+   * @param context
+   *          per-pass resolvers and degree caches
+   * @param scope
+   *          visible CTE scope
    * @throws IllegalArgumentException
    *           carrying SQLState 42000 when the degree differs from one
    */
-  private static void requireArraySingleColumn(Select select, Function<Table, Set<String>> columns,
-      Map<Identifier, WithItem<?>> ctes) {
-    Integer count = degree(select, columns, ctes);
+  private static void requireArraySingleColumn(Select select, DegreeContext context, CteScope scope) {
+    Integer count = degree(select, scope, context);
     if (count != null && count != 1) {
       throw SqlExceptions
           .syntaxFailure("ARRAY subquery must return exactly one column: " + SqlExceptions.describe(select));
@@ -357,17 +412,16 @@ public final class SubqueryDegreeValidation {
    *          left predicand
    * @param right
    *          right predicand or quantified subquery
-   * @param columns
-   *          source schema resolver
-   * @param ctes
-   *          visible CTE declarations
+   * @param context
+   *          per-pass resolvers and degree caches
+   * @param scope
+   *          visible CTE scope
    * @throws IllegalArgumentException
    *           carrying SQLState 42000 for unequal degrees
    */
-  private static void requireMatchingDegrees(Expression left, Expression right, Function<Table, Set<String>> columns,
-      Map<Identifier, WithItem<?>> ctes) {
-    Integer expected = operandDegree(left, columns, ctes);
-    Integer actual = operandDegree(right, columns, ctes);
+  private static void requireMatchingDegrees(Expression left, Expression right, DegreeContext context, CteScope scope) {
+    Integer expected = operandDegree(left, context, scope);
+    Integer actual = operandDegree(right, context, scope);
     if (expected != null && actual != null && !expected.equals(actual)) {
       Expression multiColumn = ExpressionEvaluator.unwrapParenthesis(expected > actual ? left : right);
       boolean subqueryOperand = multiColumn instanceof Select || multiColumn instanceof AnyComparisonExpression;
@@ -386,64 +440,82 @@ public final class SubqueryDegreeValidation {
    *
    * @param expression
    *          predicand or quantified operand
-   * @param columns
-   *          source schema resolver
-   * @param ctes
-   *          visible CTE declarations
+   * @param context
+   *          per-pass resolvers and degree caches
+   * @param scope
+   *          visible CTE scope
    * @return degree, or null for an unresolved wildcard
    */
-  private static Integer operandDegree(Expression expression, Function<Table, Set<String>> columns,
-      Map<Identifier, WithItem<?>> ctes) {
+  private static Integer operandDegree(Expression expression, DegreeContext context, CteScope scope) {
     Expression unwrapped = ExpressionEvaluator.unwrapParenthesis(expression);
     if (unwrapped instanceof AnyComparisonExpression any) {
-      return degree(any.getSelect(), columns, ctes);
+      return degree(any.getSelect(), scope, context);
     }
     if (unwrapped instanceof Select select) {
-      return degree(select, columns, ctes);
+      return degree(select, scope, context);
     }
     ExpressionList<?> fields = RowPredicates.fields(unwrapped);
     return fields == null ? 1 : fields.size();
   }
 
   /**
-   * Counts output positions, preserving duplicate projection labels.
+   * Resolves and caches the output degree of a query per validation pass, keyed
+   * by node identity. A query already being resolved (a recursive CTE
+   * self-reference) returns null (unknown degree) instead of recursing or falling
+   * back to a physical table of the same name; the outer evaluation caches its
+   * result once.
    *
    * @param select
    *          query whose degree is needed
-   * @param columns
-   *          source schema resolver
-   * @param inherited
-   *          inherited CTE declarations
-   * @return output degree, or null if a wildcard source cannot be resolved
+   * @param scope
+   *          CTE scope enclosing the query, before its own WITH items
+   * @param context
+   *          per-pass resolvers and degree caches
+   * @return cached or computed output degree, or null when unresolved
    */
-  private static Integer degree(Select select, Function<Table, Set<String>> columns,
-      Map<Identifier, WithItem<?>> inherited) {
-    return degree(select, columns, inherited, SubqueryDegreeValidation::staticUnnestWidth);
+  private static Integer degree(Select select, CteScope scope, DegreeContext context) {
+    if (select == null) {
+      return null;
+    }
+    Optional<Integer> cached = context.degreeCache.get(select);
+    if (cached != null) {
+      return cached.orElse(null);
+    }
+    if (!context.resolving.add(select)) {
+      context.cycleHits++;
+      return null;
+    }
+    try {
+      Integer result = computeDegree(select, scope, context);
+      context.degreeCache.put(select, Optional.ofNullable(result));
+      return result;
+    } finally {
+      context.resolving.remove(select);
+    }
   }
 
   /**
-   * Counts output positions, preserving duplicate projection labels. A wildcard
-   * contributes the width {@code unnestWidths} resolves for its source; every
-   * other select item contributes one position.
+   * Computes the degree of a query in its lexical CTE scope, including any local
+   * WITH items.
    *
    * @param select
-   *          query whose degree is needed
-   * @param columns
-   *          source schema resolver
-   * @param inherited
-   *          inherited CTE declarations
-   * @param unnestWidths
-   *          UNNEST source width resolver
+   *          query whose degree is computed
+   * @param enclosing
+   *          CTE scope enclosing the query
+   * @param context
+   *          per-pass resolvers and degree caches
    * @return output degree, or null if a wildcard source cannot be resolved
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a set operation's known branch degrees
+   *           differ
    */
-  private static Integer degree(Select select, Function<Table, Set<String>> columns,
-      Map<Identifier, WithItem<?>> inherited, Function<TableFunction, Integer> unnestWidths) {
-    Map<Identifier, WithItem<?>> ctes = declarations(select, inherited);
+  private static Integer computeDegree(Select select, CteScope enclosing, DegreeContext context) {
+    CteScope scope = enterScope(select, enclosing, context);
     if (select instanceof ParenthesedSelect nested) {
-      return degree(nested.getSelect(), columns, ctes, unnestWidths);
+      return degree(nested.getSelect(), scope, context);
     }
     if (select instanceof SetOperationList set) {
-      return degree(set.getSelects().getFirst(), columns, ctes, unnestWidths);
+      return commonSetDegree(set, scope, context);
     }
     if (select instanceof Values values) {
       ExpressionList<?> expressions = values.getExpressions();
@@ -460,7 +532,7 @@ public final class SubqueryDegreeValidation {
       Expression expression = item.getExpression();
       if (expression instanceof AllColumns) {
         String qualifier = expression instanceof AllTableColumns all ? all.getTable().getName() : null;
-        Integer width = inputDegree(plain.getFromItem(), plain.getJoins(), qualifier, columns, ctes, unnestWidths);
+        Integer width = inputDegree(plain.getFromItem(), plain.getJoins(), qualifier, context, scope);
         if (width == null || qualifier != null && width == 0) {
           return null;
         }
@@ -470,6 +542,48 @@ public final class SubqueryDegreeValidation {
       }
     }
     return count;
+  }
+
+  /**
+   * Verifies that the operands of a set operation have the same degree as
+   * required by 7.13 &lt;query expression&gt; SR 17 b (CORRESPONDING is not
+   * supported), and combines their common degree. Known operand degrees are
+   * compared even when another branch's degree cannot be resolved. A branch left
+   * unknown solely by a CTE self-reference cycle takes the CTE's common degree
+   * (the base branch degree), whereas a branch unknown for another reason (such
+   * as an unresolvable source wildcard) keeps the result unknown.
+   *
+   * @param set
+   *          set operation whose branches are checked
+   * @param scope
+   *          visible CTE scope of the set operation (including its WITH items)
+   * @param context
+   *          per-pass resolvers and degree caches
+   * @return common branch degree, or null when a branch degree is unresolved
+   *         independently of a CTE self-reference cycle
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when two known branch degrees differ
+   */
+  private static Integer commonSetDegree(SetOperationList set, CteScope scope, DegreeContext context) {
+    Integer common = null;
+    boolean resolved = true;
+    for (Select branch : set.getSelects()) {
+      int cycleHitsBefore = context.cycleHits;
+      int otherUnknownsBefore = context.otherUnknowns;
+      Integer branchDegree = degree(branch, scope, context);
+      if (branchDegree == null) {
+        boolean cycleOnlyUnknown = context.cycleHits > cycleHitsBefore && context.otherUnknowns == otherUnknownsBefore;
+        if (!cycleOnlyUnknown) {
+          resolved = false;
+        }
+      } else if (common == null) {
+        common = branchDegree;
+      } else if (!common.equals(branchDegree)) {
+        throw SqlExceptions.syntaxFailure(
+            "Set operation components must project the same number of columns: " + common + " versus " + branchDegree);
+      }
+    }
+    return resolved ? common : null;
   }
 
   /**
@@ -484,9 +598,12 @@ public final class SubqueryDegreeValidation {
    * @param columns
    *          source column resolver, returning null for unknown sources
    * @return output degree, or null when the sources cannot be resolved
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a set operation's known branch degrees
+   *           differ
    */
   static Integer declaredDegree(Select select, Function<Table, Set<String>> columns) {
-    return degree(select, columns, Map.of());
+    return degree(select, CteScope.ROOT, new DegreeContext(columns, SubqueryDegreeValidation::staticUnnestWidth));
   }
 
   /**
@@ -501,10 +618,13 @@ public final class SubqueryDegreeValidation {
    * @param unnestWidths
    *          UNNEST source width resolver
    * @return output degree, or null when the sources cannot be resolved
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a set operation's known branch degrees
+   *           differ
    */
   static Integer declaredDegree(Select select, Function<Table, Set<String>> columns,
       Function<TableFunction, Integer> unnestWidths) {
-    return degree(select, columns, Map.of(), unnestWidths);
+    return degree(select, CteScope.ROOT, new DegreeContext(columns, unnestWidths));
   }
 
   /**
@@ -628,12 +748,10 @@ public final class SubqueryDegreeValidation {
    *          joined inputs, or null
    * @param qualifier
    *          wildcard qualifier, or null for every input
-   * @param columns
-   *          source schema resolver
-   * @param ctes
-   *          visible CTE declarations
-   * @param unnestWidths
-   *          UNNEST source width resolver
+   * @param context
+   *          per-pass resolvers and degree caches
+   * @param scope
+   *          visible CTE scope
    * @return input degree, zero if the qualifier matches no input, or null for an
    *         unresolved input or NATURAL common names that cannot be resolved
    *         statically
@@ -641,23 +759,22 @@ public final class SubqueryDegreeValidation {
    *           carrying SQLState 42702 when statically known NATURAL common names
    *           are duplicated on either side (7.7 SR 9.a)
    */
-  private static Integer inputDegree(FromItem first, List<Join> joins, String qualifier,
-      Function<Table, Set<String>> columns, Map<Identifier, WithItem<?>> ctes,
-      Function<TableFunction, Integer> unnestWidths) {
-    Integer count = sourceDegree(first, qualifier, columns, ctes, unnestWidths);
+  private static Integer inputDegree(FromItem first, List<Join> joins, String qualifier, DegreeContext context,
+      CteScope scope) {
+    Integer count = sourceDegree(first, qualifier, context, scope);
     if (count == null) {
       return null;
     }
-    List<String> leftNames = qualifier == null ? sourceColumnNames(first, null, columns, ctes, unnestWidths) : null;
+    List<String> leftNames = qualifier == null ? sourceColumnNames(first, null, context, scope) : null;
     if (joins != null) {
       for (Join join : joins) {
-        Integer width = sourceDegree(join.getFromItem(), qualifier, columns, ctes, unnestWidths);
+        Integer width = sourceDegree(join.getFromItem(), qualifier, context, scope);
         if (width == null) {
           return null;
         }
         count += width;
         if (qualifier == null) {
-          List<String> rightNames = sourceColumnNames(join.getFromItem(), null, columns, ctes, unnestWidths);
+          List<String> rightNames = sourceColumnNames(join.getFromItem(), null, context, scope);
           if (join.isNatural()) {
             int common = commonColumnCount(leftNames, rightNames);
             if (common < 0) {
@@ -685,21 +802,19 @@ public final class SubqueryDegreeValidation {
    *          source input
    * @param qualifier
    *          optional source qualifier for qualified wildcards, or null
-   * @param columns
-   *          source column resolver
-   * @param ctes
-   *          visible CTE declarations
-   * @param unnestWidths
-   *          UNNEST source width resolver
+   * @param context
+   *          per-pass resolvers and degree caches
+   * @param scope
+   *          visible CTE scope
    * @return visible column names in source order, or null when unknown
    */
-  private static List<String> sourceColumnNames(FromItem input, String qualifier, Function<Table, Set<String>> columns,
-      Map<Identifier, WithItem<?>> ctes, Function<TableFunction, Integer> unnestWidths) {
+  private static List<String> sourceColumnNames(FromItem input, String qualifier, DegreeContext context,
+      CteScope scope) {
     if (input == null) {
       return List.of();
     }
     if (input instanceof ParenthesedFromItem group && input.getAlias() == null) {
-      return joinedColumnNames(group.getFromItem(), group.getJoins(), qualifier, columns, ctes, unnestWidths);
+      return joinedColumnNames(group.getFromItem(), group.getJoins(), qualifier, context, scope);
     }
     String name = input.getAlias() != null
         ? input.getAlias().getName()
@@ -714,16 +829,16 @@ public final class SubqueryDegreeValidation {
       return names;
     }
     if (input instanceof ParenthesedSelect nested) {
-      return selectColumnNames(nested.getSelect(), columns, ctes, unnestWidths);
+      return selectColumnNames(nested, scope, context);
     }
     if (input instanceof Values values) {
       return valuesColumnNames(values);
     }
     if (input instanceof ParenthesedFromItem group) {
-      return joinedColumnNames(group.getFromItem(), group.getJoins(), null, columns, ctes, unnestWidths);
+      return joinedColumnNames(group.getFromItem(), group.getJoins(), null, context, scope);
     }
     if (input instanceof Table table) {
-      WithItem<?> cte = Identifier.of(table.getName()).resolve(ctes);
+      WithItem<?> cte = Identifier.of(table.getName()).resolve(scope.visible);
       if (cte != null) {
         if (cte.getWithItemList() != null && !cte.getWithItemList().isEmpty()) {
           List<String> names = new ArrayList<>();
@@ -732,38 +847,65 @@ public final class SubqueryDegreeValidation {
           }
           return names;
         }
-        Map<Identifier, WithItem<?>> preceding = new LinkedHashMap<>(ctes);
-        preceding.remove(Identifier.of(cte.getAliasName()));
-        return selectColumnNames(cte.getSelect(), columns, preceding, unnestWidths);
+        return selectColumnNames(cte.getSelect(), cteBodyScope(cte, scope, context), context);
       }
-      Set<String> names = columns.apply(table);
+      Set<String> names = context.columns.apply(table);
       return names == null ? null : new ArrayList<>(names);
     }
     return null;
   }
 
   /**
-   * Resolves the names produced by a SELECT's projection for wildcard name
-   * expansion, matching {@link #degree} scope handling.
+   * Resolves and caches the output column names of a SELECT's projection per
+   * validation pass, guarding recursive CTE self-references against cycles.
    *
    * @param select
    *          query whose output names are needed
-   * @param columns
-   *          source column resolver
-   * @param inherited
-   *          inherited CTE declarations
-   * @param unnestWidths
-   *          UNNEST source width resolver
+   * @param enclosing
+   *          CTE scope enclosing the query, before its own WITH items
+   * @param context
+   *          per-pass resolvers and degree caches
    * @return output column names, or null when any name cannot be determined
    */
-  private static List<String> selectColumnNames(Select select, Function<Table, Set<String>> columns,
-      Map<Identifier, WithItem<?>> inherited, Function<TableFunction, Integer> unnestWidths) {
-    Map<Identifier, WithItem<?>> ctes = declarations(select, inherited);
+  private static List<String> selectColumnNames(Select select, CteScope enclosing, DegreeContext context) {
+    if (select == null) {
+      return null;
+    }
+    Optional<List<String>> cached = context.nameCache.get(select);
+    if (cached != null) {
+      return cached.orElse(null);
+    }
+    if (!context.resolvingNames.add(select)) {
+      return null;
+    }
+    try {
+      List<String> result = computeColumnNames(select, enclosing, context);
+      context.nameCache.put(select, Optional.ofNullable(result));
+      return result;
+    } finally {
+      context.resolvingNames.remove(select);
+    }
+  }
+
+  /**
+   * Computes the names produced by a SELECT's projection for wildcard name
+   * expansion, matching {@link #degree} scope handling.
+   *
+   * @param select
+   *          query whose output names are computed
+   * @param enclosing
+   *          CTE scope enclosing the query
+   * @param context
+   *          per-pass resolvers and degree caches
+   * @return output column names, or null when any name cannot be determined
+   */
+  private static List<String> computeColumnNames(Select select, CteScope enclosing, DegreeContext context) {
+    CteScope scope = enterScope(select, enclosing, context);
     if (select instanceof ParenthesedSelect nested) {
-      return selectColumnNames(nested.getSelect(), columns, ctes, unnestWidths);
+      return selectColumnNames(nested.getSelect(), scope, context);
     }
     if (select instanceof SetOperationList set) {
-      return selectColumnNames(set.getSelects().getFirst(), columns, ctes, unnestWidths);
+      return selectColumnNames(set.getSelects().getFirst(), scope, context);
     }
     if (select instanceof Values values) {
       return valuesColumnNames(values);
@@ -776,8 +918,7 @@ public final class SubqueryDegreeValidation {
       Expression expression = item.getExpression();
       if (expression instanceof AllColumns) {
         String qualifier = expression instanceof AllTableColumns all ? all.getTable().getName() : null;
-        List<String> wildcard = joinedColumnNames(plain.getFromItem(), plain.getJoins(), qualifier, columns, ctes,
-            unnestWidths);
+        List<String> wildcard = joinedColumnNames(plain.getFromItem(), plain.getJoins(), qualifier, context, scope);
         if (wildcard == null || qualifier != null && wildcard.isEmpty()) {
           return null;
         }
@@ -823,25 +964,22 @@ public final class SubqueryDegreeValidation {
    * @param joins
    *          joined inputs, or null
    * @param qualifier
-   *          wildcard qualifier, or null
-   * @param columns
-   *          source column resolver
-   * @param ctes
-   *          visible CTE declarations
-   * @param unnestWidths
-   *          UNNEST source width resolver
+   *          qualifier for the wildcard, or null
+   * @param context
+   *          per-pass resolvers and degree caches
+   * @param scope
+   *          visible CTE scope
    * @return visible column names, or null when unknown
    */
   private static List<String> joinedColumnNames(FromItem first, List<Join> joins, String qualifier,
-      Function<Table, Set<String>> columns, Map<Identifier, WithItem<?>> ctes,
-      Function<TableFunction, Integer> unnestWidths) {
-    List<String> left = sourceColumnNames(first, qualifier, columns, ctes, unnestWidths);
+      DegreeContext context, CteScope scope) {
+    List<String> left = sourceColumnNames(first, qualifier, context, scope);
     if (left == null) {
       return null;
     }
     if (joins != null) {
       for (Join join : joins) {
-        List<String> right = sourceColumnNames(join.getFromItem(), qualifier, columns, ctes, unnestWidths);
+        List<String> right = sourceColumnNames(join.getFromItem(), qualifier, context, scope);
         left = qualifier == null ? mergedLeftNames(left, right, join) : concatNames(left, right);
         if (left == null) {
           return null;
@@ -1000,28 +1138,25 @@ public final class SubqueryDegreeValidation {
   /**
    * Resolves one source without reading its rows or evaluating expressions.
    * Unaliased parenthesized groups expose their contained input qualifiers. A
-   * UNNEST table function contributes the width {@code unnestWidths} resolves for
-   * it; its alias columns rename, not add, positions.
+   * UNNEST table function contributes the width {@code context.unnestWidths}
+   * resolves for it; its alias columns rename, not add, positions.
    *
    * @param input
    *          source input
    * @param qualifier
    *          requested qualifier, or null
-   * @param columns
-   *          source schema resolver
-   * @param ctes
-   *          visible CTE declarations
-   * @param unnestWidths
-   *          UNNEST source width resolver
+   * @param context
+   *          per-pass resolvers and degree caches
+   * @param scope
+   *          visible CTE scope
    * @return source degree, zero for another qualifier, or null if unknown
    */
-  private static Integer sourceDegree(FromItem input, String qualifier, Function<Table, Set<String>> columns,
-      Map<Identifier, WithItem<?>> ctes, Function<TableFunction, Integer> unnestWidths) {
+  private static Integer sourceDegree(FromItem input, String qualifier, DegreeContext context, CteScope scope) {
     if (input == null) {
       return 0;
     }
     if (input instanceof ParenthesedFromItem group && input.getAlias() == null) {
-      return inputDegree(group.getFromItem(), group.getJoins(), qualifier, columns, ctes, unnestWidths);
+      return inputDegree(group.getFromItem(), group.getJoins(), qualifier, context, scope);
     }
     String name = input.getAlias() != null
         ? input.getAlias().getName()
@@ -1030,51 +1165,160 @@ public final class SubqueryDegreeValidation {
       return 0;
     }
     if (input instanceof TableFunction tableFunction) {
-      return unnestWidths.apply(tableFunction);
+      Integer width = context.unnestWidths.apply(tableFunction);
+      if (width == null) {
+        context.otherUnknowns++;
+      }
+      return width;
     }
     if (input.getAlias() != null && input.getAlias().getAliasColumns() != null
         && !input.getAlias().getAliasColumns().isEmpty()) {
       return input.getAlias().getAliasColumns().size();
     }
     if (input instanceof ParenthesedSelect nested) {
-      return degree(nested, columns, ctes, unnestWidths);
+      return degree(nested, scope, context);
     }
     if (input instanceof Values values) {
-      return degree(values, columns, ctes, unnestWidths);
+      return degree(values, scope, context);
     }
     if (input instanceof ParenthesedFromItem group) {
-      return inputDegree(group.getFromItem(), group.getJoins(), null, columns, ctes, unnestWidths);
+      return inputDegree(group.getFromItem(), group.getJoins(), null, context, scope);
     }
     if (input instanceof Table table) {
-      WithItem<?> cte = Identifier.of(table.getName()).resolve(ctes);
+      WithItem<?> cte = Identifier.of(table.getName()).resolve(scope.visible);
       if (cte != null) {
         if (cte.getWithItemList() != null && !cte.getWithItemList().isEmpty()) {
           return cte.getWithItemList().size();
         }
-        Map<Identifier, WithItem<?>> preceding = new LinkedHashMap<>(ctes);
-        preceding.remove(Identifier.of(cte.getAliasName()));
-        return degree(cte.getSelect(), columns, preceding, unnestWidths);
+        return degree(cte.getSelect(), cteBodyScope(cte, scope, context), context);
       }
-      Set<String> names = columns.apply(table);
-      return names == null ? null : names.size();
+      Set<String> names = context.columns.apply(table);
+      if (names == null) {
+        context.otherUnknowns++;
+        return null;
+      }
+      return names.size();
     }
+    context.otherUnknowns++;
     return null;
   }
 
   /**
-   * Applies local WITH shadowing to an inherited lexical scope.
+   * Resolves the lexical CTE scope of a query per 7.13 SR 3e and SR 3f. In a
+   * non-recursive WITH, element i's body sees only prior elements 1..i-1 over the
+   * enclosing scope (its own and later names refer to outer CTEs or tables); the
+   * main body sees all elements. In a potentially recursive WITH, every element
+   * name is visible in every element's body as well as the main body. Element
+   * body scopes are registered per {@link WithItem} identity for CTE body
+   * lookups.
    *
    * @param select
-   *          declaring query
-   * @param inherited
-   *          inherited declarations
-   * @return visible declarations
+   *          query entering lexical scope
+   * @param enclosing
+   *          enclosing lexical scope (never null)
+   * @param context
+   *          per-pass scope cache and body scope registry
+   * @return visible CTE scope for the query body
    */
-  private static Map<Identifier, WithItem<?>> declarations(Select select, Map<Identifier, WithItem<?>> inherited) {
-    Map<Identifier, WithItem<?>> declarations = new LinkedHashMap<>(inherited);
+  private static CteScope enterScope(Select select, CteScope enclosing, DegreeContext context) {
+    List<WithItem<?>> withItems = new ArrayList<>();
     if (select.getWithItemsList() != null) {
-      select.getWithItemsList().forEach(cte -> declarations.put(Identifier.of(cte.getAliasName()), cte));
+      for (WithItem<?> item : select.getWithItemsList()) {
+        if (item != null && item.getAliasName() != null) {
+          withItems.add(item);
+        }
+      }
     }
-    return declarations;
+    if (withItems.isEmpty()) {
+      return enclosing;
+    }
+    CteScope cached = context.scopeCache.get(select);
+    if (cached != null) {
+      return cached;
+    }
+    CteScope result;
+    if (JSqlParserSupport.isRecursiveWith(withItems)) {
+      Map<Identifier, WithItem<?>> all = new LinkedHashMap<>(enclosing.visible);
+      for (WithItem<?> item : withItems) {
+        all.put(Identifier.of(item.getAliasName()), item);
+      }
+      result = new CteScope(Map.copyOf(all));
+      for (WithItem<?> item : withItems) {
+        context.cteBodyScopes.put(item, result);
+      }
+    } else {
+      Map<Identifier, WithItem<?>> body = new LinkedHashMap<>(enclosing.visible);
+      for (WithItem<?> item : withItems) {
+        context.cteBodyScopes.put(item, new CteScope(Map.copyOf(body)));
+        body.put(Identifier.of(item.getAliasName()), item);
+      }
+      result = new CteScope(Map.copyOf(body));
+    }
+    context.scopeCache.put(select, result);
+    return result;
+  }
+
+  /**
+   * Looks up the lexical scope of a CTE's own body from the pass registry.
+   *
+   * @param cte
+   *          CTE declaration
+   * @param fallback
+   *          scope to use if the declaration was not registered locally
+   * @param context
+   *          per-pass scope registry
+   * @return lexical scope visible inside the CTE body
+   */
+  private static CteScope cteBodyScope(WithItem<?> cte, CteScope fallback, DegreeContext context) {
+    CteScope body = context.cteBodyScopes.get(cte);
+    return body != null ? body : fallback;
+  }
+
+  /**
+   * Visible query names in one lexical query scope.
+   */
+  private static final class CteScope {
+    private static final CteScope ROOT = new CteScope(Map.of());
+    private final Map<Identifier, WithItem<?>> visible;
+
+    /**
+     * Creates a scope view.
+     *
+     * @param visible
+     *          visible CTE declarations by identifier
+     */
+    private CteScope(Map<Identifier, WithItem<?>> visible) {
+      this.visible = visible;
+    }
+  }
+
+  /**
+   * Per-validation-pass resolvers, identity caches, and recursion guards. All
+   * state lives for one pass only and is never shared across threads or passes.
+   */
+  private static final class DegreeContext {
+    private final Function<Table, Set<String>> columns;
+    private final Function<TableFunction, Integer> unnestWidths;
+    private final Map<Select, Optional<Integer>> degreeCache = new IdentityHashMap<>();
+    private final Set<Select> resolving = Collections.newSetFromMap(new IdentityHashMap<>());
+    private int cycleHits;
+    private int otherUnknowns;
+    private final Map<Select, Optional<List<String>>> nameCache = new IdentityHashMap<>();
+    private final Set<Select> resolvingNames = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Map<Select, CteScope> scopeCache = new IdentityHashMap<>();
+    private final Map<WithItem<?>, CteScope> cteBodyScopes = new IdentityHashMap<>();
+
+    /**
+     * Creates a pass context with fixed source and UNNEST resolvers.
+     *
+     * @param columns
+     *          source column resolver
+     * @param unnestWidths
+     *          UNNEST width resolver
+     */
+    private DegreeContext(Function<Table, Set<String>> columns, Function<TableFunction, Integer> unnestWidths) {
+      this.columns = columns;
+      this.unnestWidths = unnestWidths;
+    }
   }
 }
