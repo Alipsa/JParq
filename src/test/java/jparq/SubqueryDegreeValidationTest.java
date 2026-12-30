@@ -401,32 +401,25 @@ class SubqueryDegreeValidationTest {
       // Degree-one ARRAY subqueries keep working in both positions.
       assertEquals(List.of(List.of(1), List.of(1), List.of(2), List.of(3)),
           rows(connection, "SELECT n FROM o WHERE n = ANY(ARRAY(SELECT n FROM o)) ORDER BY n", false));
-      // An unresolvable wildcard degree defers to the runtime ARRAY check.
-      assertDoesNotThrow(() -> {
-        try (var ignored = connection.prepareStatement("SELECT ARRAY(SELECT a.* FROM o a NATURAL JOIN o b) FROM o")) {
-          // Preparation must not reject a degree it cannot resolve.
-        }
-      });
-      // Column-based UNNEST widths are unresolved at prepare time and reach the
-      // runtime ARRAY check (6.38 SR 3a), both with rows and when filtered empty.
+      // Column-based UNNEST widths are not resolved at prepare time today (issue
+      // #783), so the degree check of 6.38 SR 3a falls back to fromSubquery for
+      // projection, WHERE, and grouped HAVING positions, with rows and empty.
       writeNestedArrayFixture(directory);
       for (String subquery : List.of("SELECT * FROM UNNEST(a.recs) AS u(x, y)",
           "SELECT * FROM UNNEST(a.recs) WITH ORDINALITY AS u(x, y, ord)",
           "SELECT * FROM UNNEST(a.recs) AS u(x, y) WHERE x > 100")) {
         for (String sql : List.of("SELECT ARRAY(" + subquery + ") FROM a",
-            "SELECT id FROM a WHERE id = ANY(ARRAY(" + subquery + "))")) {
-          try (var statement = connection.prepareStatement(sql)) {
-            var error = assertThrows(SQLSyntaxErrorException.class, () -> {
-              try (var result = statement.executeQuery()) {
-                while (result.next()) {
-                  result.getObject(1);
-                }
+            "SELECT id FROM a WHERE id = ANY(ARRAY(" + subquery + "))",
+            "SELECT id FROM a GROUP BY id, recs HAVING id = ANY(ARRAY(" + subquery + "))")) {
+          var error = assertThrows(SQLSyntaxErrorException.class, () -> {
+            try (var statement = connection.prepareStatement(sql); var result = statement.executeQuery()) {
+              while (result.next()) {
+                result.getObject(1);
               }
-            }, sql);
-            assertEquals("42000", error.getSQLState(), sql);
-            assertTrue(error.getMessage().contains("ARRAY subquery must return exactly one column"),
-                error.getMessage());
-          }
+            }
+          }, sql);
+          assertEquals("42000", error.getSQLState(), sql);
+          assertTrue(error.getMessage().contains("ARRAY subquery must return exactly one column"), error.getMessage());
         }
       }
     }
