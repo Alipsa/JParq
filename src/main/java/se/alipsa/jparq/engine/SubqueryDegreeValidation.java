@@ -636,7 +636,10 @@ public final class SubqueryDegreeValidation {
    *          UNNEST source width resolver
    * @return input degree, zero if the qualifier matches no input, or null for an
    *         unresolved input or NATURAL common names that cannot be resolved
-   *         statically (including duplicate common names)
+   *         statically
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42702 when statically known NATURAL common names
+   *           are duplicated on either side (7.7 SR 9.a)
    */
   private static Integer inputDegree(FromItem first, List<Join> joins, String qualifier,
       Function<Table, Set<String>> columns, Map<Identifier, WithItem<?>> ctes,
@@ -673,10 +676,10 @@ public final class SubqueryDegreeValidation {
 
   /**
    * Resolves a source's visible output column names without executing rows, in
-   * projection order where known. Derived tables, CTEs, set operations, and
-   * parenthesized groups are resolved from their select lists and source schemas.
-   * Unaliased computed select items, VALUES without column aliases, and UNNEST
-   * without column aliases have no statically known names.
+   * projection order where known. Derived tables, CTEs, set operations, VALUES,
+   * and parenthesized groups are resolved from their select lists and source
+   * schemas. Unaliased computed items and unaliased VALUES use the engine's
+   * generated names; UNNEST without column aliases has unknown names.
    *
    * @param input
    *          source input
@@ -712,6 +715,9 @@ public final class SubqueryDegreeValidation {
     }
     if (input instanceof ParenthesedSelect nested) {
       return selectColumnNames(nested.getSelect(), columns, ctes, unnestWidths);
+    }
+    if (input instanceof Values values) {
+      return valuesColumnNames(values);
     }
     if (input instanceof ParenthesedFromItem group) {
       return joinedColumnNames(group.getFromItem(), group.getJoins(), null, columns, ctes, unnestWidths);
@@ -759,6 +765,9 @@ public final class SubqueryDegreeValidation {
     if (select instanceof SetOperationList set) {
       return selectColumnNames(set.getSelects().getFirst(), columns, ctes, unnestWidths);
     }
+    if (select instanceof Values values) {
+      return valuesColumnNames(values);
+    }
     if (!(select instanceof PlainSelect plain)) {
       return null;
     }
@@ -778,8 +787,30 @@ public final class SubqueryDegreeValidation {
       } else if (expression instanceof Column column) {
         names.add(column.getColumnName());
       } else {
-        return null;
+        // Same generated label as SqlParser.parseProjectionList.
+        names.add(expression.toString());
       }
+    }
+    return names;
+  }
+
+  /**
+   * Resolves the default column names of a VALUES constructor without column
+   * aliases ({@code column1..columnN}), matching SqlParser's VALUES naming.
+   *
+   * @param values
+   *          VALUES constructor
+   * @return generated column names in ordinal order
+   */
+  private static List<String> valuesColumnNames(Values values) {
+    ExpressionList<?> expressions = values.getExpressions();
+    if (expressions == null || expressions.isEmpty()) {
+      return List.of();
+    }
+    int width = expressions.getFirst() instanceof ExpressionList<?> row ? row.size() : expressions.size();
+    List<String> names = new ArrayList<>(width);
+    for (int i = 0; i < width; i++) {
+      names.add("column" + (i + 1));
     }
     return names;
   }
@@ -906,14 +937,18 @@ public final class SubqueryDegreeValidation {
   }
 
   /**
-   * Counts distinct common names shared by two NATURAL JOIN inputs.
+   * Counts distinct common names shared by two NATURAL JOIN inputs. A duplicate
+   * common name violates 7.7 SR 9.a and is raised immediately as 42702 rather
+   * than deferred, so it is reported even when the query reads no rows.
    *
    * @param left
    *          left accumulated names
    * @param right
    *          right input names
-   * @return common name count, 0 when either list is absent, or -1 when a common
-   *         name is duplicated on either side
+   * @return common name count, or -1 when either name list is unknown
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42702 when a common name is duplicated on either
+   *           side
    */
   private static int commonColumnCount(List<String> left, List<String> right) {
     if (left == null || right == null) {
@@ -926,7 +961,9 @@ public final class SubqueryDegreeValidation {
       Integer rightCount = rightCounts.get(entry.getKey());
       if (rightCount != null) {
         if (entry.getValue() > 1 || rightCount > 1) {
-          return -1;
+          String duplicate = left.stream().filter(name -> naturalGroupKey(name).equals(entry.getKey())).findFirst()
+              .orElse(entry.getKey());
+          throw SqlExceptions.ambiguousColumn(duplicate);
         }
         common++;
       }

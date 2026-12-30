@@ -263,6 +263,44 @@ class NaturalJoinTest {
   }
 
   /**
+   * A delimited common column on the LEFT input resolves against an unquoted
+   * right column identically to the swapped join or USING (7.7 SR 9.a).
+   *
+   * @throws Exception
+   *           if setup or querying fails
+   */
+  @Test
+  void delimitedLeftCommonNamesResolveLikeUsing() throws Exception {
+    writeIntegerFixture(directory);
+    List<List<Object>> expected = List.of(List.of(1), List.of(1), List.of(1), List.of(1), List.of(2), List.of(3));
+    try (var connection = open(true)) {
+      assertEquals(expected,
+          rows(connection, "SELECT * FROM (SELECT n AS \"n\" FROM o) x NATURAL JOIN o y ORDER BY n", false));
+      assertEquals(6L,
+          scalarLong(connection, "WITH c(\"n\") AS (SELECT n FROM o) SELECT COUNT(*) FROM c NATURAL JOIN o"));
+
+      String valuesLeft = "SELECT * FROM (VALUES (1)) AS y(\"n\") NATURAL JOIN o x ORDER BY n";
+      String valuesUsing = "SELECT * FROM o x JOIN (VALUES (1)) AS y(\"n\") USING (n) ORDER BY n";
+      assertEquals(rows(connection, valuesUsing, true), rows(connection, valuesLeft, true));
+      assertEquals(List.of(List.of(1), List.of(1)), rows(connection, valuesLeft, false));
+
+      assertEquals(expected, rows(connection,
+          "SELECT * FROM (SELECT n AS \"m\" FROM o) x NATURAL JOIN (SELECT n AS m FROM o) y" + " ORDER BY m", false));
+      String fullLeft = "SELECT * FROM (SELECT n AS \"n\" FROM o) x NATURAL FULL JOIN o y ORDER BY n";
+      String fullSwapped = "SELECT * FROM o y NATURAL FULL JOIN (SELECT n AS \"n\" FROM o) x ORDER BY n";
+      assertEquals(rows(connection, fullSwapped, true), rows(connection, fullLeft, true));
+      assertEquals(rows(connection, "SELECT * FROM o x FULL JOIN o y USING (n) ORDER BY n", true),
+          rows(connection, fullLeft, true));
+      assertEquals(8, rows(connection, fullLeft, false).size());
+      try (var statement = connection.createStatement();
+          var result = statement.executeQuery("SELECT * FROM (SELECT n AS \"n\" FROM o) x NATURAL JOIN o y")) {
+        assertEquals(1, result.getMetaData().getColumnCount());
+        assertEquals("n", result.getMetaData().getColumnLabel(1));
+      }
+    }
+  }
+
+  /**
    * Common names that match more than one field on either side are rejected with
    * a class-42 SQLState, matching USING (7.7 SR 9.a). Non-common duplicate names
    * on the left alone are not join keys and remain allowed.

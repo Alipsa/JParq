@@ -328,7 +328,7 @@ public final class JoinRecordReader implements RecordReader, ColumnMappingProvid
           if (usingColumn == null || usingColumn.isBlank()) {
             continue;
           }
-          String normalized = Identifier.lookupKey(usingColumn);
+          String normalized = ColumnMappingUtil.canonicalGroupKey(Identifier.lookupKey(usingColumn));
           if (normalized == null) {
             continue;
           }
@@ -390,9 +390,10 @@ public final class JoinRecordReader implements RecordReader, ColumnMappingProvid
       if (direct != null && MaterializedNames.isVisible(direct)) {
         return direct.name();
       }
+      String groupKey = ColumnMappingUtil.canonicalGroupKey(Identifier.lookupKey(column));
       for (Schema.Field field : schema.getFields()) {
         if (MaterializedNames.isVisible(field)
-            && Identifier.lookupKey(column).equals(Identifier.lookupKey(MaterializedNames.sqlLabel(field)))) {
+            && groupKey.equals(ColumnMappingUtil.canonicalGroupKey(MaterializedNames.lookupKey(field)))) {
           return field.name();
         }
       }
@@ -490,7 +491,8 @@ public final class JoinRecordReader implements RecordReader, ColumnMappingProvid
    * {@code NATURAL JOIN} step.
    *
    * @param usingColumns
-   *          common column SQL labels in left ordinal order
+   *          common column physical field names in left ordinal order, for
+   *          resolution against both input schemas
    * @param rowTypeFields
    *          visible fields of the joined row type in 7.7 SR 9.h order
    */
@@ -559,7 +561,7 @@ public final class JoinRecordReader implements RecordReader, ColumnMappingProvid
           throw SqlExceptions.ambiguousColumn(MaterializedNames.sqlLabel(field));
         }
         commonLeft.add(field);
-        using.add(MaterializedNames.sqlLabel(field));
+        using.add(field.name());
       }
     }
     List<Schema.Field> rowType = new ArrayList<>(leftVisible.size() + rightVisible.size() - using.size());

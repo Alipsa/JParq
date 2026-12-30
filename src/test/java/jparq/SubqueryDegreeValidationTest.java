@@ -18,6 +18,7 @@ import java.sql.SQLException;
 import java.sql.SQLSyntaxErrorException;
 import java.util.List;
 import java.util.Set;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -542,6 +543,61 @@ class SubqueryDegreeValidationTest {
       }
       for (boolean prepared : List.of(true, false)) {
         assertEquals(List.of(), rows(connection, degreeOne, prepared));
+      }
+    }
+  }
+
+  /**
+   * Duplicate NATURAL common names (7.7 SR 9.a) are reported as 42702 at prepare
+   * time even when an IN subquery reads zero rows from an empty outer table.
+   *
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @Test
+  void duplicateNaturalCommonNamesFailPrepareTimeOnEmptyInput() throws Exception {
+    writeEmptyIntegerFixture(directory);
+    writePairFixture(directory);
+    String outer = "SELECT n FROM e WHERE n IN (";
+    List<String> subqueries = List.of("SELECT * FROM t x CROSS JOIN t y NATURAL JOIN t z",
+        "SELECT * FROM t x JOIN t y USING (a) NATURAL JOIN t z",
+        "SELECT * FROM t x NATURAL JOIN (SELECT a, b AS a FROM t) y");
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      for (String subquery : subqueries) {
+        String sql = outer + subquery + ")";
+        for (boolean prepared : List.of(true, false)) {
+          var error = assertThrows(SQLSyntaxErrorException.class, () -> rows(connection, sql, prepared), sql);
+          assertEquals("42702", error.getSQLState(), sql);
+        }
+      }
+    }
+  }
+
+  /**
+   * Generated names for unaliased VALUES columns ({@code column1..N}) and
+   * unaliased expressions participate in NATURAL common-name resolution, so
+   * multi-column results are rejected at prepare time on empty inputs.
+   *
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @Test
+  void naturalJoinGeneratedNamesResolveDegreesOnEmptyInput() throws Exception {
+    writeEmptyIntegerFixture(directory);
+    writePairFixture(directory);
+    List<String> nonUnitDegree = List.of("SELECT n FROM e WHERE n IN (SELECT * FROM (VALUES (1, 2)) x NATURAL JOIN t)",
+        "SELECT n FROM e WHERE n IN" + " (SELECT * FROM (SELECT a, a + 1 FROM t) x NATURAL JOIN (SELECT a FROM t) y)");
+    String unitDegree = "SELECT n FROM e WHERE n IN"
+        + " (SELECT * FROM (VALUES (1)) x NATURAL JOIN (SELECT 1 AS column1) y)";
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      for (String sql : nonUnitDegree) {
+        for (boolean prepared : List.of(true, false)) {
+          var error = assertThrows(SQLSyntaxErrorException.class, () -> rows(connection, sql, prepared), sql);
+          assertEquals("42000", error.getSQLState(), sql);
+        }
+      }
+      for (boolean prepared : List.of(true, false)) {
+        assertEquals(List.of(), rows(connection, unitDegree, prepared));
       }
     }
   }
