@@ -223,6 +223,7 @@ class HavingQuantifiedComparisonTest {
         for (String sql : List.of("SELECT cyl FROM mtcars WHERE cyl = ANY(ARRAY(" + subquery + "))",
             "SELECT COUNT(*) FROM mtcars HAVING COUNT(*) = ANY(ARRAY(" + subquery + "))")) {
           SQLException exception = assertThrows(SQLException.class, () -> integers(connection, sql), sql);
+          assertEquals("42000", exception.getSQLState(), sql);
           Throwable cause = exception;
           while (cause.getCause() != null) {
             cause = cause.getCause();

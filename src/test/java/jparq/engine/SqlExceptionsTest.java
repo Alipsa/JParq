@@ -568,8 +568,7 @@ class SqlExceptionsTest {
         Arguments.of("SELECT o.cyl FROM mtcars o CROSS JOIN LATERAL (SELECT SUM(SUM(o.cyl)) AS s FROM mtcars a"
             + " WHERE a.cyl = o.cyl) l", "42000"),
         // an ARRAY subquery projecting several outer columns fails when the
-        // LATERAL body prepares, classified 42000; unresolvable ARRAY degrees
-        // remain the issue #389 classification gap
+        // LATERAL body prepares, classified 42000
         Arguments.of("SELECT o.cyl FROM mtcars o CROSS JOIN LATERAL (SELECT ARRAY(SELECT o.cyl, o.mpg) AS x FROM"
             + " mtcars a WHERE a.cyl = o.cyl) l", "42000"),
         // an NTILE bucket reading an outer value below zero fails at evaluation;

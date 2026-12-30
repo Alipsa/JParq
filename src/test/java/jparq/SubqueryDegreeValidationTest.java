@@ -2,6 +2,7 @@ package jparq;
 
 import static jparq.support.QueryTestSupport.rows;
 import static jparq.support.QueryTestSupport.writeIntegerFixture;
+import static jparq.support.QueryTestSupport.writeNestedArrayFixture;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -406,6 +407,28 @@ class SubqueryDegreeValidationTest {
           // Preparation must not reject a degree it cannot resolve.
         }
       });
+      // Column-based UNNEST widths are unresolved at prepare time and reach the
+      // runtime ARRAY check (6.38 SR 3a), both with rows and when filtered empty.
+      writeNestedArrayFixture(directory);
+      for (String subquery : List.of("SELECT * FROM UNNEST(a.recs) AS u(x, y)",
+          "SELECT * FROM UNNEST(a.recs) WITH ORDINALITY AS u(x, y, ord)",
+          "SELECT * FROM UNNEST(a.recs) AS u(x, y) WHERE x > 100")) {
+        for (String sql : List.of("SELECT ARRAY(" + subquery + ") FROM a",
+            "SELECT id FROM a WHERE id = ANY(ARRAY(" + subquery + "))")) {
+          try (var statement = connection.prepareStatement(sql)) {
+            var error = assertThrows(SQLSyntaxErrorException.class, () -> {
+              try (var result = statement.executeQuery()) {
+                while (result.next()) {
+                  result.getObject(1);
+                }
+              }
+            }, sql);
+            assertEquals("42000", error.getSQLState(), sql);
+            assertTrue(error.getMessage().contains("ARRAY subquery must return exactly one column"),
+                error.getMessage());
+          }
+        }
+      }
     }
   }
 
