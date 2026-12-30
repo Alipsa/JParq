@@ -39,13 +39,17 @@ class ArrayFunctionsTest {
   @Test
   void normalizesSubqueryResults() throws Exception {
     Select subSelect = (Select) JSqlParserSupport.parseStatement("SELECT 1, 2");
-    assertEquals(List.of(), ArrayFunctions.fromSubquery(new SubqueryResult(List.of(), List.of(List.of(1))), subSelect));
     assertEquals(List.of(), ArrayFunctions.fromSubquery(new SubqueryResult(List.of("n"), List.of()), subSelect));
     assertEquals(List.of(1L, 2L),
         ArrayFunctions.fromSubquery(new SubqueryResult(List.of("n"), List.of(List.of(1), List.of(2L))), subSelect));
-    var exception = assertThrows(IllegalArgumentException.class,
-        () -> ArrayFunctions.fromSubquery(new SubqueryResult(List.of("n", "m"), List.of()), subSelect));
-    assertEquals("ARRAY subquery must return exactly one column: " + subSelect, exception.getMessage());
+    for (SubqueryResult invalid : List.of(new SubqueryResult(List.of(), List.of(List.of(1))),
+        new SubqueryResult(List.of("n", "m"), List.of()))) {
+      var exception = assertThrows(IllegalArgumentException.class,
+          () -> ArrayFunctions.fromSubquery(invalid, subSelect));
+      assertEquals("ARRAY subquery must return exactly one column: " + subSelect, exception.getMessage());
+      var cause = assertInstanceOf(SQLSyntaxErrorException.class, exception.getCause());
+      assertEquals("42000", cause.getSQLState());
+    }
   }
 
   /**

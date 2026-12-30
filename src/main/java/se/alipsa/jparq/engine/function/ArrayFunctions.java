@@ -47,17 +47,15 @@ public final class ArrayFunctions {
    *          the executed subquery
    * @param subSelect
    *          the subquery used in error diagnostics
-   * @return homogenized first-column values, or an empty array for no columns
+   * @return homogenized first-column values, or an empty array for no rows
    * @throws IllegalArgumentException
-   *           if the result has multiple columns or incompatible element types
+   *           if the result does not have exactly one column or has incompatible
+   *           element types; the cause carries SQLState 42000
    */
   public static List<Object> fromSubquery(SubqueryResult result, Select subSelect) {
-    if (result.columnLabels().isEmpty()) {
-      return List.of();
-    }
-    if (result.columnLabels().size() > 1) {
-      throw new IllegalArgumentException(
-          "ARRAY subquery must return exactly one column: " + SqlExceptions.describe(subSelect));
+    if (result.columnLabels().size() != 1) {
+      throw SqlExceptions
+          .syntaxFailure("ARRAY subquery must return exactly one column: " + SqlExceptions.describe(subSelect));
     }
     return homogenizeArrayValues(result.singleColumnValues());
   }
