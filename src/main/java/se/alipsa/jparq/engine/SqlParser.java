@@ -1580,8 +1580,9 @@ public final class SqlParser {
    * @param timeDependent
    *          whether any scope contains a datetime value function
    * @param statement
-   *          normalized parser syntax tree for schema-aware validation, or null
-   *          when parsed without a preparation context
+   *          normalized parser syntax tree for internal schema-aware statement
+   *          validation, or null when parsed without a preparation context;
+   *          callers must treat it as read-only and not mutate it
    */
   public record PreparedQuery(Query query, Map<Integer, String> rowCountParameters, boolean timeDependent,
       net.sf.jsqlparser.statement.select.Select statement) {

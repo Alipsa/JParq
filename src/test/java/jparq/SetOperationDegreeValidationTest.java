@@ -6,12 +6,16 @@ import static jparq.support.QueryTestSupport.writePairFixture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLSyntaxErrorException;
+import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -135,6 +139,139 @@ class SetOperationDegreeValidationTest {
           rows(connection, "SELECT n FROM o WHERE n IN (SELECT n FROM o UNION SELECT n FROM o)", false).isEmpty());
       assertFalse(
           rows(connection, "SELECT n FROM o UNION (SELECT n FROM o INTERSECT SELECT n FROM o)", false).isEmpty());
+    }
+  }
+
+  /**
+   * In a non-recursive WITH, a CTE body does not see its own or later query names
+   * (7.13 SR 3e), so a later CTE whose name matches a physical table must not
+   * change the wildcard width inside an earlier CTE.
+   *
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @Test
+  void respectsNonRecursiveCteScopesWithShadowedTableNames() throws Exception {
+    writeIntegerFixture(directory);
+    writePairFixture(directory);
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      String topLevel = "WITH a AS (SELECT * FROM o UNION SELECT 9), o AS (SELECT 1 AS x, 2 AS y) SELECT * FROM a";
+      for (boolean prepared : new boolean[]{
+          true, false
+      }) {
+        List<List<Object>> result = rows(connection, topLevel, prepared);
+        assertEquals(5, result.size(), topLevel);
+        Set<Object> nonNull = new HashSet<>();
+        for (List<Object> row : result) {
+          if (row.get(0) != null) {
+            nonNull.add(row.get(0));
+          }
+        }
+        assertEquals(Set.of(1, 2, 3, 9), nonNull, topLevel);
+        assertFalse(rows(connection, "SELECT n FROM o WHERE EXISTS (WITH a AS (SELECT * FROM o UNION SELECT 9),"
+            + " o AS (SELECT 1 AS x, 2 AS y) SELECT * FROM a)", prepared).isEmpty());
+      }
+      try (var statement = connection.prepareStatement(
+          "WITH a AS (SELECT * FROM t UNION SELECT 9, 9), t AS (SELECT 1 AS x) SELECT * FROM a WHERE ? = 1")) {
+        statement.setInt(1, 1);
+        try (var result = statement.executeQuery()) {
+          int count = 0;
+          while (result.next()) {
+            count++;
+          }
+          assertEquals(4, count);
+        }
+      }
+      assertPrepareFailure(connection,
+          "WITH a AS (SELECT * FROM o UNION SELECT 1, 2), o AS (SELECT 1 AS x, 2 AS y) SELECT * FROM a");
+    }
+  }
+
+  /**
+   * In a potentially recursive WITH, the query name is in scope inside its own
+   * body (7.13 SR 3f), so SELECT * on the recursive CTE must not resolve to a
+   * same-named physical table of a different width.
+   *
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @Test
+  void allowsRecursiveCteSelfWildcardWithParametersAndExists() throws Exception {
+    writeIntegerFixture(directory);
+    for (boolean pushdown : new boolean[]{
+        true, false
+    }) {
+      String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + pushdown;
+      try (var connection = DriverManager.getConnection(url)) {
+        try (var statement = connection.prepareStatement("WITH RECURSIVE t AS (SELECT n AS a FROM o WHERE n = 1"
+            + " UNION ALL SELECT * FROM t WHERE a < 0) SELECT * FROM t WHERE a = ?")) {
+          statement.setInt(1, 1);
+          try (var result = statement.executeQuery()) {
+            int count = 0;
+            while (result.next()) {
+              assertEquals(1, result.getInt(1));
+              count++;
+            }
+            assertEquals(2, count);
+          }
+        }
+        String exists = "SELECT * FROM o WHERE EXISTS (WITH RECURSIVE t AS (SELECT n AS a FROM o WHERE n = 1"
+            + " UNION ALL SELECT * FROM t WHERE a < 0) SELECT * FROM t)";
+        assertEquals(5, rows(connection, exists, true).size());
+        assertEquals(5, rows(connection, exists, false).size());
+      }
+    }
+  }
+
+  /**
+   * Resolves a wildcard set operand over a CTE in a parameterized statement and
+   * still rejects a genuinely mismatched branch before parameters are bound.
+   *
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @Test
+  void validatesWildcardCteSetBranchesWithParameters() throws Exception {
+    writePairFixture(directory);
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      try (var statement = connection
+          .prepareStatement("WITH c AS (SELECT * FROM t) SELECT * FROM c WHERE a = ? UNION SELECT a, b FROM t")) {
+        statement.setInt(1, 2);
+        try (var result = statement.executeQuery()) {
+          int count = 0;
+          while (result.next()) {
+            count++;
+          }
+          assertEquals(3, count);
+        }
+      }
+      assertPrepareFailure(connection, "WITH c AS (SELECT * FROM t) SELECT * FROM c WHERE a = ? UNION SELECT a FROM t");
+    }
+  }
+
+  /**
+   * Keeps degree validation linear in chained CTE counts: each CTE body and set
+   * operation node is resolved once per validation pass instead of re-expanding
+   * exponentially for each reference.
+   *
+   * @throws Exception
+   *           if connection creation fails
+   */
+  @Test
+  void validatesDeepCteChainsWithinTimeLimit() throws Exception {
+    writePairFixture(directory);
+    StringBuilder sql = new StringBuilder("WITH c0 AS (SELECT * FROM t)");
+    for (int i = 1; i <= 24; i++) {
+      sql.append(", c").append(i).append(" AS (SELECT * FROM c").append(i - 1).append(" UNION SELECT * FROM c")
+          .append(i - 1).append(')');
+    }
+    sql.append(" SELECT * FROM c24");
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+        try (var ignored = connection.prepareStatement(sql.toString())) {
+          // Preparation alone exercises both degree validation passes.
+        }
+      });
     }
   }
 
