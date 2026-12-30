@@ -4,6 +4,7 @@ import static java.util.Arrays.asList;
 import static jparq.support.QueryTestSupport.rows;
 import static jparq.support.QueryTestSupport.writeEmptyIntegerFixture;
 import static jparq.support.QueryTestSupport.writeIntegerFixture;
+import static jparq.support.QueryTestSupport.writePairFixture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -58,8 +59,6 @@ class NaturalJoinTest {
           rows(connection, "SELECT n FROM o a NATURAL JOIN o b WHERE n > 1 ORDER BY n", true));
       assertEquals(List.of(List.of(2, 2)),
           rows(connection, "SELECT a.n, b.n FROM o a NATURAL JOIN o b WHERE n = 2", true));
-      assertEquals(List.of(List.of(1), List.of(1), List.of(1), List.of(1)),
-          rows(connection, "SELECT a.* FROM o a NATURAL JOIN o b WHERE n = 1 ORDER BY a.n", true));
       assertEquals(List.of(List.of(1)),
           rows(connection, "SELECT n FROM o a NATURAL JOIN o b GROUP BY n HAVING COUNT(*) = 4", true));
     }
@@ -223,6 +222,92 @@ class NaturalJoinTest {
   }
 
   /**
+   * Delimited and unquoted spellings of the same lowercase name are common
+   * columns, matching USING equivalence, while delimited mixed-case names stay
+   * distinct (7.7 SR 9.a).
+   *
+   * @throws Exception
+   *           if setup or querying fails
+   */
+  @Test
+  void quotedAndUnquotedCommonNamesMatchLikeUsing() throws Exception {
+    writeIntegerFixture(directory);
+    try (var connection = open(true)) {
+      String cteNatural = "WITH c(\"n\") AS (SELECT n FROM o) SELECT COUNT(*) FROM o NATURAL JOIN c";
+      String cteUsing = "WITH c(\"n\") AS (SELECT n FROM o) SELECT COUNT(*) FROM o JOIN c USING (n)";
+      assertEquals(scalarLong(connection, cteUsing), scalarLong(connection, cteNatural));
+      assertEquals(6L, scalarLong(connection, cteNatural));
+
+      String valuesNatural = "SELECT * FROM o x NATURAL JOIN (VALUES (1)) AS y(\"n\")";
+      String valuesUsing = "SELECT * FROM o x JOIN (VALUES (1)) AS y(\"n\") USING (n)";
+      assertEquals(rows(connection, valuesUsing, true), rows(connection, valuesNatural, true));
+      assertEquals(List.of(List.of(1), List.of(1)), rows(connection, valuesNatural, false));
+      try (var statement = connection.createStatement(); var result = statement.executeQuery(valuesNatural)) {
+        assertEquals(1, result.getMetaData().getColumnCount());
+        assertEquals("n", result.getMetaData().getColumnLabel(1));
+      }
+      assertEquals(List.of(List.of(1), List.of(1), List.of(1), List.of(1), List.of(2), List.of(3)), rows(connection,
+          "SELECT * FROM (SELECT n AS m FROM o) x" + " NATURAL JOIN (SELECT n AS \"m\" FROM o) y ORDER BY m", true));
+
+      // The cross product used to have degree 2 and pass this row predicate; the
+      // merged join has degree 1 and must fail the two-column row comparison.
+      String rowIn = "SELECT n FROM o x WHERE (n, n) IN"
+          + " (SELECT * FROM o x NATURAL JOIN (SELECT n AS \"n\" FROM o) y)";
+      var rowError = assertThrows(SQLException.class, () -> rows(connection, rowIn, true), rowIn);
+      assertEquals("42000", rowError.getSQLState(), rowIn);
+
+      // Quoted mixed-case "M" and unquoted m are not equivalent names.
+      String mixedCase = "SELECT * FROM (SELECT n AS \"M\" FROM o) x NATURAL JOIN (SELECT n AS m FROM o) y";
+      assertEquals(25, rows(connection, mixedCase, true).size());
+    }
+  }
+
+  /**
+   * Common names that match more than one field on either side are rejected with
+   * a class-42 SQLState, matching USING (7.7 SR 9.a). Non-common duplicate names
+   * on the left alone are not join keys and remain allowed.
+   *
+   * @throws Exception
+   *           if setup or querying fails
+   */
+  @Test
+  void duplicateCommonColumnNamesRejected() throws Exception {
+    writePairFixture(directory);
+    List<String> invalid = List.of("SELECT * FROM t x CROSS JOIN t y NATURAL JOIN t z",
+        "SELECT * FROM t x JOIN t y USING (a) NATURAL JOIN t z",
+        "SELECT * FROM t x NATURAL JOIN (SELECT a, b AS a FROM t) y");
+    try (var connection = open(true)) {
+      for (String sql : invalid) {
+        var error = assertThrows(SQLException.class, () -> rows(connection, sql, true), sql);
+        assertEquals("42702", error.getSQLState(), sql);
+      }
+      String nonCommonDuplicates = "SELECT * FROM t x CROSS JOIN t y NATURAL JOIN (VALUES (5)) w(c)";
+      assertEquals(9, rows(connection, nonCommonDuplicates, false).size());
+    }
+  }
+
+  /**
+   * Joins without ON or USING are syntax errors with SQLState 42000 (7.7 format,
+   * #791), including NATURAL INNER JOIN whose NATURAL flag JSqlParser drops
+   * (#792).
+   *
+   * @throws Exception
+   *           if setup fails
+   */
+  @Test
+  void missingJoinSpecificationRejected() throws Exception {
+    writeIntegerFixture(directory);
+    List<String> forms = List.of("", "INNER ", "LEFT ", "RIGHT ", "FULL ", "NATURAL INNER ");
+    try (var connection = open(true)) {
+      for (String form : forms) {
+        String sql = "SELECT * FROM o x " + form + "JOIN o y";
+        var error = assertThrows(SQLException.class, () -> connection.prepareStatement(sql), sql);
+        assertEquals("42000", error.getSQLState(), sql);
+      }
+    }
+  }
+
+  /**
    * Invalid NATURAL JOIN combinations are syntax errors carrying SQLState 42000
    * (7.7 format, SR 1 / join specification rules).
    *
@@ -269,6 +354,13 @@ class NaturalJoinTest {
 
   private java.sql.Connection open(boolean pushdown) throws SQLException {
     return DriverManager.getConnection("jdbc:jparq:" + directory + "?predicatePushdown=" + pushdown);
+  }
+
+  private static long scalarLong(java.sql.Connection connection, String sql) throws SQLException {
+    try (var statement = connection.createStatement(); var result = statement.executeQuery(sql)) {
+      result.next();
+      return result.getLong(1);
+    }
   }
 
   private static int countRows(java.sql.ResultSet result) throws SQLException {

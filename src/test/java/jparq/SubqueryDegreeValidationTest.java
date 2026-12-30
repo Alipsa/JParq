@@ -1,6 +1,7 @@
 package jparq;
 
 import static jparq.support.QueryTestSupport.rows;
+import static jparq.support.QueryTestSupport.writeEmptyIntegerFixture;
 import static jparq.support.QueryTestSupport.writeIntegerFixture;
 import static jparq.support.QueryTestSupport.writeNestedArrayFixture;
 import static jparq.support.QueryTestSupport.writePairFixture;
@@ -503,6 +504,44 @@ class SubqueryDegreeValidationTest {
         var error = assertThrows(SQLSyntaxErrorException.class, () -> rows(connection, sql, prepared), sql);
         assertEquals("42000", error.getSQLState(), sql);
         assertTrue(error.getMessage().contains("exactly one column"), error.getMessage());
+      }
+    }
+  }
+
+  /**
+   * NATURAL JOIN wildcard degrees over derived tables and CTEs are resolved at
+   * prepare time even when the outer table is empty and no rows are pulled (#390
+   * review, #713).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "false,false"
+  })
+  void naturalJoinDerivedAndCteDegreesCheckedOnEmptyInput(boolean predicate, boolean projection) throws Exception {
+    writeEmptyIntegerFixture(directory);
+    writePairFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    List<String> degreeTwo = List.of(
+        "SELECT n FROM e WHERE n IN (SELECT * FROM (SELECT a, b FROM t) x NATURAL JOIN (SELECT a, b FROM t) y)",
+        "SELECT n FROM e WHERE n IN (WITH c AS (SELECT a, b FROM t) SELECT * FROM c x NATURAL JOIN t y)");
+    String degreeOne = "SELECT n FROM e WHERE n IN"
+        + " (SELECT * FROM (SELECT a FROM t) x NATURAL JOIN (SELECT a FROM t) y)";
+    try (var connection = DriverManager.getConnection(url)) {
+      for (String sql : degreeTwo) {
+        for (boolean prepared : List.of(true, false)) {
+          var error = assertThrows(SQLSyntaxErrorException.class, () -> rows(connection, sql, prepared), sql);
+          assertEquals("42000", error.getSQLState(), sql);
+        }
+      }
+      for (boolean prepared : List.of(true, false)) {
+        assertEquals(List.of(), rows(connection, degreeOne, prepared));
       }
     }
   }

@@ -4892,8 +4892,6 @@ public final class SqlParser {
       if (!joinLateral && rightItem instanceof TableFunction tableFunction) {
         joinLateral = "lateral".equalsIgnoreCase(tableFunction.getPrefix());
       }
-      FromInfo info = parseFromItem(rightItem, ctes, cteLookup, allowQualifiedWildcards, joinLateral,
-          lenientQualifiers);
       Expression condition = null;
       if (join.getOnExpressions() != null) {
         for (Expression on : join.getOnExpressions()) {
@@ -4904,6 +4902,13 @@ public final class SqlParser {
       if (!usingColumns.isEmpty() && condition != null) {
         throw new IllegalArgumentException("JOIN cannot specify both USING and ON clauses");
       }
+      // 7.7 format: <qualified join> requires a <join specification>. This also
+      // catches NATURAL INNER JOIN, whose NATURAL flag JSqlParser drops (#791, #792).
+      if (!natural && joinType != JoinType.CROSS && condition == null && usingColumns.isEmpty()) {
+        throw SqlExceptions.syntaxFailure("JOIN requires an ON or USING clause");
+      }
+      FromInfo info = parseFromItem(rightItem, ctes, cteLookup, allowQualifiedWildcards, joinLateral,
+          lenientQualifiers);
       joinInfos.add(new JoinInfo(info, natural ? null : condition, joinType, usingColumns, natural));
     }
     return List.copyOf(joinInfos);

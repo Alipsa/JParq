@@ -3316,8 +3316,8 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
       tables.add(table);
       registerQualifierIndexes(qualifierIndex, table, tables.size() - 1);
     }
-    tables = resolveNaturalUsingColumns(references, tables);
     try (var executor = createSubqueryExecutor(cancellation)) {
+      tables = resolveNaturalUsingColumns(references, tables);
       validateJoinConditions(tables);
       return new JoinRecordReader(tables, executor);
     } catch (IllegalArgumentException e) {
@@ -3344,36 +3344,33 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     List<JoinRecordReader.JoinTable> resolved = new ArrayList<>(tables.size());
     for (int index = 0; index < tables.size(); index++) {
       JoinRecordReader.JoinTable table = tables.get(index);
-      List<Schema.Field> visibleFields = table.schema().getFields().stream().filter(MaterializedNames::isVisible)
-          .toList();
       if (index == 0) {
-        leftFields = new ArrayList<>(visibleFields);
+        leftFields = visibleFields(table.schema());
         resolved.add(table);
         continue;
       }
       if (!references.get(index).naturalJoin()) {
-        leftFields.addAll(visibleFields);
+        leftFields.addAll(visibleFields(table.schema()));
         resolved.add(table);
         continue;
       }
-      List<String> using = JoinRecordReader.naturalUsingColumns(leftFields, table.schema());
-      // 7.7 SR 9.h: common columns, then left-only columns, then right-only columns.
-      Set<String> commonKeys = using.stream().map(Identifier::lookupKey).collect(Collectors.toSet());
-      Set<String> leftKeys = leftFields.stream().map(field -> Identifier.lookupKey(MaterializedNames.sqlLabel(field)))
-          .collect(Collectors.toSet());
-      List<Schema.Field> nextLeft = new ArrayList<>();
-      leftFields.stream().filter(field -> commonKeys.contains(Identifier.lookupKey(MaterializedNames.sqlLabel(field))))
-          .forEach(nextLeft::add);
-      leftFields.stream().filter(field -> !commonKeys.contains(Identifier.lookupKey(MaterializedNames.sqlLabel(field))))
-          .forEach(nextLeft::add);
-      visibleFields.stream()
-          .filter(field -> !leftKeys.contains(Identifier.lookupKey(MaterializedNames.sqlLabel(field))))
-          .forEach(nextLeft::add);
-      leftFields = nextLeft;
+      JoinRecordReader.NaturalColumns natural = JoinRecordReader.naturalColumns(leftFields, table.schema());
+      leftFields = new ArrayList<>(natural.rowTypeFields());
       resolved.add(new JoinRecordReader.JoinTable(table.tableName(), table.alias(), table.schema(), table.rows(),
-          table.joinType(), null, using, table.correlatedRowsSupplier(), table.nestedQualifiers()));
+          table.joinType(), null, natural.usingColumns(), table.correlatedRowsSupplier(), table.nestedQualifiers()));
     }
     return List.copyOf(resolved);
+  }
+
+  /**
+   * Lists the SQL-visible fields of a join input schema.
+   *
+   * @param schema
+   *          join input schema
+   * @return mutable list of visible fields in ordinal order
+   */
+  private static List<Schema.Field> visibleFields(Schema schema) {
+    return schema.getFields().stream().filter(MaterializedNames::isVisible).collect(Collectors.toList());
   }
 
   /**

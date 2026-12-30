@@ -592,4 +592,23 @@ public final class ColumnMappingUtil {
     String alternative = alternativeColumnKey(key);
     return alternative != null && keys.contains(alternative);
   }
+
+  /**
+   * Maps a lookup key to its equivalence group key so keys that resolve to the
+   * same column share one group. Delimited lowercase names group with unquoted
+   * lowercase names, while delimited mixed-case names keep their own group.
+   *
+   * @param lookupKey
+   *          normalized column lookup key, or null
+   * @return equivalence group key, or null when the input is null
+   */
+  static String canonicalGroupKey(String lookupKey) {
+    if (lookupKey != null && lookupKey.startsWith("Q:")) {
+      String alternative = alternativeColumnKey(lookupKey);
+      if (alternative != null) {
+        return alternative;
+      }
+    }
+    return lookupKey;
+  }
 }
