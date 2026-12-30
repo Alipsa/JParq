@@ -560,8 +560,8 @@ class RowPredicateTest {
    * Resolves a row-predicate candidate's UNNEST argument against the CTE its
    * qualifier binds to, so a visible CTE shadowing a same-named physical table
    * declares the candidate's degree: the outer statement's materialized CTEs come
-   * from the source resolver, and a CTE the candidate declares itself keeps the
-   * degree check lazy until the candidate executes.
+   * from the source resolver, and a CTE the candidate declares itself resolves
+   * its projected column declarations without executing the candidate.
    *
    * @param predicate
    *          whether predicate pushdown is enabled
@@ -588,8 +588,8 @@ class RowPredicateTest {
         String shadowCte = "WITH a AS (SELECT id, recs FROM b) SELECT id FROM b"
             + " WHERE ROW(id) IN (1, (SELECT r.* FROM a x, UNNEST(x.recs) AS r WHERE x.id = 2))";
         assertEquals(List.of(List.of(1), List.of(2)), rows(connection, shadowCte, prepared), shadowCte);
-        // The candidate declares its own CTE a, whose schema no static lookup
-        // knows: the degree check stays lazy and execution decides.
+        // The candidate declares its own CTE a copying b's integer array, so the
+        // candidate declares degree 1 and matches ROW(id) by execution.
         String innerCte = "SELECT id FROM b WHERE ROW(id) IN (1,"
             + " (WITH a AS (SELECT id, recs FROM b) SELECT d.* FROM (SELECT r.* FROM a x, UNNEST(x.recs) AS r"
             + " WHERE x.id = 2) d))";
@@ -604,6 +604,51 @@ class RowPredicateTest {
         var error = assertThrows(SQLException.class, () -> rows(connection, mismatch, prepared), mismatch);
         assertEquals("42000", error.getSQLState(), mismatch);
         assertTrue(error.getMessage().contains("Row predicate degree mismatch: 2 versus 1"), error.getMessage());
+      }
+    }
+  }
+
+  /**
+   * Resolves UNNEST argument columns projected by a candidate's derived tables or
+   * by a CTE the candidate declares itself, so a degree mismatch against a value
+   * list is rejected with SQLState 42000 before any candidate runs in every
+   * pushdown setting (8.4 SR 2, 7.3 SR 1). Matching derived-table and aliased-CTE
+   * candidates still decide rows normally.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void resolvesDerivedAndInnerCteUnnestSchemas(boolean predicate, boolean projection) throws Exception {
+    writeNestedArrayFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    List<String> mismatches = List.of(
+        "SELECT id FROM b WHERE id = 1 AND (id, 1) IN ((1, 1),"
+            + " (SELECT r.* FROM (SELECT id, recs FROM b) x, UNNEST(x.recs) AS r WHERE x.id = 2))",
+        "SELECT id FROM b WHERE id = 1 AND (id, 1) IN ((1, 1),"
+            + " (WITH c AS (SELECT id, recs FROM b) SELECT r.* FROM c x, UNNEST(x.recs) AS r WHERE x.id = 2))");
+    List<String> controls = List.of(
+        "SELECT id FROM b WHERE (id, 1) IN ((1, 1),"
+            + " (SELECT r.* FROM (SELECT id, recs FROM a) x, UNNEST(x.recs) AS r WHERE x.id = 1))",
+        "SELECT id FROM b WHERE (id, 1) IN ((1, 1)," + " (WITH c(cid, vals) AS (SELECT id, recs FROM a)"
+            + " SELECT r.* FROM c x, UNNEST(x.vals) AS r WHERE x.cid = 1))");
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        for (String sql : mismatches) {
+          var error = assertThrows(SQLException.class, () -> rows(connection, sql, prepared), sql);
+          assertEquals("42000", error.getSQLState(), sql);
+          assertTrue(error.getMessage().contains("Row predicate degree mismatch: 2 versus 1"), error.getMessage());
+        }
+        for (String sql : controls) {
+          assertEquals(List.of(List.of(1)), rows(connection, sql, prepared), sql);
+        }
       }
     }
   }

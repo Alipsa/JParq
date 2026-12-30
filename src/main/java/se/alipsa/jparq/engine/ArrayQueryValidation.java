@@ -516,6 +516,32 @@ public final class ArrayQueryValidation {
   }
 
   /**
+   * Resolves one column reference in the lexical scope of a chain of query levels
+   * ordered outermost first, applying local inputs and WITH declarations at each
+   * level before falling back to the enclosing scope's columns. Derived tables,
+   * CTE projections, and table functions resolve through their declared schemas.
+   *
+   * @param levels
+   *          enclosing query levels outermost first, ending with the level where
+   *          the reference appears
+   * @param column
+   *          column reference to resolve
+   * @param outerColumns
+   *          resolver for references outside the supplied levels
+   * @param tables
+   *          source table schema resolver, returning null for unknown tables
+   * @return the column's declared schema, or null when unknown
+   */
+  static Schema columnSchema(List<PlainSelect> levels, Column column, Function<Column, Schema> outerColumns,
+      Function<Table, Schema> tables) {
+    Scope scope = new Scope(outerColumns, tables, Map.of(), new HashSet<>(), true, false);
+    for (PlainSelect level : levels) {
+      scope = localScope(level, withDeclarations(level, scope));
+    }
+    return scope.columns().apply(column);
+  }
+
+  /**
    * Resolves local columns before correlated outer references.
    *
    * @param query

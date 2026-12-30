@@ -551,11 +551,20 @@ public final class SubqueryDegreeValidation {
     if (aliasName == null || aliasName.isBlank()) {
       return null;
     }
-    boolean withOrdinality = tableFunction.getWithClause() != null
-        && "ORDINALITY".equalsIgnoreCase(tableFunction.getWithClause().trim());
     Schema arraySchema;
     try {
-      arraySchema = ArrayExpressionSchemas.resolve(expression, columnSchema);
+      arraySchema = ArrayExpressionSchemas.resolve(expression, column -> {
+        try {
+          return columnSchema.apply(column);
+        } catch (RuntimeException failure) {
+          throw new ColumnLookupException(failure);
+        }
+      });
+    } catch (ColumnLookupException failure) {
+      if (failure.getCause() instanceof RuntimeException runtime) {
+        throw runtime;
+      }
+      throw new IllegalArgumentException(failure.getCause());
     } catch (IllegalArgumentException incompatibleElements) {
       // Incompatible element declarations belong to the materializer's
       // diagnostic; keeping the width unknown leaves that error on the pull
@@ -565,6 +574,8 @@ public final class SubqueryDegreeValidation {
     if (arraySchema == null || arraySchema.getType() != Schema.Type.ARRAY) {
       return null;
     }
+    boolean withOrdinality = tableFunction.getWithClause() != null
+        && "ORDINALITY".equalsIgnoreCase(tableFunction.getWithClause().trim());
     Schema elementSchema = JdbcTypeMapper.nonNullSchema(arraySchema.getElementType());
     if (elementSchema == null) {
       return null;
@@ -591,6 +602,19 @@ public final class SubqueryDegreeValidation {
    */
   private static Integer staticUnnestWidth(TableFunction tableFunction) {
     return unnestWidth(tableFunction, column -> null);
+  }
+
+  /** Carries a column-schema callback failure past the width-inference catch. */
+  private static final class ColumnLookupException extends RuntimeException {
+    /**
+     * Wraps the callback failure.
+     *
+     * @param cause
+     *          failure thrown by the column-schema callback
+     */
+    private ColumnLookupException(Throwable cause) {
+      super(cause);
+    }
   }
 
   /**
