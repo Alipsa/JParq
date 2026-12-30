@@ -3958,7 +3958,9 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     Object evaluated;
     Schema arraySchema;
     try (var executor = new SubqueryExecutor(stmt.getConn(), sql -> prepareSubqueryStatement(sql, cteContext),
-        table -> subqueryTableColumns(table, cteContext, null))) {
+        table -> subqueryTableColumns(table, cteContext, null),
+        new SubqueryExecutor.ExecutionPlans(validatedTables, operandsPreValidated), null, null, true,
+        table -> subqueryTableSchema(table, cteContext, null))) {
       ValueExpressionEvaluator evaluator = new ValueExpressionEvaluator(literalSchema, executor);
       validateUnnestColumns(baseRef.unnest().expression());
       evaluated = evaluator.eval(baseRef.unnest().expression(), emptyRecord);

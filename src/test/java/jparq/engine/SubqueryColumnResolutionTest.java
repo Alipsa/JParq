@@ -96,4 +96,14 @@ class SubqueryColumnResolutionTest {
     }
     assertEquals(1, lookups.get());
   }
+
+  @Test
+  void missingSourceSchemaResolverFailsLoudlyInsteadOfReadingPhysicalTables() throws Exception {
+    var connection = mock(JParqConnection.class);
+    try (var executor = new SubqueryExecutor(connection, null, table -> Set.of("id", "recs"))) {
+      var select = (Select) CCJSqlParserUtil.parse("SELECT r.* FROM b x, UNNEST(x.recs) AS r");
+      assertThrows(IllegalStateException.class, () -> executor.declaredColumnCount(select));
+      verifyNoInteractions(connection);
+    }
+  }
 }

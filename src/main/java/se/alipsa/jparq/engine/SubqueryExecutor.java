@@ -225,8 +225,9 @@ public final class SubqueryExecutor implements AutoCloseable {
    *          executor's row execution reuses them; false for declaration-only
    *          executors
    * @param tableSchemas
-   *          source schema resolver preferring visible CTE results, or null to
-   *          resolve physical tables directly
+   *          source schema resolver preferring visible CTE results, or null only
+   *          for callers that never resolve table-backed UNNEST column widths
+   *          (such lookups fail with {@link IllegalStateException})
    */
   public SubqueryExecutor(JParqConnection connection, StatementFactory statementFactory,
       Function<Table, Set<String>> tableColumns, ExecutionPlans executionPlans,
@@ -407,13 +408,12 @@ public final class SubqueryExecutor implements AutoCloseable {
   }
 
   /**
-   * Resolves one column against the single source a local reference binds to: a
-   * common table expression the reference's query levels declare or inherit
-   * contributes its materialized schema, and only a name no visible CTE declares
-   * reads a physical table, so a CTE shadowing a same-named table cannot
-   * misdeclare the width. A reference binding to no table, to several tables, or
-   * to a CTE whose output schema is not statically known here leaves the width
-   * unknown.
+   * Resolves one column against the single source a local reference binds to
+   * through this executor's source schema resolver, which prefers visible CTEs
+   * over same-named physical tables. A reference binding to no table, to several
+   * tables, or to a CTE whose schema is not statically known here leaves the
+   * width unknown. An executor built without a source schema resolver rejects the
+   * lookup instead of falling back to physical tables.
    *
    * @param sources
    *          local inputs the reference could bind to
@@ -423,6 +423,8 @@ public final class SubqueryExecutor implements AutoCloseable {
    *          query level the reference binds at, whose enclosing levels within
    *          the candidate declare the CTEs the reference can see
    * @return the column's declared schema, or null when unknown
+   * @throws IllegalStateException
+   *           if this executor has no source schema resolver
    */
   private Schema sourceSchema(List<SourceInput> sources, String name, QueryLevel level) {
     List<SourceInput> tables = sources.stream().filter(source -> source.input() instanceof Table).toList();
@@ -437,7 +439,10 @@ public final class SubqueryExecutor implements AutoCloseable {
       // the candidate executes, keeping the degree check lazy.
       return null;
     }
-    Schema schema = tableSchemas == null ? physicalSchema(table) : tableSchemas.apply(table);
+    if (tableSchemas == null) {
+      throw new IllegalStateException("Resolving UNNEST column schemas requires a source schema resolver");
+    }
+    Schema schema = tableSchemas.apply(table);
     if (schema == null) {
       return null;
     }
@@ -447,27 +452,6 @@ public final class SubqueryExecutor implements AutoCloseable {
     }
     Schema.Field resolved = schema.getField(field);
     return resolved == null ? null : resolved.schema();
-  }
-
-  /**
-   * Reads a physical table's schema for an executor without a source resolver,
-   * validating the table footer once per call; the owning statement's resolver
-   * reuses its validated-table cache instead.
-   *
-   * @param table
-   *          physical table reference
-   * @return the table's Avro schema, or null when it cannot be read
-   */
-  private Schema physicalSchema(Table table) {
-    try {
-      var location = connection.resolveTable(table.getSchemaName(), table.getName());
-      return ParquetTable.validate(location, HadoopConfigurations.create()).schema();
-    } catch (SQLException exception) {
-      if (QueryCancellation.findCancellation(exception).isPresent()) {
-        throw new IllegalStateException("Canceled while resolving subquery column declarations", exception);
-      }
-      return null;
-    }
   }
 
   /**

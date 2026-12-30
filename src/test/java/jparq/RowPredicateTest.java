@@ -609,6 +609,43 @@ class RowPredicateTest {
   }
 
   /**
+   * Resolves row-predicate CTE schemas inside a literal UNNEST array argument,
+   * which is evaluated by its own executor at prepare time: a visible CTE
+   * shadowing a physical table must supply the candidate's degree there too (8.4
+   * SR 2, 7.3 SR 1).
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void resolvesCteSchemasInLiteralUnnestArguments(boolean predicate, boolean projection) throws Exception {
+    writeNestedArrayFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      String valid = "WITH b AS (SELECT id, recs FROM a)" + " SELECT * FROM UNNEST(ARRAY[(1, 1) IN ((1, 1),"
+          + " (SELECT r.* FROM b x, UNNEST(x.recs) AS r WHERE x.id = 2))]) AS u";
+      String control = "WITH c AS (SELECT id, recs FROM a)" + " SELECT * FROM UNNEST(ARRAY[(1, 1) IN ((1, 1),"
+          + " (SELECT r.* FROM c x, UNNEST(x.recs) AS r WHERE x.id = 2))]) AS u";
+      String mismatch = "WITH a AS (SELECT id, recs FROM b)" + " SELECT * FROM UNNEST(ARRAY[(1, 1) IN ((1, 1),"
+          + " (SELECT r.* FROM a x, UNNEST(x.recs) AS r WHERE x.id = 2))]) AS u";
+      for (boolean prepared : List.of(false, true)) {
+        assertEquals(List.of(List.of(true)), rows(connection, valid, prepared), valid);
+        assertEquals(List.of(List.of(true)), rows(connection, control, prepared), control);
+        var error = assertThrows(SQLException.class, () -> rows(connection, mismatch, prepared), mismatch);
+        assertEquals("42000", error.getSQLState(), mismatch);
+        assertTrue(error.getMessage().contains("Row predicate degree mismatch: 2 versus 1"), error.getMessage());
+      }
+    }
+  }
+
+  /**
    * Names a row-versus-scalar degree mismatch with the row degree wording; the
    * scalar one-column wording stays with subqueries that return extra columns. A
    * mixed UNNEST select list counts its wildcard plus literal positions, so the
