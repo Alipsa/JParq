@@ -198,6 +198,7 @@ class SetOperationDegreeValidationTest {
   @Test
   void allowsRecursiveCteSelfWildcardWithParametersAndExists() throws Exception {
     writeIntegerFixture(directory);
+    writePairFixture(directory);
     for (boolean pushdown : new boolean[]{
         true, false
     }) {
@@ -220,6 +221,35 @@ class SetOperationDegreeValidationTest {
         assertEquals(5, rows(connection, exists, true).size());
         assertEquals(5, rows(connection, exists, false).size());
       }
+    }
+  }
+
+  /**
+   * A recursive branch referencing its own CTE has the CTE's common degree, so a
+   * mismatch between the recursive CTE's result and another set branch fails with
+   * SQLState 42000 at prepare time even inside predicates that never run (7.13 SR
+   * 17 b). Matching outer branches remain accepted.
+   *
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @Test
+  void rejectsMismatchNextToRecursiveCteInSkippedPredicates() throws Exception {
+    writeIntegerFixture(directory);
+    String cte = "WITH RECURSIVE r AS (SELECT n FROM o WHERE n = 1 UNION ALL SELECT * FROM r WHERE n < 0) ";
+    String badSubquery = cte + "SELECT * FROM r UNION SELECT 1, 2";
+    String goodSubquery = cte + "SELECT * FROM r UNION SELECT 9";
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      for (String sql : List.of("SELECT n FROM o WHERE n = 99 AND n IN (" + badSubquery + ")",
+          "SELECT n FROM o WHERE FALSE AND EXISTS (" + badSubquery + ")",
+          "SELECT n FROM o WHERE FALSE AND EXISTS (" + badSubquery + ") AND ? = 1")) {
+        assertPrepareFailure(connection, sql);
+        var direct = assertThrows(SQLSyntaxErrorException.class, () -> rows(connection, sql, false), sql);
+        assertEquals("42000", direct.getSQLState(), sql);
+      }
+      assertPrepareFailure(connection, "SELECT n FROM o WHERE n = ? AND n IN (" + badSubquery + ")");
+      assertEquals(List.of(), rows(connection, "SELECT n FROM o WHERE n = 99 AND n IN (" + goodSubquery + ")", false));
+      assertEquals(List.of(), rows(connection, "SELECT n FROM o WHERE FALSE AND EXISTS (" + goodSubquery + ")", true));
     }
   }
 

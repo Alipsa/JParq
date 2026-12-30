@@ -482,6 +482,7 @@ public final class SubqueryDegreeValidation {
       return cached.orElse(null);
     }
     if (!context.resolving.add(select)) {
+      context.cycleHits++;
       return null;
     }
     try {
@@ -547,7 +548,10 @@ public final class SubqueryDegreeValidation {
    * Verifies that the operands of a set operation have the same degree as
    * required by 7.13 &lt;query expression&gt; SR 17 b (CORRESPONDING is not
    * supported), and combines their common degree. Known operand degrees are
-   * compared even when another branch's degree cannot yet be resolved.
+   * compared even when another branch's degree cannot be resolved. A branch left
+   * unknown solely by a CTE self-reference cycle takes the CTE's common degree
+   * (the base branch degree), whereas a branch unknown for another reason (such
+   * as an unresolvable source wildcard) keeps the result unknown.
    *
    * @param set
    *          set operation whose branches are checked
@@ -555,7 +559,8 @@ public final class SubqueryDegreeValidation {
    *          visible CTE scope of the set operation (including its WITH items)
    * @param context
    *          per-pass resolvers and degree caches
-   * @return common branch degree, or null when any branch degree is unresolved
+   * @return common branch degree, or null when a branch degree is unresolved
+   *         independently of a CTE self-reference cycle
    * @throws IllegalArgumentException
    *           carrying SQLState 42000 when two known branch degrees differ
    */
@@ -563,9 +568,14 @@ public final class SubqueryDegreeValidation {
     Integer common = null;
     boolean resolved = true;
     for (Select branch : set.getSelects()) {
+      int cycleHitsBefore = context.cycleHits;
+      int otherUnknownsBefore = context.otherUnknowns;
       Integer branchDegree = degree(branch, scope, context);
       if (branchDegree == null) {
-        resolved = false;
+        boolean cycleOnlyUnknown = context.cycleHits > cycleHitsBefore && context.otherUnknowns == otherUnknownsBefore;
+        if (!cycleOnlyUnknown) {
+          resolved = false;
+        }
       } else if (common == null) {
         common = branchDegree;
       } else if (!common.equals(branchDegree)) {
@@ -1155,7 +1165,11 @@ public final class SubqueryDegreeValidation {
       return 0;
     }
     if (input instanceof TableFunction tableFunction) {
-      return context.unnestWidths.apply(tableFunction);
+      Integer width = context.unnestWidths.apply(tableFunction);
+      if (width == null) {
+        context.otherUnknowns++;
+      }
+      return width;
     }
     if (input.getAlias() != null && input.getAlias().getAliasColumns() != null
         && !input.getAlias().getAliasColumns().isEmpty()) {
@@ -1179,8 +1193,13 @@ public final class SubqueryDegreeValidation {
         return degree(cte.getSelect(), cteBodyScope(cte, scope, context), context);
       }
       Set<String> names = context.columns.apply(table);
-      return names == null ? null : names.size();
+      if (names == null) {
+        context.otherUnknowns++;
+        return null;
+      }
+      return names.size();
     }
+    context.otherUnknowns++;
     return null;
   }
 
@@ -1282,6 +1301,8 @@ public final class SubqueryDegreeValidation {
     private final Function<TableFunction, Integer> unnestWidths;
     private final Map<Select, Optional<Integer>> degreeCache = new IdentityHashMap<>();
     private final Set<Select> resolving = Collections.newSetFromMap(new IdentityHashMap<>());
+    private int cycleHits;
+    private int otherUnknowns;
     private final Map<Select, Optional<List<String>>> nameCache = new IdentityHashMap<>();
     private final Set<Select> resolvingNames = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<Select, CteScope> scopeCache = new IdentityHashMap<>();
