@@ -1066,6 +1066,11 @@ public final class ParquetFilterBuilder {
         return inverse;
       }
     }
+    if (exp instanceof IsNullExpression rowNull && RowPredicates.handles(rowNull)) {
+      // 8.8 NOTE 267: NOT R IS NULL equals R IS NOT NULL only for degree 1;
+      // keep the negation so the residual filter rechecks the row in Java.
+      return new NotExpression(exp);
+    }
     if (exp instanceof IsNullExpression || exp instanceof LikeExpression) {
       try {
         Expression copy = JSqlParserSupport.parseExpression(exp.toString());

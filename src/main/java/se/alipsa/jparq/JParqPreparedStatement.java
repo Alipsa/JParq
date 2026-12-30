@@ -1335,7 +1335,7 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
             : executionPlans;
         try (var executor = new SubqueryExecutor(stmt.getConn(),
             sql -> prepareSubqueryStatement(sql, cteResults, inheritedCancellation, plans), this::subqueryTableColumns,
-            plans, reference -> columns.apply(correlatedColumn(reference)))) {
+            plans, reference -> columns.apply(correlatedColumn(reference)), null, true, this::subqueryTableSchema)) {
           return ArrayExpressionSchemas.resolve(expression, columns, executor::projectionResultSchema);
         }
       }
@@ -1637,7 +1637,8 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
   private SubqueryExecutor createSubqueryExecutor(QueryCancellation cancellation, SubqueryExecutor.ExecutionPlans plans,
       boolean executesRows) {
     return new SubqueryExecutor(stmt.getConn(), sql -> prepareSubqueryStatement(sql, cteResults, cancellation, plans),
-        this::subqueryTableColumns, plans, this::resolveOuterReference, sharedDeclarations, executesRows);
+        this::subqueryTableColumns, plans, this::resolveOuterReference, sharedDeclarations, executesRows,
+        this::subqueryTableSchema);
   }
 
   /**
@@ -4612,7 +4613,7 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     preceding.forEach(table -> columns.addAll(MaterializedNames.lookupIndex(table.schema()).keySet()));
     SubqueryExecutor.LateralQuery query;
     try (var executor = new SubqueryExecutor(stmt.getConn(), sqlText -> prepareSubqueryStatement(sqlText, cteResults),
-        this::subqueryTableColumns, executionPlans)) {
+        this::subqueryTableColumns, executionPlans, null, null, true, this::subqueryTableSchema)) {
       query = executor.lateral(ref, collectQualifiers(preceding), columns);
     }
     List<Schema> bindingSchemas = new ArrayList<>();
@@ -5381,6 +5382,20 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
       }
       return null;
     }
+  }
+
+  /**
+   * Resolves a subquery source schema during execution, the lookup prepare-time
+   * validation used: a materialized CTE visible to this statement contributes its
+   * schema, and any other name reads the statement's cached physical table, so a
+   * CTE shadowing a same-named table cannot misdeclare a row-predicate degree.
+   *
+   * @param table
+   *          local table reference
+   * @return its declared schema, or null when unknown
+   */
+  private Schema subqueryTableSchema(Table table) {
+    return subqueryTableSchema(table, cteResults, conf);
   }
 
   /**

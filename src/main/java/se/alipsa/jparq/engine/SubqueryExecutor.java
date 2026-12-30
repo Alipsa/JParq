@@ -53,6 +53,7 @@ public final class SubqueryExecutor implements AutoCloseable {
   private final Map<String, SubqueryResult> existenceCache = new ConcurrentHashMap<>();
   private final StatementFactory statementFactory;
   private final Function<Table, Set<String>> tableColumns;
+  private final Function<Table, Schema> tableSchemas;
   private final Function<CorrelatedSubqueryRewriter.QualifiedColumn, Schema> outerSchemas;
   private final Map<PlainSelect, Optional<Set<String>>> scopeColumns = new IdentityHashMap<>();
   private final Map<String, Optional<Set<String>>> sourceColumns = new ConcurrentHashMap<>();
@@ -162,7 +163,7 @@ public final class SubqueryExecutor implements AutoCloseable {
   public SubqueryExecutor(JParqConnection connection, StatementFactory statementFactory,
       Function<Table, Set<String>> tableColumns, ExecutionPlans executionPlans,
       Function<CorrelatedSubqueryRewriter.QualifiedColumn, Schema> outerSchemas, SharedDeclarations shared) {
-    this(connection, statementFactory, tableColumns, executionPlans, outerSchemas, shared, true);
+    this(connection, statementFactory, tableColumns, executionPlans, outerSchemas, shared, true, null);
   }
 
   /**
@@ -194,10 +195,48 @@ public final class SubqueryExecutor implements AutoCloseable {
       Function<Table, Set<String>> tableColumns, ExecutionPlans executionPlans,
       Function<CorrelatedSubqueryRewriter.QualifiedColumn, Schema> outerSchemas, SharedDeclarations shared,
       boolean reuseDeclarationStatements) {
+    this(connection, statementFactory, tableColumns, executionPlans, outerSchemas, shared, reuseDeclarationStatements,
+        null);
+  }
+
+  /**
+   * Creates an executor with an optional source schema resolver. The resolver
+   * lets the owning statement resolve table references that are visible common
+   * table expressions against the materialized CTE results, so row predicates see
+   * the declared degree of a CTE column instead of a same-named physical table;
+   * return null for names the resolver cannot resolve statically.
+   *
+   * @param connection
+   *          active connection
+   * @param statementFactory
+   *          factory using the same execution plans, or null
+   * @param tableColumns
+   *          source column resolver, or null
+   * @param executionPlans
+   *          shape cache belonging only to this execution
+   * @param outerSchemas
+   *          resolver mapping outer references to their declared column schemas
+   *          in the owning statement's scope, or null when unavailable
+   * @param shared
+   *          statement-level declaration caches, or null for executor-local
+   *          caches
+   * @param reuseDeclarationStatements
+   *          whether stable statements prepared for metadata are retained so this
+   *          executor's row execution reuses them; false for declaration-only
+   *          executors
+   * @param tableSchemas
+   *          source schema resolver preferring visible CTE results, or null to
+   *          resolve physical tables directly
+   */
+  public SubqueryExecutor(JParqConnection connection, StatementFactory statementFactory,
+      Function<Table, Set<String>> tableColumns, ExecutionPlans executionPlans,
+      Function<CorrelatedSubqueryRewriter.QualifiedColumn, Schema> outerSchemas, SharedDeclarations shared,
+      boolean reuseDeclarationStatements, Function<Table, Schema> tableSchemas) {
     this.executionPlans = Objects.requireNonNull(executionPlans, "executionPlans");
     this.connection = Objects.requireNonNull(connection, "connection");
     this.statementFactory = statementFactory;
     this.tableColumns = tableColumns == null ? this::physicalColumns : tableColumns;
+    this.tableSchemas = tableSchemas;
     this.outerSchemas = outerSchemas;
     this.sharedDeclarations = shared != null;
     this.reuseDeclarationStatements = reuseDeclarationStatements;
@@ -269,10 +308,12 @@ public final class SubqueryExecutor implements AutoCloseable {
    * argument binds to the query levels it can see - the level containing the
    * UNNEST, then the candidate's enclosing levels, innermost first - so an alias
    * of a derived table, a sibling set-operation branch, or a same-named outer
-   * column cannot misdeclare the width; only a reference those levels cannot bind
-   * consults this executor's outer scope. A candidate whose degree no static
-   * lookup can resolve (an unsupported NATURAL JOIN, an unknown source) keeps the
-   * pull path's behavior.
+   * column cannot misdeclare the width; a name those levels declare as a CTE
+   * resolves against the visible materialized result instead of a same-named
+   * physical table. Only a reference those levels cannot bind consults this
+   * executor's outer scope. A candidate whose degree no static lookup can resolve
+   * (an unsupported NATURAL JOIN, an unknown source) keeps the pull path's
+   * behavior.
    *
    * @param select
    *          subquery whose column count is needed
@@ -341,7 +382,7 @@ public final class SubqueryExecutor implements AutoCloseable {
       for (QueryLevel current = level; current != null; current = current.parent) {
         List<SourceInput> sources = current.qualifiers.get(qualifier);
         if (sources != null) {
-          return sourceSchema(sources, name);
+          return sourceSchema(sources, name, current);
         }
       }
       return outerColumnSchema(column);
@@ -351,7 +392,7 @@ public final class SubqueryExecutor implements AutoCloseable {
       for (SourceInput source : current.inputs) {
         Set<String> names = inputColumns(source.input, source.scope).orElse(null);
         if (names != null && names.contains(key)) {
-          return sourceSchema(List.of(source), name);
+          return sourceSchema(List.of(source), name, current);
         }
       }
     }
@@ -366,41 +407,88 @@ public final class SubqueryExecutor implements AutoCloseable {
   }
 
   /**
-   * Resolves one column against the single physical table a local reference binds
-   * to. A reference binding to no table, to several tables, or to a CTE whose
-   * output schema is not statically known here leaves the width unknown.
+   * Resolves one column against the single source a local reference binds to: a
+   * common table expression the reference's query levels declare or inherit
+   * contributes its materialized schema, and only a name no visible CTE declares
+   * reads a physical table, so a CTE shadowing a same-named table cannot
+   * misdeclare the width. A reference binding to no table, to several tables, or
+   * to a CTE whose output schema is not statically known here leaves the width
+   * unknown.
    *
    * @param sources
    *          local inputs the reference could bind to
    * @param name
    *          referenced column name
+   * @param level
+   *          query level the reference binds at, whose enclosing levels within
+   *          the candidate declare the CTEs the reference can see
    * @return the column's declared schema, or null when unknown
    */
-  private Schema sourceSchema(List<SourceInput> sources, String name) {
+  private Schema sourceSchema(List<SourceInput> sources, String name, QueryLevel level) {
     List<SourceInput> tables = sources.stream().filter(source -> source.input() instanceof Table).toList();
     if (tables.size() != 1) {
       return null;
     }
     SourceInput source = tables.getFirst();
     Table table = (Table) source.input();
-    if (declaresCte(table, source.scope())) {
+    if (declaresCteInChain(table, level)) {
+      // The candidate declares the name itself, shadowing any same-named outer
+      // declaration or physical table; its materialized schema is unknown until
+      // the candidate executes, keeping the degree check lazy.
       return null;
     }
+    Schema schema = tableSchemas == null ? physicalSchema(table) : tableSchemas.apply(table);
+    if (schema == null) {
+      return null;
+    }
+    String field = MaterializedNames.lookupIndex(schema).get(Identifier.lookupKey(name));
+    if (field == null || field.isEmpty()) {
+      return null;
+    }
+    Schema.Field resolved = schema.getField(field);
+    return resolved == null ? null : resolved.schema();
+  }
+
+  /**
+   * Reads a physical table's schema for an executor without a source resolver,
+   * validating the table footer once per call; the owning statement's resolver
+   * reuses its validated-table cache instead.
+   *
+   * @param table
+   *          physical table reference
+   * @return the table's Avro schema, or null when it cannot be read
+   */
+  private Schema physicalSchema(Table table) {
     try {
       var location = connection.resolveTable(table.getSchemaName(), table.getName());
-      Schema schema = ParquetTable.validate(location, HadoopConfigurations.create()).schema();
-      String field = MaterializedNames.lookupIndex(schema).get(Identifier.lookupKey(name));
-      if (field == null || field.isEmpty()) {
-        return null;
-      }
-      Schema.Field resolved = schema.getField(field);
-      return resolved == null ? null : resolved.schema();
+      return ParquetTable.validate(location, HadoopConfigurations.create()).schema();
     } catch (SQLException exception) {
       if (QueryCancellation.findCancellation(exception).isPresent()) {
         throw new IllegalStateException("Canceled while resolving subquery column declarations", exception);
       }
       return null;
     }
+  }
+
+  /**
+   * Checks whether a local table reference names a CTE declared by the
+   * reference's own scope or by any level enclosing it within the candidate,
+   * since the binding frame inherits a nested scope's CTE declarations the same
+   * way it inherits qualifiers.
+   *
+   * @param table
+   *          local table reference
+   * @param level
+   *          query level the reference binds at
+   * @return true when the reference resolves to a CTE visible from that level
+   */
+  private static boolean declaresCteInChain(Table table, QueryLevel level) {
+    for (QueryLevel current = level; current != null; current = current.parent) {
+      if (declaresCte(table, current.scope)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**

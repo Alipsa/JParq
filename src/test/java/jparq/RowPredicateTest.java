@@ -514,6 +514,101 @@ class RowPredicateTest {
   }
 
   /**
+   * Keeps a negated row IS test in Java: 8.8 NOTE 267 makes NOT R IS NULL
+   * equivalent to R IS NOT NULL only at degree 1, so the pushdown normalizer must
+   * not rewrite a row operand's negation, while a scalar operand still flips to
+   * the inverted test.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void keepsNegatedRowNullTestsInJava(boolean predicate, boolean projection) throws Exception {
+    writeIntegerFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        // R IS NULL holds only when every field is null (8.8 GR 2), so the
+        // negation admits every row but the all-null one, in each row form.
+        for (String operand : List.of("(n, NULL)", "ROW(n, NULL)", "(SELECT n, NULL)")) {
+          String sql = "SELECT n FROM o WHERE NOT (" + operand + " IS NULL) ORDER BY n";
+          assertEquals(List.of(List.of(1), List.of(1), List.of(2), List.of(3)), rows(connection, sql, prepared), sql);
+        }
+        // R IS NOT NULL holds only when no field is null, so its negation
+        // admits exactly the row whose only null field is n.
+        for (String operand : List.of("(n, 1)", "ROW(n, 1)", "(SELECT n, 1)")) {
+          String sql = "SELECT n FROM o WHERE NOT (" + operand + " IS NOT NULL) ORDER BY n";
+          assertEquals(List.of(Arrays.asList((Object) null)), rows(connection, sql, prepared), sql);
+        }
+        // A scalar operand still flips: 8.8 NOTE 267 grants the equivalence at
+        // degree 1, so NOT n IS NULL keeps its inverted-test rewrite.
+        String scalar = "SELECT n FROM o WHERE NOT (n IS NULL) ORDER BY n";
+        assertEquals(List.of(List.of(1), List.of(1), List.of(2), List.of(3)), rows(connection, scalar, prepared),
+            scalar);
+      }
+    }
+  }
+
+  /**
+   * Resolves a row-predicate candidate's UNNEST argument against the CTE its
+   * qualifier binds to, so a visible CTE shadowing a same-named physical table
+   * declares the candidate's degree: the outer statement's materialized CTEs come
+   * from the source resolver, and a CTE the candidate declares itself keeps the
+   * degree check lazy until the candidate executes.
+   *
+   * @param predicate
+   *          whether predicate pushdown is enabled
+   * @param projection
+   *          whether projection pushdown is enabled
+   * @throws Exception
+   *           if fixture creation or querying fails
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "true,true", "true,false", "false,true", "false,false"
+  })
+  void resolvesCteSchemasForRowPredicateDegrees(boolean predicate, boolean projection) throws Exception {
+    writeNestedArrayFixture(directory);
+    String url = "jdbc:jparq:" + directory + "?predicatePushdown=" + predicate + "&projectionPushdown=" + projection;
+    try (var connection = DriverManager.getConnection(url)) {
+      for (boolean prepared : List.of(false, true)) {
+        // CTE b copies a's two-field row array, so the candidate declares
+        // degree 2 and matches the predicand (8.4 SR 2).
+        String outerCte = "WITH b AS (SELECT id, recs FROM a) SELECT id FROM a"
+            + " WHERE (id, 1) IN ((1, 1), (SELECT r.* FROM b x, UNNEST(x.recs) AS r WHERE x.id = 2))";
+        assertEquals(List.of(List.of(1)), rows(connection, outerCte, prepared), outerCte);
+        // CTE a copies b's integer array, so the candidate declares degree 1.
+        String shadowCte = "WITH a AS (SELECT id, recs FROM b) SELECT id FROM b"
+            + " WHERE ROW(id) IN (1, (SELECT r.* FROM a x, UNNEST(x.recs) AS r WHERE x.id = 2))";
+        assertEquals(List.of(List.of(1), List.of(2)), rows(connection, shadowCte, prepared), shadowCte);
+        // The candidate declares its own CTE a, whose schema no static lookup
+        // knows: the degree check stays lazy and execution decides.
+        String innerCte = "SELECT id FROM b WHERE ROW(id) IN (1,"
+            + " (WITH a AS (SELECT id, recs FROM b) SELECT d.* FROM (SELECT r.* FROM a x, UNNEST(x.recs) AS r"
+            + " WHERE x.id = 2) d))";
+        assertEquals(List.of(List.of(1), List.of(2)), rows(connection, innerCte, prepared), innerCte);
+      }
+      // The visible CTE a declares an integer array, so the candidate declares
+      // degree 1 against the degree-2 predicand: the mismatch surfaces eagerly
+      // in every pushdown setting (8.4 SR 2, 7.3 SR 1).
+      String mismatch = "WITH a AS (SELECT id, recs FROM b) SELECT id FROM b WHERE id = 1 AND (id, 1)"
+          + " IN ((1, 1), (SELECT r.* FROM a x, UNNEST(x.recs) AS r WHERE x.id = 2))";
+      for (boolean prepared : List.of(false, true)) {
+        var error = assertThrows(SQLException.class, () -> rows(connection, mismatch, prepared), mismatch);
+        assertEquals("42000", error.getSQLState(), mismatch);
+        assertTrue(error.getMessage().contains("Row predicate degree mismatch: 2 versus 1"), error.getMessage());
+      }
+    }
+  }
+
+  /**
    * Names a row-versus-scalar degree mismatch with the row degree wording; the
    * scalar one-column wording stays with subqueries that return extra columns. A
    * mixed UNNEST select list counts its wildcard plus literal positions, so the
