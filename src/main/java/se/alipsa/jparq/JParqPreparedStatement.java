@@ -6467,13 +6467,17 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
    *          the anchor schema
    * @return the aligned row, or {@code record} when already in the target schema
    * @throws SQLException
-   *           if a value cannot be cast to the anchor column's declared type:
-   *           character text that is not a valid number raises 22018 (6.13 GR 8 b
-   *           i, 9 b i), character text that is not a valid date or time raises
-   *           22007 (6.13 GR 13 a ii, 15 a iii), store-assignment overflow or
-   *           temporal range failures keep their 22003, 22007 or 22008 SQLState,
-   *           and a combination the 6.13 SR 6 table marks not valid, such as
-   *           BOOLEAN to INTEGER or INTEGER to DATE, raises 42000
+   *           if a value cannot be cast to the anchor column's declared type: a
+   *           combination the 6.13 SR 6 table marks not valid, such as BOOLEAN to
+   *           INTEGER or INTEGER to DATE, raises 42000 before the cast is
+   *           attempted, character text that is not a valid number raises 22018
+   *           (6.13 GR 8 b i, 9 b i), character text that is not a valid date or
+   *           time raises 22007 (6.13 GR 13 a ii, 15 a iii), and store-assignment
+   *           overflow or temporal range failures keep their 22003, 22007 or
+   *           22008 SQLState; a failure of a combination the table allows keeps
+   *           the failure's own classification, because claiming a syntax error
+   *           for an allowed cast contradicts SR 6 (#797 tracks applying the full
+   *           6.13 cast rules)
    */
   private GenericRecord alignRecord(GenericRecord record, Schema targetSchema) throws SQLException {
     if (record == null || targetSchema == null) {
@@ -6488,6 +6492,12 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     for (int i = 0; i < targetFields.size(); i++) {
       Schema nonNullSchema = JdbcTypeMapper.nonNullSchema(targetFields.get(i).schema());
       Object raw = AvroCoercions.unwrap(record.get(i), sourceFields.get(i).schema());
+      // The SR 6 check precedes the cast attempt: a forbidden combination must
+      // report 42000 whether or not the conversion happens to fail, and must
+      // never store wrongly converted data.
+      if (isForbiddenCast(raw, nonNullSchema)) {
+        throw new SQLException(alignmentMessage(targetFields.get(i), raw), "42000");
+      }
       try {
         converted.put(i, toAvroValue(raw, nonNullSchema));
       } catch (SQLException e) {
@@ -6502,19 +6512,17 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
   }
 
   /**
-   * Classifies a recursive value that cannot be cast to its anchor column.
-   *
-   * <p>
-   * A combination the 6.13 SR 6 table marks not valid, such as BOOLEAN to INTEGER
-   * or INTEGER to DATE, cannot be cast at all and reports the syntax error 42000
-   * whatever exception the conversion attempt raised. A valid combination keeps
-   * the failure's classified data exception. Character text cast to a numeric
-   * target without a classified state is 22018 (6.13 GR 8 b i, 9 b i), and
-   * character text cast to a datetime target is 22007 (6.13 GR 13 a ii, 15 a
-   * iii); the stateless failure of Date.valueOf rejecting DATE text is therefore
-   * 22007. Any other failure reports 42000 because the cast rules do not classify
-   * it, such as the 9.5 element combination of an ARRAY that #796 rejects at
-   * prepare time.
+   * Classifies a recursive value that cannot be cast to its anchor column. The
+   * combination is one the 6.13 SR 6 table allows, because {@link #alignRecord}
+   * rejects the not-valid combinations before attempting the cast. A failure with
+   * a classified data exception keeps it. Character text cast to a numeric target
+   * without a classified state is 22018 (6.13 GR 8 b i, 9 b i), and character
+   * text cast to a datetime target is 22007 (6.13 GR 13 a ii, 15 a iii); the
+   * stateless failure of Date.valueOf rejecting DATE text is therefore 22007. Any
+   * other failure of an allowed combination keeps the failure's own
+   * classification instead of claiming a syntax error, because the SR 6 table
+   * marks the combination valid; applying the full 6.13 cast rules, such as the
+   * element-wise cast of 6.13 SR 13, is tracked by #797.
    *
    * @param field
    *          the anchor column receiving the value
@@ -6531,9 +6539,6 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
   private static SQLException alignmentFailure(Field field, Object raw, Schema targetSchema, SQLException classified,
       Exception failure) {
     String message = alignmentMessage(field, raw);
-    if (isForbiddenCast(raw, targetSchema)) {
-      return new SQLException(message, "42000", failure);
-    }
     if (classified != null) {
       return classified;
     }
@@ -6546,7 +6551,7 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
         return new SQLException(message, "22018", failure);
       }
     }
-    return new SQLException(message, "42000", failure);
+    return new SQLException(message, failure);
   }
 
   /**
@@ -6585,8 +6590,8 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     }
     if (raw instanceof Number) {
       // EN row: valid for numeric and character targets; datetime, boolean,
-      // binary and row targets are not valid.
-      return datetime || booleanTarget || binary || row;
+      // binary, collection and row targets are not valid.
+      return datetime || booleanTarget || binary || row || collection;
     }
     if (raw instanceof Date || raw instanceof LocalDate) {
       // D row: valid only for character, date and timestamp targets.
@@ -6607,8 +6612,9 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
       return binary || collection || row;
     }
     if (raw instanceof byte[] || raw instanceof ByteBuffer) {
-      // B row: valid only for binary, boolean and collection targets.
-      return !binary && !booleanTarget && !collection;
+      // B row: valid only for binary targets; boolean and collection targets
+      // are not valid.
+      return !binary;
     }
     if (raw instanceof Object[] || raw instanceof List<?>) {
       // CT row: valid only for collection targets.
