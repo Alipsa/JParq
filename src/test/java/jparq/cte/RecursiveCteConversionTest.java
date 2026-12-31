@@ -152,7 +152,9 @@ class RecursiveCteConversionTest {
 
   /**
    * A recursive term cast to BIGINT still produces the anchor's INTEGER declared
-   * type when no column list is given (ISO/IEC 9075-2 7.13 SR 21 b iv).
+   * type when no column list is given: the column is recursively referred to, so
+   * the GR 3 b cast target is the anchor type (ISO/IEC 9075-2 7.13 SR 21 b iv 3
+   * B).
    *
    * @throws SQLException
    *           if the query fails
@@ -224,8 +226,11 @@ class RecursiveCteConversionTest {
   }
 
   /**
-   * A recursive column type incompatible with its anchor reports SQLState 42000
-   * both at top level and inside a predicate subquery, never a null SQLState.
+   * A recursively referred recursive value that is not a valid number for the
+   * anchor column reports the data exception 22018, both at top level and inside
+   * a predicate subquery, never a null SQLState: the GR 3 b alignment casts the
+   * value to the anchor type (ISO/IEC 9075-2 7.13 SR 21 b iv 3 B), and character
+   * text that is not a signed numeric literal is 22018 (6.13 GR 8 b i).
    *
    * @param union
    *          the recursive set operator
@@ -236,7 +241,39 @@ class RecursiveCteConversionTest {
   @ValueSource(strings = {
       "UNION", "UNION ALL"
   })
-  void incompatibleRecursiveTypeReports42000(String union) throws SQLException {
+  void recursivelyReferredValueReports22018(String union) throws SQLException {
+    String cte = "WITH RECURSIVE r AS (SELECT 1 AS x " + union + " SELECT CAST(x AS VARCHAR(5)) || 'a'"
+        + " FROM r WHERE x < 2) SELECT * FROM r";
+    List<String> queries = List.of(cte, "SELECT 1 WHERE EXISTS (" + cte + ")");
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      for (String query : queries) {
+        try (var statement = connection.createStatement()) {
+          SQLException error = assertTimeoutPreemptively(Duration.ofSeconds(5),
+              () -> assertThrows(SQLException.class, () -> statement.executeQuery(query)));
+          assertEquals("22018", error.getSQLState(), error.getMessage());
+        }
+      }
+    }
+  }
+
+  /**
+   * A recursive value whose type is incompatible with the anchor reports 22018
+   * when a recursive row is converted. The incompatibility itself is only noticed
+   * per row today: 9.5 SR 3 a i makes INTEGER combined with CHARACTER a syntax
+   * error whatever the data, and the prepare-time rejection of the pair,
+   * including the {@code WHERE x < 0} case without recursive rows, is tracked by
+   * #796.
+   *
+   * @param union
+   *          the recursive set operator
+   * @throws SQLException
+   *           if the connection cannot be opened
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "UNION", "UNION ALL"
+  })
+  void incompatibleRecursiveValueReports22018(String union) throws SQLException {
     String cte = "WITH RECURSIVE r AS (SELECT 1 AS x " + union + " SELECT 'abc' FROM r WHERE x < 2) SELECT * FROM r";
     List<String> queries = List.of(cte, "SELECT 1 WHERE EXISTS (" + cte + ")");
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
@@ -244,9 +281,44 @@ class RecursiveCteConversionTest {
         try (var statement = connection.createStatement()) {
           SQLException error = assertTimeoutPreemptively(Duration.ofSeconds(5),
               () -> assertThrows(SQLException.class, () -> statement.executeQuery(query)));
-          assertEquals("42000", error.getSQLState(), error.getMessage());
+          assertEquals("22018", error.getSQLState(), error.getMessage());
         }
       }
+    }
+  }
+
+  /**
+   * Supplies anchors and column names for the invalid temporal text cases.
+   *
+   * @return the anchor projection and its column name
+   */
+  static Stream<Arguments> invalidTemporalText() {
+    return Stream.of(Arguments.of("CAST('2020-01-01' AS DATE)", "d"), Arguments.of("CAST('03:04:05' AS TIME)", "t"),
+        Arguments.of("CAST('2020-01-01 00:00:00' AS TIMESTAMP)", "ts"));
+  }
+
+  /**
+   * Character text that is not a valid date or time for a recursively referred
+   * column reports the invalid-datetime-format SQLState 22007 (6.13 GR 13 a ii,
+   * 15 a iii and 17 a iii) instead of a syntax error.
+   *
+   * @param anchor
+   *          the anchor DATE, TIME or TIMESTAMP projection
+   * @param column
+   *          the anchor column name
+   * @throws SQLException
+   *           if the connection cannot be opened
+   */
+  @ParameterizedTest
+  @MethodSource("invalidTemporalText")
+  void invalidTemporalTextReports22007(String anchor, String column) throws SQLException {
+    String sql = "WITH RECURSIVE r AS (SELECT " + anchor + " AS " + column + " UNION ALL SELECT 'abc' FROM r WHERE r."
+        + column + " IS NOT NULL) SELECT * FROM r";
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      SQLException error = assertTimeoutPreemptively(Duration.ofSeconds(5),
+          () -> assertThrows(SQLException.class, () -> statement.executeQuery(sql)));
+      assertEquals("22007", error.getSQLState(), error.getMessage());
     }
   }
 

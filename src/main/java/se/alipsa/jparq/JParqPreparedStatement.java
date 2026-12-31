@@ -6197,6 +6197,25 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     }
   }
 
+  /**
+   * Evaluates a potentially recursive CTE by materializing the anchor branch and
+   * iterating the recursive branches against the working table until it empties.
+   *
+   * <p>
+   * ISO/IEC 9075-2 7.13 SR 3 g i requires every potentially recursive &lt;with
+   * list element&gt; to specify a &lt;with column list&gt;; accepting a recursive
+   * CTE without one is a non-standard extension whose columns align by ordinal
+   * position between the branches.
+   *
+   * @param cte
+   *          the recursive CTE declaration
+   * @param available
+   *          CTE results visible to the declaration
+   * @return the materialized CTE rows and their schema
+   * @throws SQLException
+   *           if a branch cannot execute, projects a different degree, or
+   *           produces values that cannot be cast to the anchor column types
+   */
   private CteResult evaluateRecursiveCte(SqlParser.CommonTableExpression cte, Map<Identifier, CteResult> available)
       throws SQLException {
     if (!(cte.query() instanceof SqlParser.SetQuery setQuery)) {
@@ -6245,11 +6264,11 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
         }
         CteResult partial = executeCteQuery(component.sql(), iterationContext, cte.name(), cte.columnAliases());
         if (!sameDegree(schema, partial.schema())) {
-          int partialColumns = partial.schema() == null ? -1 : partial.schema().getFields().size();
+          // Prepare-time degree validation rejects resolvable mismatches first,
+          // so this guard only fires for a branch whose degree stays unknown at
+          // prepare time; it dereferences neither schema, which may be null.
           throw new SQLSyntaxErrorException(
-              "Recursive CTE '" + cte.name().text() + "' components must project the same number of columns: "
-                  + schema.getFields().size() + " versus " + partialColumns,
-              "42000");
+              "Recursive CTE '" + cte.name().text() + "' components must project the same number of columns", "42000");
         }
         List<GenericRecord> alignedRows = new ArrayList<>(partial.rows().size());
         for (GenericRecord record : partial.rows()) {
@@ -6431,9 +6450,16 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
   }
 
   /**
-   * Aligns a recursive term row to the anchor schema by ordinal position and
-   * stores each value in the anchor column's declared type (ISO/IEC 9075-2 7.13
-   * SR 21 b iv and GR 3 b).
+   * Aligns a recursive term row to the anchor schema by ordinal position, casting
+   * each value to the anchor column's declared type. For a recursively referred
+   * column the GR 3 b cast target is the anchor type (ISO/IEC 9075-2 7.13 SR 21 b
+   * iv 3 B).
+   *
+   * <p>
+   * Known deviations: columns that are not recursively referred to are also cast
+   * to the anchor type instead of taking the 9.5 result type of both operands
+   * (7.13 SR 21 b iv 2, #796), and fractional values are rejected instead of
+   * being rounded or truncated by the cast (6.13 GR 8 a i, #726).
    *
    * @param record
    *          the recursive term row
@@ -6441,8 +6467,11 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
    *          the anchor schema
    * @return the aligned row, or {@code record} when already in the target schema
    * @throws SQLException
-   *           if a value overflows or loses precision (SQLState 22003), or cannot
-   *           be converted to the anchor column's type (SQLState 42000)
+   *           if a value cannot be cast to the anchor column's declared type:
+   *           character text that is not a valid number raises 22018 (6.13 GR 8 b
+   *           i, 9 b i), character text that is not a valid date or time raises
+   *           22007 (6.13 GR 13 a ii, 15 a iii), and store-assignment overflow or
+   *           temporal range failures keep their 22003, 22007 or 22008 SQLState
    */
   private GenericRecord alignRecord(GenericRecord record, Schema targetSchema) throws SQLException {
     if (record == null || targetSchema == null) {
@@ -6452,22 +6481,49 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
       return record;
     }
     List<Field> sourceFields = record.getSchema().getFields();
+    List<Field> targetFields = targetSchema.getFields();
     GenericData.Record converted = new GenericData.Record(targetSchema);
-    for (int i = 0; i < targetSchema.getFields().size(); i++) {
-      Field field = targetSchema.getFields().get(i);
-      Schema nonNullSchema = JdbcTypeMapper.nonNullSchema(field.schema());
+    for (int i = 0; i < targetFields.size(); i++) {
+      Schema nonNullSchema = JdbcTypeMapper.nonNullSchema(targetFields.get(i).schema());
       Object raw = AvroCoercions.unwrap(record.get(i), sourceFields.get(i).schema());
       try {
-        converted.put(field.name(), toAvroValue(raw, nonNullSchema));
-      } catch (SQLException | RuntimeException e) {
-        if (e instanceof SQLException sql && sql.getSQLState() != null) {
-          throw sql;
+        converted.put(i, toAvroValue(raw, nonNullSchema));
+      } catch (SQLException e) {
+        if (e.getSQLState() != null) {
+          throw e;
         }
-        throw new SQLException("Recursive CTE column '" + field.name() + "' value '"
-            + SqlExceptions.diagnosticValue(raw) + "' cannot be converted to the anchor column type", "42000", e);
+        // asNumber and toDecimalBytes reject non-numeric text without a state;
+        // the GR 3 b cast of such a character value is 22018 (6.13 GR 8 b i,
+        // 9 b i)
+        throw new SQLException(alignmentMessage(targetFields.get(i), raw), "22018", e);
+      } catch (IllegalArgumentException e) {
+        // Engine bad-value failures carry their classified SQLState in the
+        // cause chain, such as the 22007 or 22008 of a TIME text parse; the
+        // stateless one is Date.valueOf rejecting DATE text, which is 22007
+        // (6.13 GR 13 a ii)
+        SQLException classified = SqlExceptions.findSqlStateFailure(e);
+        if (classified != null) {
+          throw classified;
+        }
+        throw new SQLException(alignmentMessage(targetFields.get(i), raw), "22007", e);
       }
     }
     return converted;
+  }
+
+  /**
+   * Builds the alignment failure message for a recursive value that cannot be
+   * cast to its anchor column.
+   *
+   * @param field
+   *          the anchor column receiving the value
+   * @param raw
+   *          the recursive term value
+   * @return the diagnostic message
+   */
+  private static String alignmentMessage(Field field, Object raw) {
+    return "Recursive CTE column '" + field.name() + "' value '" + SqlExceptions.diagnosticValue(raw)
+        + "' cannot be cast to the anchor column type";
   }
 
   /**
