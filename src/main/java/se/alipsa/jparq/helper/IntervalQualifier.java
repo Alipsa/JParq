@@ -75,11 +75,33 @@ public enum IntervalQualifier {
    *           carrying SQLState 42000 for incompatible interval families
    */
   public void requireCompatible(IntervalQualifier other) {
-    boolean incompatible = this == MIXED || other == MIXED ? this != other : (trailing < 2) != (other.trailing < 2);
-    if (incompatible) {
+    if (!compatibleWith(other)) {
       String message = "Incompatible INTERVAL families: " + this + " and " + other;
       throw new IllegalArgumentException(message, new SQLSyntaxErrorException(message, "42000"));
     }
+  }
+
+  /**
+   * Reports whether two field ranges belong to the same SQL interval family: the
+   * year-month and day-time families are incompatible with each other, and the
+   * legacy mixed extension is compatible only with another mixed range.
+   *
+   * @param other
+   *          the other declaration
+   * @return true when the ranges are compatible
+   */
+  public boolean compatibleWith(IntervalQualifier other) {
+    return this == MIXED || other == MIXED ? this == other : (trailing < 2) == (other.trailing < 2);
+  }
+
+  /**
+   * Reports whether the range holds a single primary datetime field, the
+   * condition the 6.13 SR 6 interval rows mark M subject to in SR 7 and SR 8.
+   *
+   * @return true when the leading and trailing fields are the same
+   */
+  public boolean isSingleField() {
+    return leading == trailing;
   }
 
   /**

@@ -113,12 +113,44 @@ public final class IntervalCasts {
     }
   }
 
+  /**
+   * Applies the 6.13 GR 19 b character rules to trimmed text against an interval
+   * declaration, as an INTERVAL CAST does: the text is either a full interval
+   * literal or an unquoted interval string for the declared fields. The recursive
+   * CTE alignment shares these rules, so a recursively referred character value
+   * casts to an interval anchor exactly as a top-level CAST does.
+   *
+   * @param input
+   *          the character text, trimmed of surrounding spaces per GR 19 b
+   * @param declaration
+   *          the target interval schema
+   * @return the interval bound to the declared fields and precision
+   * @throws IllegalArgumentException
+   *           if the source text or its interval family is invalid
+   * @throws ArithmeticException
+   *           if a source field exceeds the supported range
+   */
+  public static TemporalInterval characterValue(String input, Schema declaration) {
+    IntervalQualifier fields = IntervalType.qualifier(declaration);
+    Matcher literal = INTERVAL_LITERAL.matcher(input);
+    if (literal.matches()) {
+      TemporalInterval parsed = parseLiteral(literal);
+      if (fields.common(parsed.qualifier()) == IntervalQualifier.MIXED) {
+        throw new IllegalArgumentException("Character interval literal has an incompatible interval family");
+      }
+      return IntervalType.project(parsed, declaration).dividedBy(1);
+    }
+    Pattern field = fields == IntervalQualifier.SECOND ? SECOND_FIELD : INTEGER_FIELD;
+    if (input.indexOf('\'') >= 0 || fields.leading() == fields.trailing() && !field.matcher(input).matches()) {
+      throw new IllegalArgumentException("Invalid character interval format");
+    }
+    return TemporalInterval.parse(input, fields.name().replace('_', ' '), IntervalType.precision(declaration));
+  }
+
   /** Immutable interval conversion rules, compiled once per CAST expression. */
   public static final class Converter {
     private final Schema declaration;
     private final IntervalQualifier fields;
-    private final String unit;
-    private final int precision;
     private final int leadingPrecision;
 
     /**
@@ -132,8 +164,6 @@ public final class IntervalCasts {
     private Converter(Schema declaration, int leadingPrecision) {
       this.declaration = declaration;
       this.fields = IntervalType.qualifier(declaration);
-      this.unit = fields.name().replace('_', ' ');
-      this.precision = IntervalType.precision(declaration);
       this.leadingPrecision = leadingPrecision;
     }
 
@@ -154,7 +184,7 @@ public final class IntervalCasts {
       try {
         TemporalInterval result;
         if (value instanceof CharSequence text) {
-          result = characterInterval(text.toString().trim());
+          result = characterValue(text.toString().trim(), declaration);
         } else if (value instanceof TemporalInterval interval) {
           fields.requireCompatible(interval.qualifier());
           result = IntervalType.project(interval, declaration).dividedBy(1);
@@ -174,33 +204,6 @@ public final class IntervalCasts {
         String message = "Invalid INTERVAL CAST value: " + failure.getMessage();
         throw new IllegalArgumentException(message, new SQLDataException(message, "22007", failure));
       }
-    }
-
-    /**
-     * Parses either a full interval literal or an unquoted interval string.
-     *
-     * @param input
-     *          trimmed character input
-     * @return an interval converted to the target fields and precision
-     * @throws IllegalArgumentException
-     *           if the source text or its interval family is invalid
-     * @throws ArithmeticException
-     *           if a source field exceeds the supported range
-     */
-    private TemporalInterval characterInterval(String input) {
-      Matcher literal = INTERVAL_LITERAL.matcher(input);
-      if (literal.matches()) {
-        TemporalInterval parsed = parseLiteral(literal);
-        if (fields.common(parsed.qualifier()) == IntervalQualifier.MIXED) {
-          throw new IllegalArgumentException("Character interval literal has an incompatible interval family");
-        }
-        return IntervalType.project(parsed, declaration).dividedBy(1);
-      }
-      Pattern field = fields == IntervalQualifier.SECOND ? SECOND_FIELD : INTEGER_FIELD;
-      if (input.indexOf('\'') >= 0 || fields.leading() == fields.trailing() && !field.matcher(input).matches()) {
-        throw new IllegalArgumentException("Invalid character interval format");
-      }
-      return TemporalInterval.parse(input, unit, precision);
     }
   }
 

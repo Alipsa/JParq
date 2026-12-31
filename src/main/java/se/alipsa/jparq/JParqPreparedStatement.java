@@ -98,6 +98,7 @@ import se.alipsa.jparq.engine.FetchSlicer;
 import se.alipsa.jparq.engine.HadoopConfigurations;
 import se.alipsa.jparq.engine.Identifier;
 import se.alipsa.jparq.engine.InMemoryRecordReader;
+import se.alipsa.jparq.engine.IntervalCasts;
 import se.alipsa.jparq.engine.IntervalExpressionTypes;
 import se.alipsa.jparq.engine.JSqlParserSupport;
 import se.alipsa.jparq.engine.JoinPredicatePlanner;
@@ -5816,8 +5817,10 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
   }
 
   /**
-   * Convert a JDBC value to an Avro-compatible representation honouring
-   * registered logical types.
+   * Converts a JDBC value to an Avro-compatible representation honouring
+   * registered logical types. Character text cast to an interval target goes
+   * through the same interval literal rules as a top-level CAST (6.13 GR 19 b),
+   * so a valid interval string is stored as the interval it denotes.
    *
    * @param value
    *          raw JDBC value (possibly {@code null})
@@ -5826,6 +5829,9 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
    * @return value coerced into the representation expected by Avro
    * @throws SQLException
    *           if coercion fails or a numeric conversion would lose information
+   * @throws IllegalArgumentException
+   *           if character text cast to an interval target is not a valid
+   *           interval format (6.13 GR 19 b ii)
    */
   private Object toAvroValue(Object value, Schema schema) throws SQLException {
     if (value == null) {
@@ -5833,7 +5839,20 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     }
     Schema effective = JdbcTypeMapper.nonNullSchema(schema);
     if (IntervalType.matches(effective)) {
-      return IntervalType.encode((TemporalInterval) value);
+      if (value instanceof TemporalInterval interval) {
+        return IntervalType.encode(interval);
+      }
+      if (value instanceof CharSequence text) {
+        try {
+          return IntervalType.encode(IntervalCasts.characterValue(text.toString().trim(), effective));
+        } catch (RuntimeException failure) {
+          // The alignment failure classification reports the invalid
+          // interval format data exception for text the literal rules
+          // cannot apply to (6.13 GR 19 b ii).
+          throw new IllegalArgumentException("Interval text is not a valid interval format: " + text, failure);
+        }
+      }
+      throw new ClassCastException("Cannot cast " + value.getClass().getName() + " to an interval");
     }
     TemporalValueType temporal = TemporalValueType.fromSchema(effective);
     if (temporal != null) {
@@ -6469,18 +6488,20 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
    * @throws SQLException
    *           if a value cannot be cast to the anchor column's declared type: a
    *           combination the 6.13 SR 6 table marks not valid, including a
-   *           collection whose element-wise cast SR 13 requires to be valid,
-   *           raises 42000 before the cast is attempted; character text that is
-   *           not a valid number raises 22018 and character text that is not a
-   *           valid date or time raises 22007 (6.13 GR 8 b i, 9 b i, 13 a ii, 15
-   *           a iii), and GR 5 b applies the same classification to each element
-   *           of a collection; character text cast to an interval target raises
+   *           collection whose element-wise cast SR 13 requires to be valid and a
+   *           number cast to a multi-field interval target (6.13 SR 7), raises
+   *           42000 before the cast is attempted; character text that is not a
+   *           valid number raises 22018 and character text that is not a valid
+   *           date or time raises 22007 (6.13 GR 8 b i, 9 b i, 13 a ii, 15 a
+   *           iii), and GR 5 b applies the same classification to each element of
+   *           a collection; character text cast to an interval target is parsed
+   *           by the GR 19 b literal rules and text they cannot apply to raises
    *           22006 (GR 19 b ii); store-assignment overflow or temporal range
    *           failures keep their 22003, 22007 or 22008 SQLState; and a cast the
    *           engine cannot perform yet, such as the GR 13 c truncation of
-   *           TIMESTAMP to DATE or the GR 19 a interval from a number, raises
-   *           0A000 instead of an unclassified failure until #797 applies the
-   *           full 6.13 cast rules
+   *           TIMESTAMP to DATE or the GR 19 a interval formed from a
+   *           single-field number, raises 0A000 instead of an unclassified
+   *           failure until #797 applies the full 6.13 cast rules
    */
   private GenericRecord alignRecord(GenericRecord record, Schema targetSchema) throws SQLException {
     if (record == null || targetSchema == null) {
@@ -6528,16 +6549,13 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
    * ii, 15 a iii); the stateless failure of Date.valueOf rejecting DATE text is
    * therefore 22007. GR 5 b casts each element of a collection, so the same
    * classification applies to the character elements of a collection value.
-   * Character text cast to an interval target is 22006, because GR 19 b applies
-   * the rules for literals to the trimmed text and text that cannot form an
-   * interval raises the invalid interval format exception (GR 19 b ii); the
-   * alignment does not parse interval text yet, so every character text cast to
-   * an interval target claims 22006, and parsing a valid format is part of the
-   * full 6.13 cast rules #797 tracks. Any other failure of an allowed cast
-   * reports the feature not supported 0A000 instead of an unclassified failure,
-   * because the alignment cannot perform the full 6.13 cast rules yet, such as
-   * the GR 13 c truncation of TIMESTAMP to DATE or the GR 19 a interval formed
-   * from a number; #797 tracks performing them.
+   * Character text cast to an interval target goes through the interval literal
+   * rules of GR 19 b in the conversion itself, and text they cannot apply to is
+   * 22006, the invalid interval format data exception (GR 19 b ii). Any other
+   * failure of an allowed cast reports the feature not supported 0A000 instead of
+   * an unclassified failure, because the alignment cannot perform the full 6.13
+   * cast rules yet, such as the GR 13 c truncation of TIMESTAMP to DATE or the GR
+   * 19 a interval formed from a number; #797 tracks performing them.
    *
    * @param field
    *          the anchor column receiving the value
@@ -6557,13 +6575,6 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     if (classified != null) {
       return classified;
     }
-    if (IntervalType.matches(targetSchema)) {
-      // GR 19 b applies the rules for literals to the character text and
-      // invalid text raises 22006; every other source value is a cast the
-      // alignment cannot perform yet, such as the GR 19 a interval from a
-      // number.
-      return new SQLException(message, raw instanceof CharSequence ? "22006" : "0A000", failure);
-    }
     String state = characterTextState(raw, targetSchema);
     if (state == null) {
       state = characterElementState(raw, targetSchema);
@@ -6576,8 +6587,12 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
 
   /**
    * Returns the data exception character text cast to the target raises, or null
-   * without such a cast: 22018 for a numeric target (6.13 GR 8 b i, 9 b i) and
-   * 22007 for a datetime target (6.13 GR 13 a ii, 15 a iii).
+   * without such a cast: 22018 for a numeric target (6.13 GR 8 b i, 9 b i), 22007
+   * for a datetime target (6.13 GR 13 a ii, 15 a iii), and 22006 for an interval
+   * target (6.13 GR 19 b ii). The conversion itself parses character text for an
+   * interval target with the GR 19 b literal rules and stores the interval valid
+   * text denotes, so reaching this classification for an interval target means
+   * the text cannot form an interval.
    *
    * @param value
    *          the value the conversion attempted to cast
@@ -6587,6 +6602,9 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
    */
   private static String characterTextState(Object value, Schema targetSchema) {
     if (value instanceof CharSequence) {
+      if (IntervalType.matches(targetSchema)) {
+        return "22006";
+      }
       int target = JdbcTypeMapper.mapSchemaToJdbcType(targetSchema);
       if (isDatetimeTarget(target)) {
         return "22007";
@@ -6664,12 +6682,16 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
    * Tests whether the 6.13 SR 6 combination table marks the cast from the value's
    * SQL type to the anchor column's declared type as not valid. The categories
    * follow the table's rows: Boolean (BO), approximate numeric (AN), exact
-   * numeric (EN), character (C), date (D), time (T), timestamp (TS), binary (B),
-   * collection (CT) and row. A collection value additionally carries the M
-   * condition of the CT row: 6.13 SR 13 requires the element-wise cast to be a
-   * valid cast specification, so the first non-null element is classified against
-   * the anchor's element type. Values of a category the table does not cover,
-   * such as an interval, keep the conversion attempt's own classification.
+   * numeric (EN), character (C), date (D), time (T), timestamp (TS), interval
+   * (YM, DT), binary (B), collection (CT) and row. A collection value
+   * additionally carries the M condition of the CT row: 6.13 SR 13 requires the
+   * element-wise cast to be a valid cast specification, so the first non-null
+   * element is classified against the anchor's element type. An interval value
+   * carries the YM and DT rows for an interval target: it is valid for an
+   * interval target of the same family, because the year-month and day-time
+   * families are not valid for each other. An interval value cast to another
+   * category of target keeps the conversion attempt's own classification until
+   * #797 applies the full 6.13 cast rules.
    *
    * @param raw
    *          the recursive term value
@@ -6699,8 +6721,13 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     }
     if (raw instanceof Number) {
       // EN row: valid for numeric and character targets; datetime, boolean,
-      // binary, collection and row targets are not valid.
-      return datetime || booleanTarget || binary || row || collection;
+      // binary, collection and row targets are not valid. An interval target
+      // is valid subject to SR 7, which requires the target to hold a single
+      // primary datetime field, so a multi-field interval target is not valid.
+      if (datetime || booleanTarget || binary || row || collection) {
+        return true;
+      }
+      return IntervalType.matches(targetSchema) && !IntervalType.qualifier(targetSchema).isSingleField();
     }
     if (raw instanceof Date || raw instanceof LocalDate) {
       // D row: valid only for character, date and timestamp targets.
@@ -6724,6 +6751,14 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
       // B row: valid only for binary targets; boolean and collection targets
       // are not valid.
       return !binary;
+    }
+    if (raw instanceof TemporalInterval interval) {
+      // YM and DT rows: an interval is valid for an interval target of the
+      // same family; the year-month and day-time families are not valid for
+      // each other. Targets of another category keep the conversion attempt's
+      // own classification until #797 applies the full 6.13 cast rules.
+      return IntervalType.matches(targetSchema)
+          && !interval.qualifier().compatibleWith(IntervalType.qualifier(targetSchema));
     }
     if (raw instanceof Object[] || raw instanceof List<?>) {
       // CT row: valid only for collection targets, and the M condition of the
