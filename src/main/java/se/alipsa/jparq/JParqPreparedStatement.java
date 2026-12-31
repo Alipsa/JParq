@@ -6474,11 +6474,13 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
    *           not a valid number raises 22018 and character text that is not a
    *           valid date or time raises 22007 (6.13 GR 8 b i, 9 b i, 13 a ii, 15
    *           a iii), and GR 5 b applies the same classification to each element
-   *           of a collection; store-assignment overflow or temporal range
+   *           of a collection; character text cast to an interval target raises
+   *           22006 (GR 19 b ii); store-assignment overflow or temporal range
    *           failures keep their 22003, 22007 or 22008 SQLState; and a cast the
    *           engine cannot perform yet, such as the GR 13 c truncation of
-   *           TIMESTAMP to DATE, raises 0A000 instead of an unclassified failure
-   *           until #797 applies the full 6.13 cast rules
+   *           TIMESTAMP to DATE or the GR 19 a interval from a number, raises
+   *           0A000 instead of an unclassified failure until #797 applies the
+   *           full 6.13 cast rules
    */
   private GenericRecord alignRecord(GenericRecord record, Schema targetSchema) throws SQLException {
     if (record == null || targetSchema == null) {
@@ -6507,6 +6509,11 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
         // Engine bad-value failures carry their classified SQLState in the
         // cause chain, such as the 22007 or 22008 of a TIME text parse.
         throw alignmentFailure(targetFields.get(i), raw, nonNullSchema, SqlExceptions.findSqlStateFailure(e), e);
+      } catch (ClassCastException e) {
+        // A conversion the engine cannot represent, such as a numeric value
+        // reaching the unconditional cast of an interval target, carries no
+        // state of its own; the combination is classified here.
+        throw alignmentFailure(targetFields.get(i), raw, nonNullSchema, SqlExceptions.findSqlStateFailure(e), e);
       }
     }
     return converted;
@@ -6520,11 +6527,17 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
    * is 22018 (6.13 GR 8 b i, 9 b i) and to a datetime target 22007 (6.13 GR 13 a
    * ii, 15 a iii); the stateless failure of Date.valueOf rejecting DATE text is
    * therefore 22007. GR 5 b casts each element of a collection, so the same
-   * classification applies to the character elements of a collection value. Any
-   * other failure of an allowed cast reports the feature not supported 0A000
-   * instead of an unclassified failure, because the alignment cannot perform the
-   * full 6.13 cast rules yet, such as the GR 13 c truncation of TIMESTAMP to
-   * DATE; #797 tracks performing them.
+   * classification applies to the character elements of a collection value.
+   * Character text cast to an interval target is 22006, because GR 19 b applies
+   * the rules for literals to the trimmed text and text that cannot form an
+   * interval raises the invalid interval format exception (GR 19 b ii); the
+   * alignment does not parse interval text yet, so every character text cast to
+   * an interval target claims 22006, and parsing a valid format is part of the
+   * full 6.13 cast rules #797 tracks. Any other failure of an allowed cast
+   * reports the feature not supported 0A000 instead of an unclassified failure,
+   * because the alignment cannot perform the full 6.13 cast rules yet, such as
+   * the GR 13 c truncation of TIMESTAMP to DATE or the GR 19 a interval formed
+   * from a number; #797 tracks performing them.
    *
    * @param field
    *          the anchor column receiving the value
@@ -6543,6 +6556,13 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     String message = alignmentMessage(field, raw);
     if (classified != null) {
       return classified;
+    }
+    if (IntervalType.matches(targetSchema)) {
+      // GR 19 b applies the rules for literals to the character text and
+      // invalid text raises 22006; every other source value is a cast the
+      // alignment cannot perform yet, such as the GR 19 a interval from a
+      // number.
+      return new SQLException(message, raw instanceof CharSequence ? "22006" : "0A000", failure);
     }
     String state = characterTextState(raw, targetSchema);
     if (state == null) {
@@ -6582,7 +6602,9 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
    * Returns the character text failure state of a collection value, or null
    * without one: 6.13 GR 5 b casts each element to the element type, so the first
    * character element classified against the anchor's element type carries the
-   * failure.
+   * failure. An element that is itself a collection is classified recursively
+   * against the anchor's element type, the way {@link #isForbiddenCast} applies
+   * the M condition of the SR 6 CT row, so GR 5 b holds at every level.
    *
    * @param raw
    *          the collection value the conversion attempted to cast
@@ -6597,6 +6619,9 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
         List<?> elements = raw instanceof Object[] array ? Arrays.asList(array) : (List<?>) raw;
         for (Object element : elements) {
           String state = characterTextState(element, elementType);
+          if (state == null) {
+            state = characterElementState(element, elementType);
+          }
           if (state != null) {
             return state;
           }

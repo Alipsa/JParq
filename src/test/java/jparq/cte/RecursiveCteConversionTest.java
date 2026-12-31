@@ -455,6 +455,77 @@ class RecursiveCteConversionTest {
   }
 
   /**
+   * A recursively referred INTEGER value cast to a day-time interval anchor is a
+   * combination the 6.13 SR 6 table marks M (EN row: DT = M), and 6.13 SR 7
+   * satisfies the M condition because the target holds a single primary datetime
+   * field, so the cast is valid: 6.13 GR 19 a iii forms the interval from the
+   * numeric representation. The alignment cannot form it yet, so the failure
+   * reports the feature not supported 0A000 rather than an unclassified null
+   * state; #797 tracks performing the full 6.13 cast rules.
+   *
+   * @throws SQLException
+   *           if the connection cannot be opened
+   */
+  @Test
+  void integerToIntervalAnchorReports0A000() throws SQLException {
+    String sql = "WITH RECURSIVE r(x, i) AS (SELECT 1, INTERVAL '1' DAY UNION ALL SELECT x + 1, x FROM r"
+        + " WHERE x < 2) SELECT * FROM r";
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      SQLException error = assertTimeoutPreemptively(Duration.ofSeconds(5),
+          () -> assertThrows(SQLException.class, () -> statement.executeQuery(sql)));
+      assertEquals("0A000", error.getSQLState(), error.getMessage());
+    }
+  }
+
+  /**
+   * A recursively referred character value cast to a day-time interval anchor is
+   * valid (6.13 SR 6 C row: DT = Y), and 6.13 GR 19 b applies the rules for
+   * literals to the trimmed text: 'z' cannot form an interval, so the failure is
+   * the data exception invalid interval format 22006 (6.13 GR 19 b ii). The
+   * alignment does not parse interval text yet, so every character text cast to
+   * an interval target claims 22006; parsing a valid format is part of the full
+   * 6.13 cast rules #797 tracks.
+   *
+   * @throws SQLException
+   *           if the connection cannot be opened
+   */
+  @Test
+  void invalidIntervalTextReports22006() throws SQLException {
+    String sql = "WITH RECURSIVE r(x, i) AS (SELECT 1, INTERVAL '1' DAY UNION ALL SELECT x + 1,"
+        + " CAST(x AS VARCHAR(3)) || 'z' FROM r WHERE x < 2) SELECT * FROM r";
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      SQLException error = assertTimeoutPreemptively(Duration.ofSeconds(5),
+          () -> assertThrows(SQLException.class, () -> statement.executeQuery(sql)));
+      assertEquals("22006", error.getSQLState(), error.getMessage());
+    }
+  }
+
+  /**
+   * A nested collection whose character element is not a valid number for the
+   * innermost element type reports the invalid-character-value data exception
+   * 22018: 6.13 GR 5 b casts each element at every level, and character text that
+   * is not a signed numeric literal is 22018 (6.13 GR 8 b i). The value takes its
+   * content from n, so the column is recursively referred.
+   *
+   * @throws SQLException
+   *           if the connection cannot be opened
+   */
+  @Test
+  void nestedArrayCharacterElementReports22018() throws SQLException {
+    String sql = "WITH RECURSIVE r(a, n) AS (SELECT ARRAY[ARRAY[1]], 1 UNION ALL"
+        + " SELECT ARRAY[ARRAY[CAST(n AS VARCHAR(3)) || 'q']], n + 1 FROM r WHERE n < 2) SELECT n, a FROM r";
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      SQLException error = assertTimeoutPreemptively(Duration.ofSeconds(5),
+          () -> assertThrows(SQLException.class, () -> statement.executeQuery(sql)));
+      assertEquals("22018", error.getSQLState(), error.getMessage());
+      assertTrue(error.getMessage().contains("[[1q]]"), error.getMessage());
+    }
+  }
+
+  /**
    * Integer overflow in a recursive term without a column list still reports
    * store-assignment SQLState 22003 rather than a schema or conversion error.
    *
