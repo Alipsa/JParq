@@ -745,6 +745,22 @@ class SqlExceptionsTest {
     assertEquals("😀".repeat(32), SqlExceptions.diagnosticValue("😀".repeat(32)));
   }
 
+  /**
+   * Checks that object arrays render as their deep string form, not identity
+   * strings.
+   */
+  @Test
+  void diagnosticValuesRenderObjectArrays() {
+    assertEquals("[q]", SqlExceptions.diagnosticValue(new Object[]{
+        "q"
+    }));
+    assertEquals("[1, [q]]", SqlExceptions.diagnosticValue(new Object[]{
+        1, new Object[]{
+            "q"
+        }
+    }));
+  }
+
   /** Ensures unclassified wrappers do not hide a classified nested failure. */
   @Test
   void nullSqlStateDoesNotHideClassifiedCause() {

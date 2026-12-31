@@ -65,8 +65,9 @@ import se.alipsa.jparq.engine.PadSpaceCollation;
  * <li>derived tables, CTEs, recursive CTEs, LATERAL, DISTINCT and grouping keep
  * the type the expression has at top level (§7.6 SR 14 and SR 16; a recursive
  * CTE's recursively referred column takes the anchor branch's declared type,
- * §7.13 SR 21 b iv 3 B, and the matrix's recursive term is filtered by
- * {@code WHERE 1 = 0}, so the result is the anchor's rows);</li>
+ * §7.13 SR 21 b iv 3 B, and the matrix's recursive term advances a row counter
+ * once while the outer query filters to those rows, so every compared value
+ * passes through the alignment);</li>
  * <li>{@code getColumnClassName} matches the class of every non-null
  * value;</li>
  * <li>the multiset of values equals that of the same expression at top level;
@@ -778,8 +779,8 @@ class TypeConformanceMatrixTest {
         case TOP -> "SELECT " + e + " AS v FROM mtcars";
         case DERIVED -> "SELECT v FROM (SELECT " + e + " AS v FROM mtcars) q";
         case CTE -> "WITH c AS (SELECT " + e + " AS v FROM mtcars) SELECT v FROM c";
-        case RECURSIVE_CTE -> "WITH RECURSIVE c AS (SELECT " + e + " AS v FROM mtcars"
-            + " UNION ALL SELECT v FROM c WHERE 1 = 0) SELECT v FROM c";
+        case RECURSIVE_CTE -> "WITH RECURSIVE c AS (SELECT " + e + " AS v, 0 AS k FROM mtcars"
+            + " UNION ALL SELECT v, k + 1 FROM c WHERE k < 1) SELECT v FROM c WHERE k = 1";
         case LATERAL ->
           "SELECT l.v FROM (VALUES (1)) s(z) CROSS JOIN LATERAL (SELECT " + e + " AS v FROM mtcars WHERE s.z = 1) l";
         case UNION_ALL -> "SELECT " + e + " AS v FROM mtcars UNION ALL SELECT " + e + " AS v FROM mtcars";

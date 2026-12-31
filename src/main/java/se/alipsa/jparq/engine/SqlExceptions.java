@@ -5,6 +5,7 @@ import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLSyntaxErrorException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -98,14 +99,15 @@ public final class SqlExceptions {
 
   /**
    * Bounds values embedded in conversion diagnostics without splitting surrogate
-   * pairs.
+   * pairs. Object arrays render through {@link Arrays#deepToString(Object[])}
+   * instead of a Java identity string.
    *
    * @param value
    *          the input value
    * @return at most 64 UTF-16 code units plus an ellipsis when truncated
    */
   public static String diagnosticValue(Object value) {
-    String text = String.valueOf(value);
+    String text = value instanceof Object[] array ? Arrays.deepToString(array) : String.valueOf(value);
     if (text.length() <= DIAGNOSTIC_VALUE_LIMIT) {
       return text;
     }

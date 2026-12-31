@@ -6470,8 +6470,10 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
    *           if a value cannot be cast to the anchor column's declared type:
    *           character text that is not a valid number raises 22018 (6.13 GR 8 b
    *           i, 9 b i), character text that is not a valid date or time raises
-   *           22007 (6.13 GR 13 a ii, 15 a iii), and store-assignment overflow or
-   *           temporal range failures keep their 22003, 22007 or 22008 SQLState
+   *           22007 (6.13 GR 13 a ii, 15 a iii), store-assignment overflow or
+   *           temporal range failures keep their 22003, 22007 or 22008 SQLState,
+   *           and a combination the 6.13 SR 6 table marks not valid, such as
+   *           BOOLEAN to INTEGER or INTEGER to DATE, raises 42000
    */
   private GenericRecord alignRecord(GenericRecord record, Schema targetSchema) throws SQLException {
     if (record == null || targetSchema == null) {
@@ -6489,26 +6491,164 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
       try {
         converted.put(i, toAvroValue(raw, nonNullSchema));
       } catch (SQLException e) {
-        if (e.getSQLState() != null) {
-          throw e;
-        }
-        // asNumber and toDecimalBytes reject non-numeric text without a state;
-        // the GR 3 b cast of such a character value is 22018 (6.13 GR 8 b i,
-        // 9 b i)
-        throw new SQLException(alignmentMessage(targetFields.get(i), raw), "22018", e);
+        throw alignmentFailure(targetFields.get(i), raw, nonNullSchema, e.getSQLState() != null ? e : null, e);
       } catch (IllegalArgumentException e) {
         // Engine bad-value failures carry their classified SQLState in the
-        // cause chain, such as the 22007 or 22008 of a TIME text parse; the
-        // stateless one is Date.valueOf rejecting DATE text, which is 22007
-        // (6.13 GR 13 a ii)
-        SQLException classified = SqlExceptions.findSqlStateFailure(e);
-        if (classified != null) {
-          throw classified;
-        }
-        throw new SQLException(alignmentMessage(targetFields.get(i), raw), "22007", e);
+        // cause chain, such as the 22007 or 22008 of a TIME text parse.
+        throw alignmentFailure(targetFields.get(i), raw, nonNullSchema, SqlExceptions.findSqlStateFailure(e), e);
       }
     }
     return converted;
+  }
+
+  /**
+   * Classifies a recursive value that cannot be cast to its anchor column.
+   *
+   * <p>
+   * A combination the 6.13 SR 6 table marks not valid, such as BOOLEAN to INTEGER
+   * or INTEGER to DATE, cannot be cast at all and reports the syntax error 42000
+   * whatever exception the conversion attempt raised. A valid combination keeps
+   * the failure's classified data exception. Character text cast to a numeric
+   * target without a classified state is 22018 (6.13 GR 8 b i, 9 b i), and
+   * character text cast to a datetime target is 22007 (6.13 GR 13 a ii, 15 a
+   * iii); the stateless failure of Date.valueOf rejecting DATE text is therefore
+   * 22007. Any other failure reports 42000 because the cast rules do not classify
+   * it, such as the 9.5 element combination of an ARRAY that #796 rejects at
+   * prepare time.
+   *
+   * @param field
+   *          the anchor column receiving the value
+   * @param raw
+   *          the recursive term value
+   * @param targetSchema
+   *          the anchor column schema
+   * @param classified
+   *          the classified data exception of the failure, or null without one
+   * @param failure
+   *          the exception the conversion attempt raised
+   * @return the failure to report
+   */
+  private static SQLException alignmentFailure(Field field, Object raw, Schema targetSchema, SQLException classified,
+      Exception failure) {
+    String message = alignmentMessage(field, raw);
+    if (isForbiddenCast(raw, targetSchema)) {
+      return new SQLException(message, "42000", failure);
+    }
+    if (classified != null) {
+      return classified;
+    }
+    if (raw instanceof CharSequence) {
+      int target = JdbcTypeMapper.mapSchemaToJdbcType(targetSchema);
+      if (isDatetimeTarget(target)) {
+        return new SQLException(message, "22007", failure);
+      }
+      if (isNumericTarget(target)) {
+        return new SQLException(message, "22018", failure);
+      }
+    }
+    return new SQLException(message, "42000", failure);
+  }
+
+  /**
+   * Tests whether the 6.13 SR 6 combination table marks the cast from the value's
+   * SQL type to the anchor column's declared type as not valid. The categories
+   * follow the table's rows: Boolean (BO), approximate numeric (AN), exact
+   * numeric (EN), character (C), date (D), time (T), timestamp (TS), binary (B),
+   * collection (CT) and row. Values of a category the table does not cover, such
+   * as an interval, keep the conversion attempt's own classification.
+   *
+   * @param raw
+   *          the recursive term value
+   * @param targetSchema
+   *          the anchor column schema
+   * @return whether the SR 6 table marks the combination not valid
+   */
+  private static boolean isForbiddenCast(Object raw, Schema targetSchema) {
+    int target = JdbcTypeMapper.mapSchemaToJdbcType(targetSchema);
+    boolean numeric = isNumericTarget(target);
+    boolean datetime = isDatetimeTarget(target);
+    boolean character = JdbcTypeMapper.isCharacterType(target);
+    boolean binary = JdbcTypeMapper.isBinaryType(target);
+    boolean collection = target == Types.ARRAY;
+    boolean row = target == Types.STRUCT;
+    boolean booleanTarget = target == Types.BOOLEAN || target == Types.BIT;
+    boolean dateTarget = target == Types.DATE;
+    boolean timeTarget = target == Types.TIME || target == Types.TIME_WITH_TIMEZONE;
+    boolean timestampTarget = target == Types.TIMESTAMP || target == Types.TIMESTAMP_WITH_TIMEZONE;
+    if (raw instanceof Boolean) {
+      // BO row: valid only for character and boolean targets.
+      return !character && !booleanTarget;
+    }
+    if (raw instanceof Float || raw instanceof Double) {
+      // AN row: valid only for numeric and character targets.
+      return !numeric && !character;
+    }
+    if (raw instanceof Number) {
+      // EN row: valid for numeric and character targets; datetime, boolean,
+      // binary and row targets are not valid.
+      return datetime || booleanTarget || binary || row;
+    }
+    if (raw instanceof Date || raw instanceof LocalDate) {
+      // D row: valid only for character, date and timestamp targets.
+      return !character && !dateTarget && !timestampTarget;
+    }
+    if (raw instanceof Time || raw instanceof LocalTime || raw instanceof java.time.OffsetTime) {
+      // T row: valid only for character, time and timestamp targets.
+      return !character && !timeTarget && !timestampTarget;
+    }
+    if (raw instanceof Timestamp || raw instanceof LocalDateTime || raw instanceof Instant
+        || raw instanceof OffsetDateTime) {
+      // TS row: valid only for character, date, time and timestamp targets.
+      return !character && !dateTarget && !timeTarget && !timestampTarget;
+    }
+    if (raw instanceof CharSequence) {
+      // C row: every scalar target is valid; binary, collection and row are
+      // not.
+      return binary || collection || row;
+    }
+    if (raw instanceof byte[] || raw instanceof ByteBuffer) {
+      // B row: valid only for binary, boolean and collection targets.
+      return !binary && !booleanTarget && !collection;
+    }
+    if (raw instanceof Object[] || raw instanceof List<?>) {
+      // CT row: valid only for collection targets.
+      return !collection;
+    }
+    if (raw instanceof GenericRecord) {
+      // Row row: valid only for row targets.
+      return !row;
+    }
+    return false;
+  }
+
+  /**
+   * Tests whether a JDBC type constant is an exact or approximate numeric type.
+   *
+   * @param jdbcType
+   *          the JDBC type constant
+   * @return whether the type is numeric
+   */
+  private static boolean isNumericTarget(int jdbcType) {
+    return switch (jdbcType) {
+      case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT, Types.NUMERIC, Types.DECIMAL, Types.REAL,
+          Types.FLOAT, Types.DOUBLE ->
+        true;
+      default -> false;
+    };
+  }
+
+  /**
+   * Tests whether a JDBC type constant is a datetime type.
+   *
+   * @param jdbcType
+   *          the JDBC type constant
+   * @return whether the type is DATE, TIME or TIMESTAMP
+   */
+  private static boolean isDatetimeTarget(int jdbcType) {
+    return switch (jdbcType) {
+      case Types.DATE, Types.TIME, Types.TIME_WITH_TIMEZONE, Types.TIMESTAMP, Types.TIMESTAMP_WITH_TIMEZONE -> true;
+      default -> false;
+    };
   }
 
   /**
