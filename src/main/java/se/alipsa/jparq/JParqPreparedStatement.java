@@ -6534,7 +6534,9 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
    * because an anchor schema carries no leading precision (#474). The other
    * materialization paths keep the 9.5 result type rules and must not coerce text
    * into an interval (9.5 SR 3 a i allows character only with character), so the
-   * parse stays on the alignment path.
+   * parse stays on the alignment path. A collection whose element type is not an
+   * interval, directly or inside nested collections, is returned unchanged
+   * without copying.
    *
    * @param raw
    *          the recursive term value
@@ -6564,7 +6566,7 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     }
     if (raw instanceof Object[] || raw instanceof List<?>) {
       Schema elementType = arrayElementType(targetSchema);
-      if (elementType != null) {
+      if (elementType != null && hasIntervalElements(elementType)) {
         List<?> elements = raw instanceof Object[] array ? Arrays.asList(array) : (List<?>) raw;
         List<Object> converted = new ArrayList<>(elements.size());
         boolean changed = false;
@@ -6577,6 +6579,25 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
       }
     }
     return raw;
+  }
+
+  /**
+   * Returns whether a collection element type denotes an interval, directly or
+   * inside nested collections, so the alignment only copies and converts
+   * collections that can hold interval elements.
+   *
+   * @param elementType
+   *          the element type of a collection column
+   * @return true if the element type is an interval or a nested collection of
+   *         intervals
+   */
+  private static boolean hasIntervalElements(Schema elementType) {
+    Schema effective = JdbcTypeMapper.nonNullSchema(elementType);
+    if (IntervalType.matches(effective)) {
+      return true;
+    }
+    Schema nested = arrayElementType(effective);
+    return nested != null && hasIntervalElements(nested);
   }
 
   /**

@@ -572,23 +572,32 @@ class RecursiveCteConversionTest {
    * data exception 22006: the GR 3 b cast targets the anchor type (ISO/IEC 9075-2
    * 7.13 SR 21 b iv 3 B), 6.13 GR 5 b casts each element to the element type, and
    * 6.13 GR 19 b applies the rules for literals to the element text, which '1z'
-   * cannot satisfy (6.13 GR 19 b ii). The element takes its content from n, so
-   * the column is recursively referred. The diagnostic renders the array instead
-   * of a Java identity string.
+   * cannot satisfy (6.13 GR 19 b ii), at the flat and the nested level. The
+   * element takes its content from n, so the column is recursively referred. The
+   * diagnostic renders the array instead of a Java identity string.
    *
    * @throws SQLException
    *           if the connection cannot be opened
    */
   @Test
   void arrayElementIntervalTextReports22006() throws SQLException {
-    String sql = "WITH RECURSIVE r(a, n) AS (SELECT ARRAY[INTERVAL '1' DAY], 1 UNION ALL"
-        + " SELECT ARRAY[CAST(n AS VARCHAR(3)) || 'z'], n + 1 FROM r WHERE n < 2) SELECT n, a FROM r";
+    List<String[]> queries = List.of(new String[]{
+        "WITH RECURSIVE r(a, n) AS (SELECT ARRAY[INTERVAL '1' DAY], 1 UNION ALL"
+            + " SELECT ARRAY[CAST(n AS VARCHAR(3)) || 'z'], n + 1 FROM r WHERE n < 2) SELECT n, a FROM r",
+        "[1z]"
+    }, new String[]{
+        "WITH RECURSIVE r(a, n) AS (SELECT ARRAY[ARRAY[INTERVAL '1' DAY]], 1 UNION ALL"
+            + " SELECT ARRAY[ARRAY[CAST(n AS VARCHAR(3)) || 'z']], n + 1 FROM r WHERE n < 2) SELECT n, a FROM r",
+        "[[1z]]"
+    });
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
         var statement = connection.createStatement()) {
-      SQLException error = assertTimeoutPreemptively(Duration.ofSeconds(5),
-          () -> assertThrows(SQLException.class, () -> statement.executeQuery(sql)));
-      assertEquals("22006", error.getSQLState(), error.getMessage());
-      assertTrue(error.getMessage().contains("[1z]"), error.getMessage());
+      for (String[] query : queries) {
+        SQLException error = assertTimeoutPreemptively(Duration.ofSeconds(5),
+            () -> assertThrows(SQLException.class, () -> statement.executeQuery(query[0])));
+        assertEquals("22006", error.getSQLState(), error.getMessage());
+        assertTrue(error.getMessage().contains(query[1]), error.getMessage());
+      }
     }
   }
 
@@ -620,35 +629,29 @@ class RecursiveCteConversionTest {
   }
 
   /**
-   * The alignment's interval text parse must not leak into the shared
-   * materialization conversion: a VALUES list that mixes an interval and a
-   * character value has no valid row type (7.3 SR 4 derives the VALUES row type
-   * with 9.5, and 9.5 SR 3 a i allows character only with character), so the
-   * query keeps failing on the conversion as it did before the alignment gained
-   * the GR 19 b text rules, which stay on the alignment path. The standard
-   * outcome, 42000, is #796's prepare-time result type; the UNION ALL form
-   * already reports 42000.
+   * A recursively referred nested collection whose character element is a valid
+   * unquoted interval string stores the parsed intervals at the innermost level:
+   * 6.13 GR 5 b casts each element with the GR 19 b rules at every level, so '1'
+   * forms the one-day interval the anchor declares. The element takes its content
+   * from n, so the column is recursively referred.
    *
    * @throws SQLException
    *           if the connection cannot be opened
    */
   @Test
-  void valuesIntervalTextIsNotCoerced() throws SQLException {
-    List<String> queries = List.of("SELECT * FROM (VALUES (INTERVAL '1' DAY), ('2')) AS v(i)",
-        "SELECT * FROM (VALUES (1, INTERVAL '1' DAY), (2, '3')) AS v(k, i) WHERE i > INTERVAL '2' DAY");
-    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
-      for (String sql : queries) {
-        try (var statement = connection.createStatement()) {
-          SQLException error = assertThrows(SQLException.class, () -> statement.executeQuery(sql), sql);
-          Throwable cause = error.getCause();
-          boolean castFailure = false;
-          while (cause != null) {
-            castFailure |= cause instanceof ClassCastException;
-            cause = cause.getCause();
-          }
-          assertTrue(castFailure, sql + ": " + error.getMessage());
-        }
-      }
+  void nestedArrayElementIntervalTextStoresValues() throws SQLException {
+    String sql = "WITH RECURSIVE r(a, n) AS (SELECT ARRAY[ARRAY[INTERVAL '1' DAY]], 1 UNION ALL"
+        + " SELECT ARRAY[ARRAY[CAST(n AS VARCHAR(3))]], n + 1 FROM r WHERE n < 2) SELECT n, a FROM r";
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement();
+        var result = statement.executeQuery(sql)) {
+      assertTrue(result.next());
+      assertEquals(1, result.getInt(1));
+      assertNestedIntervalElement(result.getObject(2), TemporalInterval.of(Period.ofDays(1), Duration.ZERO));
+      assertTrue(result.next());
+      assertEquals(2, result.getInt(1));
+      assertNestedIntervalElement(result.getObject(2), TemporalInterval.of(Period.ofDays(1), Duration.ZERO));
+      assertFalse(result.next());
     }
   }
 
@@ -680,8 +683,7 @@ class RecursiveCteConversionTest {
   }
 
   /**
-   * Checks that a collection value carries exactly the expected interval element;
-   * the driver exposes a collection value as an array or a list.
+   * Checks that a collection value carries exactly the expected interval element.
    *
    * @param value
    *          the collection value the result set returned
@@ -691,10 +693,42 @@ class RecursiveCteConversionTest {
    *           if the value is not a collection or the element differs
    */
   private void assertIntervalElement(Object value, TemporalInterval expected) throws SQLException {
-    List<?> elements = value instanceof Object[] array ? Arrays.asList(array) : (List<?>) value;
+    List<?> elements = asElements(value);
     assertEquals(1, elements.size());
     assertInstanceOf(TemporalInterval.class, elements.get(0));
     assertEquals(expected, elements.get(0));
+  }
+
+  /**
+   * Checks that a nested collection value carries exactly the expected interval
+   * element at the innermost level.
+   *
+   * @param value
+   *          the nested collection value the result set returned
+   * @param expected
+   *          the interval the innermost element must carry
+   * @throws SQLException
+   *           if the value is not a collection or the element differs
+   */
+  private void assertNestedIntervalElement(Object value, TemporalInterval expected) throws SQLException {
+    List<?> outer = asElements(value);
+    assertEquals(1, outer.size());
+    List<?> elements = asElements(outer.get(0));
+    assertEquals(1, elements.size());
+    assertInstanceOf(TemporalInterval.class, elements.get(0));
+    assertEquals(expected, elements.get(0));
+  }
+
+  /**
+   * Returns the elements of a collection value; the driver exposes a collection
+   * value as an array or a list.
+   *
+   * @param value
+   *          the collection value
+   * @return the elements of the collection
+   */
+  private static List<?> asElements(Object value) {
+    return value instanceof Object[] array ? Arrays.asList(array) : (List<?>) value;
   }
 
   /**

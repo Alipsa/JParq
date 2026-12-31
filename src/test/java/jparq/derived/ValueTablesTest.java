@@ -147,4 +147,34 @@ class ValueTablesTest {
       Assertions.assertEquals("42000", exception.getSQLState());
     }
   }
+
+  /**
+   * Checks that character text is not silently converted into an interval in a
+   * VALUES list: 7.3 SR 4 derives the VALUES row type with 9.5, and 9.5 SR 3 a i
+   * allows character only with character, so an interval and a character value
+   * have no common row type and the query must not return coerced rows. The
+   * standard outcome, 42000 at prepare time, is tracked in #798, and the
+   * assertion only requires that no row comes back rather than which exception is
+   * thrown, so the test stays valid when #798 replaces the current unclassified
+   * conversion failure. The recursive CTE alignment parses interval text with the
+   * GR 19 b literal rules, and this guards that the parse stays on the alignment
+   * path.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void valuesIntervalTextIsNotCoerced() throws SQLException {
+    List<String> queries = List.of("SELECT * FROM (VALUES (INTERVAL '1' DAY), ('2')) AS v(i)",
+        "SELECT * FROM (VALUES (1, INTERVAL '1' DAY), (2, '3')) AS v(k, i) WHERE i > INTERVAL '2' DAY");
+    try (var connection = java.sql.DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
+      for (String sql : queries) {
+        Assertions.assertThrows(SQLException.class, () -> {
+          try (var rs = statement.executeQuery(sql)) {
+            rs.next();
+          }
+        }, sql);
+      }
+    }
+  }
 }
