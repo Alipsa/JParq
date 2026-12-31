@@ -2,7 +2,6 @@ package jparq.cte;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -335,9 +334,11 @@ class RecursiveCteConversionTest {
 
   /**
    * Supplies the recursive CTEs whose recursively referred value has an SQL type
-   * the 6.13 SR 6 combination table marks not valid for the anchor column. Every
-   * value derives from a column of r, so the GR 3 b cast applies to each of them
-   * (ISO/IEC 9075-2 7.13 SR 21 b iv 3 B).
+   * the 6.13 SR 6 combination table marks not valid for the anchor column; for a
+   * collection the M condition of the CT row and 6.13 SR 13 classify the first
+   * non-null element against the anchor's element type. Every value derives from
+   * a column of r, so the GR 3 b cast applies to each of them (ISO/IEC 9075-2
+   * 7.13 SR 21 b iv 3 B).
    *
    * @return the query and the forbidden combination it exercises
    */
@@ -362,7 +363,11 @@ class RecursiveCteConversionTest {
         Arguments.of("WITH RECURSIVE r(b, h, n) AS (SELECT TRUE, X'01', 1 UNION ALL SELECT h, h, n + 1 FROM r"
             + " WHERE n < 2) SELECT b, n FROM r", "BINARY to BOOLEAN"),
         Arguments.of("WITH RECURSIVE r AS (SELECT ARRAY[1] AS a, 1 AS n UNION ALL SELECT n, n + 1 FROM r"
-            + " WHERE n < 2) SELECT * FROM r", "INTEGER to ARRAY"));
+            + " WHERE n < 2) SELECT * FROM r", "INTEGER to ARRAY"),
+        Arguments.of("WITH RECURSIVE r(a, n) AS (SELECT ARRAY[TRUE], 1 UNION ALL SELECT ARRAY[n], n + 1 FROM r"
+            + " WHERE n < 2) SELECT n, a FROM r", "INTEGER to BOOLEAN array element"),
+        Arguments.of("WITH RECURSIVE r(a, n) AS (SELECT ARRAY[DATE '2020-01-01'], 1 UNION ALL SELECT ARRAY[n],"
+            + " n + 1 FROM r WHERE n < 2) SELECT n, a FROM r", "INTEGER to DATE array element"));
   }
 
   /**
@@ -397,58 +402,55 @@ class RecursiveCteConversionTest {
   }
 
   /**
-   * An ARRAY recursive value whose element types are incompatible with the
-   * anchor's element type does not claim the syntax error 42000: 6.13 SR 13 makes
-   * the CT to CT combination M, valid when the element-wise cast is a valid cast
-   * specification, and CHARACTER to INTEGER is one (6.13 SR 6 C row), so claiming
-   * a syntax error would contradict SR 6. The element-wise cast rules and the
-   * element's data exception are tracked by #797; until then the failure keeps
-   * its own classification. The diagnostic renders the array instead of a Java
+   * A recursively referred collection whose character element is not a valid
+   * number for the anchor's element type reports the invalid-character-value data
+   * exception 22018: the GR 3 b cast targets the anchor type (ISO/IEC 9075-2 7.13
+   * SR 21 b iv 3 B), 6.13 GR 5 b casts each element, and character text that is
+   * not a signed numeric literal is 22018 (6.13 GR 8 b i). The value takes its
+   * content from n, so the column is recursively referred. An ARRAY['q'] literal
+   * takes nothing from r and would instead face the 9.5 SR 3 i element
+   * combination and the 9.5 SR 3 a i syntax error of INTEGER with CHARACTER,
+   * which #796 tracks. The diagnostic renders the array instead of a Java
    * identity string.
    *
    * @throws SQLException
    *           if the connection cannot be opened
    */
   @Test
-  void arrayElementMismatchDoesNotClaimSyntaxError() throws SQLException {
-    String sql = "WITH RECURSIVE r AS (SELECT 1 AS x, ARRAY[1] AS a UNION ALL SELECT x + 1, ARRAY['q'] FROM r"
-        + " WHERE x < 2) SELECT * FROM r";
+  void recursivelyReferredArrayElementReports22018() throws SQLException {
+    String sql = "WITH RECURSIVE r(a, n) AS (SELECT ARRAY[1], 1 UNION ALL"
+        + " SELECT ARRAY[CAST(n AS VARCHAR(3)) || 'q'], n + 1 FROM r WHERE n < 2) SELECT * FROM r";
     try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
         var statement = connection.createStatement()) {
       SQLException error = assertTimeoutPreemptively(Duration.ofSeconds(5),
           () -> assertThrows(SQLException.class, () -> statement.executeQuery(sql)));
-      assertNotEquals("42000", error.getSQLState(), error.getMessage());
-      assertTrue(error.getMessage().contains("[q]"), error.getMessage());
+      assertEquals("22018", error.getSQLState(), error.getMessage());
+      assertTrue(error.getMessage().contains("[1q]"), error.getMessage());
     }
   }
 
   /**
-   * A TIMESTAMP value cast to a DATE column is a combination the 6.13 SR 6 table
-   * marks valid (TS row: D = Y), so it never reports the syntax error 42000: 6.13
-   * GR 13 c truncates the timestamp to its date component, and the alignment
-   * applying the full 6.13 cast rules is tracked by #797. Until then the
-   * conversion failure keeps its own classification with the column context,
-   * never a claimed syntax error.
+   * A recursively referred TIMESTAMP value cast to a DATE column is a combination
+   * the 6.13 SR 6 table marks valid (TS row: D = Y), and 6.13 GR 13 c truncates
+   * it to the date component, but the alignment cannot perform the cast yet, so
+   * the failure reports the feature not supported 0A000 rather than an
+   * unclassified null state; #797 tracks performing the full 6.13 cast rules. A
+   * literal TIMESTAMP that takes nothing from r is not recursively referred and
+   * would instead face the 9.5 SR 3 e syntax error of combining datetimes with
+   * different datetime fields, which #796 tracks.
    *
    * @throws SQLException
    *           if the connection cannot be opened
    */
   @Test
-  void validTimestampToDateCastIsNotASyntaxError() throws SQLException {
-    List<String> queries = List.of(
-        "WITH RECURSIVE r(d, n) AS (SELECT DATE '2020-01-01', 1 UNION ALL SELECT CAST(d AS TIMESTAMP), n + 1 FROM r"
-            + " WHERE n < 2) SELECT * FROM r",
-        "WITH RECURSIVE r AS (SELECT DATE '2020-01-01' AS d, 1 AS n"
-            + " UNION ALL SELECT TIMESTAMP '2020-01-02 10:11:12', n + 1 FROM r WHERE n < 2) SELECT * FROM r");
-    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
-      for (String sql : queries) {
-        try (var statement = connection.createStatement()) {
-          SQLException error = assertTimeoutPreemptively(Duration.ofSeconds(5),
-              () -> assertThrows(SQLException.class, () -> statement.executeQuery(sql)));
-          assertNotEquals("42000", error.getSQLState(), error.getMessage());
-          assertTrue(error.getMessage().contains("column 'd'"), error.getMessage());
-        }
-      }
+  void validTimestampToDateCastReports0A000() throws SQLException {
+    String sql = "WITH RECURSIVE r(d, n) AS (SELECT DATE '2020-01-01', 1 UNION ALL SELECT CAST(d AS TIMESTAMP),"
+        + " n + 1 FROM r WHERE n < 2) SELECT * FROM r";
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      SQLException error = assertTimeoutPreemptively(Duration.ofSeconds(5),
+          () -> assertThrows(SQLException.class, () -> statement.executeQuery(sql)));
+      assertEquals("0A000", error.getSQLState(), error.getMessage());
     }
   }
 

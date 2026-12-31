@@ -6468,16 +6468,17 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
    * @return the aligned row, or {@code record} when already in the target schema
    * @throws SQLException
    *           if a value cannot be cast to the anchor column's declared type: a
-   *           combination the 6.13 SR 6 table marks not valid, such as BOOLEAN to
-   *           INTEGER or INTEGER to DATE, raises 42000 before the cast is
-   *           attempted, character text that is not a valid number raises 22018
-   *           (6.13 GR 8 b i, 9 b i), character text that is not a valid date or
-   *           time raises 22007 (6.13 GR 13 a ii, 15 a iii), and store-assignment
-   *           overflow or temporal range failures keep their 22003, 22007 or
-   *           22008 SQLState; a failure of a combination the table allows keeps
-   *           the failure's own classification, because claiming a syntax error
-   *           for an allowed cast contradicts SR 6 (#797 tracks applying the full
-   *           6.13 cast rules)
+   *           combination the 6.13 SR 6 table marks not valid, including a
+   *           collection whose element-wise cast SR 13 requires to be valid,
+   *           raises 42000 before the cast is attempted; character text that is
+   *           not a valid number raises 22018 and character text that is not a
+   *           valid date or time raises 22007 (6.13 GR 8 b i, 9 b i, 13 a ii, 15
+   *           a iii), and GR 5 b applies the same classification to each element
+   *           of a collection; store-assignment overflow or temporal range
+   *           failures keep their 22003, 22007 or 22008 SQLState; and a cast the
+   *           engine cannot perform yet, such as the GR 13 c truncation of
+   *           TIMESTAMP to DATE, raises 0A000 instead of an unclassified failure
+   *           until #797 applies the full 6.13 cast rules
    */
   private GenericRecord alignRecord(GenericRecord record, Schema targetSchema) throws SQLException {
     if (record == null || targetSchema == null) {
@@ -6516,13 +6517,14 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
    * combination is one the 6.13 SR 6 table allows, because {@link #alignRecord}
    * rejects the not-valid combinations before attempting the cast. A failure with
    * a classified data exception keeps it. Character text cast to a numeric target
-   * without a classified state is 22018 (6.13 GR 8 b i, 9 b i), and character
-   * text cast to a datetime target is 22007 (6.13 GR 13 a ii, 15 a iii); the
-   * stateless failure of Date.valueOf rejecting DATE text is therefore 22007. Any
-   * other failure of an allowed combination keeps the failure's own
-   * classification instead of claiming a syntax error, because the SR 6 table
-   * marks the combination valid; applying the full 6.13 cast rules, such as the
-   * element-wise cast of 6.13 SR 13, is tracked by #797.
+   * is 22018 (6.13 GR 8 b i, 9 b i) and to a datetime target 22007 (6.13 GR 13 a
+   * ii, 15 a iii); the stateless failure of Date.valueOf rejecting DATE text is
+   * therefore 22007. GR 5 b casts each element of a collection, so the same
+   * classification applies to the character elements of a collection value. Any
+   * other failure of an allowed cast reports the feature not supported 0A000
+   * instead of an unclassified failure, because the alignment cannot perform the
+   * full 6.13 cast rules yet, such as the GR 13 c truncation of TIMESTAMP to
+   * DATE; #797 tracks performing them.
    *
    * @param field
    *          the anchor column receiving the value
@@ -6542,16 +6544,95 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     if (classified != null) {
       return classified;
     }
-    if (raw instanceof CharSequence) {
+    String state = characterTextState(raw, targetSchema);
+    if (state == null) {
+      state = characterElementState(raw, targetSchema);
+    }
+    if (state != null) {
+      return new SQLException(message, state, failure);
+    }
+    return new SQLException(message, "0A000", failure);
+  }
+
+  /**
+   * Returns the data exception character text cast to the target raises, or null
+   * without such a cast: 22018 for a numeric target (6.13 GR 8 b i, 9 b i) and
+   * 22007 for a datetime target (6.13 GR 13 a ii, 15 a iii).
+   *
+   * @param value
+   *          the value the conversion attempted to cast
+   * @param targetSchema
+   *          the schema of the cast target
+   * @return the SQLState of the character text failure, or null
+   */
+  private static String characterTextState(Object value, Schema targetSchema) {
+    if (value instanceof CharSequence) {
       int target = JdbcTypeMapper.mapSchemaToJdbcType(targetSchema);
       if (isDatetimeTarget(target)) {
-        return new SQLException(message, "22007", failure);
+        return "22007";
       }
       if (isNumericTarget(target)) {
-        return new SQLException(message, "22018", failure);
+        return "22018";
       }
     }
-    return new SQLException(message, failure);
+    return null;
+  }
+
+  /**
+   * Returns the character text failure state of a collection value, or null
+   * without one: 6.13 GR 5 b casts each element to the element type, so the first
+   * character element classified against the anchor's element type carries the
+   * failure.
+   *
+   * @param raw
+   *          the collection value the conversion attempted to cast
+   * @param targetSchema
+   *          the schema of the cast target
+   * @return the SQLState of the element failure, or null
+   */
+  private static String characterElementState(Object raw, Schema targetSchema) {
+    if (raw instanceof Object[] || raw instanceof List<?>) {
+      Schema elementType = arrayElementType(targetSchema);
+      if (elementType != null) {
+        List<?> elements = raw instanceof Object[] array ? Arrays.asList(array) : (List<?>) raw;
+        for (Object element : elements) {
+          String state = characterTextState(element, elementType);
+          if (state != null) {
+            return state;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Returns the element schema of an array schema.
+   *
+   * @param schema
+   *          the schema to inspect
+   * @return the element schema, or null if the schema is not an array
+   */
+  private static Schema arrayElementType(Schema schema) {
+    Schema base = JdbcTypeMapper.nonNullSchema(schema);
+    return base != null && base.getType() == Schema.Type.ARRAY ? base.getElementType() : null;
+  }
+
+  /**
+   * Returns the first non-null element of a collection value.
+   *
+   * @param raw
+   *          the collection value
+   * @return the first non-null element, or null if the value is empty
+   */
+  private static Object firstNonNullElement(Object raw) {
+    List<?> elements = raw instanceof Object[] array ? Arrays.asList(array) : (List<?>) raw;
+    for (Object element : elements) {
+      if (element != null) {
+        return element;
+      }
+    }
+    return null;
   }
 
   /**
@@ -6559,8 +6640,11 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
    * SQL type to the anchor column's declared type as not valid. The categories
    * follow the table's rows: Boolean (BO), approximate numeric (AN), exact
    * numeric (EN), character (C), date (D), time (T), timestamp (TS), binary (B),
-   * collection (CT) and row. Values of a category the table does not cover, such
-   * as an interval, keep the conversion attempt's own classification.
+   * collection (CT) and row. A collection value additionally carries the M
+   * condition of the CT row: 6.13 SR 13 requires the element-wise cast to be a
+   * valid cast specification, so the first non-null element is classified against
+   * the anchor's element type. Values of a category the table does not cover,
+   * such as an interval, keep the conversion attempt's own classification.
    *
    * @param raw
    *          the recursive term value
@@ -6617,8 +6701,16 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
       return !binary;
     }
     if (raw instanceof Object[] || raw instanceof List<?>) {
-      // CT row: valid only for collection targets.
-      return !collection;
+      // CT row: valid only for collection targets, and the M condition of the
+      // row requires the element-wise cast of SR 13 to be a valid cast
+      // specification, so the first non-null element is classified against the
+      // anchor's element type.
+      if (!collection) {
+        return true;
+      }
+      Schema elementType = arrayElementType(targetSchema);
+      Object element = firstNonNullElement(raw);
+      return elementType != null && element != null && isForbiddenCast(element, elementType);
     }
     if (raw instanceof GenericRecord) {
       // Row row: valid only for row targets.
