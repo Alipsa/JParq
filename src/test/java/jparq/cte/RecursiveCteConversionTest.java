@@ -522,9 +522,9 @@ class RecursiveCteConversionTest {
    * A recursively referred character value cast to a day-time interval anchor is
    * valid (6.13 SR 6 C row: DT = Y), and 6.13 GR 19 b applies the rules for
    * literals to the trimmed text: '2' is an unquoted interval string for the
-   * single DAY field, so the alignment parses it with the same rules the
-   * top-level CAST uses and stores the interval the text denotes; surrounding
-   * spaces are trimmed as well, as the top-level CAST trims them.
+   * single DAY field, so the alignment parses it with the GR 19 b literal rules
+   * and stores the interval the text denotes; surrounding spaces are trimmed per
+   * GR 19 b.
    *
    * @throws SQLException
    *           if the connection cannot be opened
@@ -616,6 +616,39 @@ class RecursiveCteConversionTest {
       assertEquals(2, result.getInt(1));
       assertIntervalElement(result.getObject(2), TemporalInterval.of(Period.ofDays(1), Duration.ZERO));
       assertFalse(result.next());
+    }
+  }
+
+  /**
+   * The alignment's interval text parse must not leak into the shared
+   * materialization conversion: a VALUES list that mixes an interval and a
+   * character value has no valid row type (7.3 SR 4 derives the VALUES row type
+   * with 9.5, and 9.5 SR 3 a i allows character only with character), so the
+   * query keeps failing on the conversion as it did before the alignment gained
+   * the GR 19 b text rules, which stay on the alignment path. The standard
+   * outcome, 42000, is #796's prepare-time result type; the UNION ALL form
+   * already reports 42000.
+   *
+   * @throws SQLException
+   *           if the connection cannot be opened
+   */
+  @Test
+  void valuesIntervalTextIsNotCoerced() throws SQLException {
+    List<String> queries = List.of("SELECT * FROM (VALUES (INTERVAL '1' DAY), ('2')) AS v(i)",
+        "SELECT * FROM (VALUES (1, INTERVAL '1' DAY), (2, '3')) AS v(k, i) WHERE i > INTERVAL '2' DAY");
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      for (String sql : queries) {
+        try (var statement = connection.createStatement()) {
+          SQLException error = assertThrows(SQLException.class, () -> statement.executeQuery(sql), sql);
+          Throwable cause = error.getCause();
+          boolean castFailure = false;
+          while (cause != null) {
+            castFailure |= cause instanceof ClassCastException;
+            cause = cause.getCause();
+          }
+          assertTrue(castFailure, sql + ": " + error.getMessage());
+        }
+      }
     }
   }
 

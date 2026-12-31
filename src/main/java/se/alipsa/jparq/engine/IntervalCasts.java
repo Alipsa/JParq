@@ -117,8 +117,9 @@ public final class IntervalCasts {
    * Applies the 6.13 GR 19 b character rules to trimmed text against an interval
    * declaration, as an INTERVAL CAST does: the text is either a full interval
    * literal or an unquoted interval string for the declared fields. The recursive
-   * CTE alignment shares these rules, so a recursively referred character value
-   * casts to an interval anchor exactly as a top-level CAST does.
+   * CTE alignment shares these literal rules for an interval anchor, without the
+   * leading-precision enforcement of {@link Converter}, because an anchor schema
+   * carries no leading precision (#474).
    *
    * @param input
    *          the character text, trimmed of surrounding spaces per GR 19 b
