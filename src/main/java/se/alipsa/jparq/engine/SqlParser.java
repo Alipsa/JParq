@@ -28,6 +28,7 @@ import net.sf.jsqlparser.expression.operators.relational.EqualsTo;
 import net.sf.jsqlparser.expression.operators.relational.ExpressionList;
 import net.sf.jsqlparser.expression.operators.relational.IsJsonExpression;
 import net.sf.jsqlparser.expression.operators.relational.IsNormalizedExpression;
+import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
 import net.sf.jsqlparser.parser.Node;
 import net.sf.jsqlparser.parser.Token;
 import net.sf.jsqlparser.schema.Column;
@@ -2864,53 +2865,16 @@ public final class SqlParser {
   }
 
   private static FromInfo parseValuesFromItem(Values values, boolean lateral) {
-    ExpressionList<?> expressions = values.getExpressions();
-    if (expressions == null || expressions.isEmpty()) {
-      throw new IllegalArgumentException("VALUES constructor must specify at least one row: " + values);
+    List<List<Expression>> rows = valuesRows(values);
+    if (rows.isEmpty()) {
+      throw SqlExceptions.syntaxFailure("VALUES constructor must specify at least one row: " + values);
     }
-    List<List<Expression>> rows = new ArrayList<>();
-    int columnCount = -1;
-    boolean containsRowConstructors = expressions.stream().anyMatch(ExpressionList.class::isInstance);
-    if (!containsRowConstructors) {
-      List<Expression> row = new ArrayList<>(expressions.size());
-      for (Object expression : expressions) {
-        if (expression instanceof Expression expr) {
-          row.add(expr);
-        }
-      }
-      if (row.isEmpty()) {
-        throw new IllegalArgumentException("VALUES row cannot be empty: " + values);
-      }
-      columnCount = row.size();
-      rows.add(List.copyOf(row));
-    } else {
-      for (Object expression : expressions) {
-        List<Expression> row = new ArrayList<>();
-        if (expression instanceof ExpressionList<?> list) {
-          for (Object element : list) {
-            if (element instanceof Expression expr) {
-              row.add(expr);
-            }
-          }
-        } else if (expression instanceof Expression expr) {
-          row.add(expr);
-        }
-        if (row.isEmpty()) {
-          throw new IllegalArgumentException("VALUES row cannot be empty: " + expression);
-        }
-        if (columnCount < 0) {
-          columnCount = row.size();
-        } else if (columnCount != row.size()) {
-          throw new IllegalArgumentException("VALUES rows must all contain " + columnCount + " columns: " + values);
-        }
-        rows.add(List.copyOf(row));
-      }
-    }
+    int columnCount = rows.getFirst().size();
     Alias aliasNode = values.getAlias();
     List<String> aliasColumns = extractAliasColumns(aliasNode);
     if (!aliasColumns.isEmpty() && aliasColumns.size() != columnCount) {
-      throw new IllegalArgumentException("VALUES alias declares " + aliasColumns.size()
-          + " columns but constructor produces " + columnCount + " columns: " + values);
+      throw SqlExceptions.syntaxFailure("VALUES alias column count " + aliasColumns.size()
+          + " does not match constructor column count " + columnCount + ": " + values);
     }
     List<String> columnNames;
     if (!aliasColumns.isEmpty()) {
@@ -2933,6 +2897,124 @@ public final class SqlParser {
         null, List.of(), List.of());
   }
 
+  /**
+   * Extracts the rows of a VALUES table value constructor. When the outer
+   * expression list is parenthesized, as in {@code VALUES (1, 2)}, it is a single
+   * explicit row value constructor. Otherwise each comma-separated item is one
+   * table row value expression (7.3 GR 2): a parenthesized row such as
+   * {@code (1, 2)} or a {@code ROW(1, 2)} row constructor, or a bare value such
+   * as {@code 1} that forms a degree-1 row (7.1 SR 1). All rows must have the
+   * same nonzero degree (7.3 SR 1).
+   *
+   * @param values
+   *          parsed VALUES constructor
+   * @return rows in source order, each holding its field expressions
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a row is empty or row degrees differ,
+   *           or SQLState 0A000 when a row contains a nested row field, which
+   *           requires unsupported row-typed columns (feature T051)
+   */
+  static List<List<Expression>> valuesRows(Values values) {
+    ExpressionList<?> expressions = values.getExpressions();
+    if (expressions == null || expressions.isEmpty()) {
+      return List.of();
+    }
+    List<List<Expression>> rows = new ArrayList<>();
+    if (expressions instanceof ParenthesedExpressionList<?>) {
+      rows.add(valuesRowFields(expressions));
+    } else {
+      for (Object item : expressions) {
+        rows.add(valuesRowFields(valuesItemFields(item)));
+      }
+    }
+    int degree = rows.getFirst().size();
+    for (List<Expression> row : rows) {
+      if (row.isEmpty()) {
+        throw SqlExceptions.syntaxFailure("VALUES row cannot be empty: " + values);
+      }
+      if (row.size() != degree) {
+        throw SqlExceptions.syntaxFailure("VALUES rows must all have column count " + degree + ": " + values);
+      }
+    }
+    return rows;
+  }
+
+  /**
+   * Returns the field expressions of one item in a non-parenthesized VALUES list:
+   * the elements of a parenthesized row such as {@code (1, 2)}, the parameters of
+   * an explicit {@code ROW(...)} constructor (7.1 Format), or the item itself
+   * when it is a bare scalar (7.1 SR 1). JSqlParser reports the single argument
+   * of {@code ROW((1, 2))} as a parenthesized parameter list of two items; that
+   * parameter list is itself the single (row-valued) field. Unlike
+   * {@link RowPredicates#fields(Expression)}, a single-element parenthesized item
+   * such as {@code (1)} stays a one-field row here.
+   *
+   * @param item
+   *          one comma-separated item of the VALUES expression list
+   * @return field expressions of the item's row
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a ROW(...) constructor has no fields
+   */
+  private static Iterable<?> valuesItemFields(Object item) {
+    if (item instanceof ExpressionList<?> list) {
+      return list;
+    }
+    if (item instanceof Function function && "ROW".equalsIgnoreCase(function.getName())) {
+      ExpressionList<?> parameters = rowFunctionParameters(function);
+      if (parameters instanceof ParenthesedExpressionList<?> && parameters.size() > 1) {
+        return Collections.singletonList(parameters);
+      }
+      return parameters;
+    }
+    return Collections.singletonList(item);
+  }
+
+  /**
+   * Returns the parameters of a ROW(...) row constructor, rejecting an empty
+   * element list per 7.1 Format.
+   *
+   * @param function
+   *          JSqlParser function named ROW
+   * @return non-empty row field expressions
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when the ROW constructor has no fields
+   */
+  private static ExpressionList<?> rowFunctionParameters(Function function) {
+    ExpressionList<?> parameters = function.getParameters();
+    if (parameters == null || parameters.isEmpty()) {
+      throw SqlExceptions.syntaxFailure("ROW constructor requires at least one field: " + function);
+    }
+    return parameters;
+  }
+
+  /**
+   * Collects the field expressions of one VALUES row, rejecting nested row value
+   * constructors because row-typed columns (feature T051) are unsupported and
+   * must not be silently exposed as SQL ARRAY values.
+   *
+   * @param items
+   *          expressions contained in the row constructor
+   * @return field expressions in order
+   * @throws IllegalArgumentException
+   *           carrying SQLState 0A000 if a field is a row value constructor, or
+   *           SQLState 42000 if a ROW field constructor has no fields
+   */
+  private static List<Expression> valuesRowFields(Iterable<?> items) {
+    List<Expression> fields = new ArrayList<>();
+    for (Object item : items) {
+      if (item instanceof Expression expr) {
+        if (expr instanceof Function function && "ROW".equalsIgnoreCase(function.getName())) {
+          rowFunctionParameters(function);
+        }
+        if (RowPredicates.fields(expr) != null) {
+          throw SqlExceptions.unsupportedFeature("Row-typed VALUES columns are not supported (feature T051): " + expr);
+        }
+        fields.add(expr);
+      }
+    }
+    return List.copyOf(fields);
+  }
+
   private static FromInfo applyAlias(FromInfo info, Alias aliasNode) {
     if (info == null || aliasNode == null) {
       return info;
@@ -2951,8 +3033,8 @@ public final class SqlParser {
     if (!aliasColumns.isEmpty()) {
       if (valueTable != null) {
         if (valueTable.columnNames().size() != aliasColumns.size()) {
-          throw new IllegalArgumentException("VALUES alias declares " + aliasColumns.size()
-              + " columns but constructor produces " + valueTable.columnNames().size() + " columns");
+          throw SqlExceptions.syntaxFailure("VALUES alias column count " + aliasColumns.size()
+              + " does not match constructor column count " + valueTable.columnNames().size());
         }
         valueTable = new ValueTableDefinition(valueTable.rows(), aliasColumns);
         Map<String, String> aliasMapping = new LinkedHashMap<>();

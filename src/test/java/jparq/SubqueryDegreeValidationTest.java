@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -598,6 +599,72 @@ class SubqueryDegreeValidationTest {
       }
       for (boolean prepared : List.of(true, false)) {
         assertEquals(List.of(), rows(connection, unitDegree, prepared));
+      }
+    }
+  }
+
+  /**
+   * Treats bare VALUES items as degree-1 rows in IN predicates and derived table
+   * column names, while multi-column rows stay invalid (issue #393).
+   *
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @Test
+  void bareValuesInSubqueriesHaveUnitDegree() throws Exception {
+    writeIntegerFixture(directory);
+    writeEmptyIntegerFixture(directory);
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      for (boolean prepared : List.of(true, false)) {
+        for (String subquery : List.of("VALUES 1, 2", "SELECT * FROM (VALUES 1, 2) s")) {
+          String sql = "SELECT n FROM o WHERE n IN (" + subquery + ") ORDER BY n";
+          assertEquals(List.of(List.of(1), List.of(1), List.of(2)), rows(connection, sql, prepared), sql);
+        }
+        String badDegree = "SELECT n FROM o WHERE n IN (VALUES (1, 2))";
+        var error = assertThrows(SQLSyntaxErrorException.class, () -> rows(connection, badDegree, prepared), badDegree);
+        assertEquals("42000", error.getSQLState(), badDegree);
+      }
+      assertEquals(List.of(), rows(connection,
+          "SELECT n FROM e WHERE n IN (SELECT * FROM (VALUES 1, 2) x NATURAL JOIN (SELECT 1 AS column1) y)", true));
+    }
+  }
+
+  /**
+   * Validates every VALUES row in a subquery during preparation even when the
+   * outer input is empty or its filter is never true (7.3 SR 1 and nested-row
+   * 0A000).
+   *
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @Test
+  void invalidLaterValuesRowsFailAtPrepareOnEmptyInput() throws Exception {
+    writeEmptyIntegerFixture(directory);
+    Path nonEmpty = Files.createDirectories(directory.resolve("nonempty"));
+    writeIntegerFixture(nonEmpty);
+    try (var emptyConnection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var nonEmptyConnection = DriverManager.getConnection("jdbc:jparq:" + nonEmpty)) {
+      for (boolean prepared : List.of(true, false)) {
+        String degreeSql = "SELECT 1 FROM e WHERE n = 99 AND 1 IN (VALUES 1, (2, 3))";
+        var degreeError = assertThrows(SQLSyntaxErrorException.class, () -> rows(emptyConnection, degreeSql, prepared),
+            degreeSql);
+        assertEquals("42000", degreeError.getSQLState(), degreeSql);
+        assertTrue(degreeError.getMessage().contains("column count 1"), degreeError.getMessage());
+
+        String nestedSql = "SELECT 1 FROM e WHERE n = 99 AND 1 IN (VALUES 1, ((1, 2)))";
+        var nestedError = assertThrows(SQLException.class, () -> rows(emptyConnection, nestedSql, prepared), nestedSql);
+        assertEquals("0A000", nestedError.getSQLState(), nestedSql);
+        assertTrue(nestedError.getMessage().contains("Row-typed VALUES"), nestedError.getMessage());
+
+        String nonEmptyDegreeSql = "SELECT 1 FROM o WHERE n = 99 AND 1 IN (VALUES 1, (2, 3))";
+        var nonEmptyDegreeError = assertThrows(SQLException.class,
+            () -> rows(nonEmptyConnection, nonEmptyDegreeSql, prepared), nonEmptyDegreeSql);
+        assertEquals("42000", nonEmptyDegreeError.getSQLState(), nonEmptyDegreeSql);
+
+        String nonEmptyNestedSql = "SELECT 1 FROM o WHERE n = 99 AND 1 IN (VALUES 1, ((1, 2)))";
+        var nonEmptyNestedError = assertThrows(SQLException.class,
+            () -> rows(nonEmptyConnection, nonEmptyNestedSql, prepared), nonEmptyNestedSql);
+        assertEquals("0A000", nonEmptyNestedError.getSQLState(), nonEmptyNestedSql);
       }
     }
   }

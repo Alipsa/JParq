@@ -518,11 +518,8 @@ public final class SubqueryDegreeValidation {
       return commonSetDegree(set, scope, context);
     }
     if (select instanceof Values values) {
-      ExpressionList<?> expressions = values.getExpressions();
-      if (expressions == null || expressions.isEmpty()) {
-        return 0;
-      }
-      return expressions.getFirst() instanceof ExpressionList<?> row ? row.size() : expressions.size();
+      List<List<Expression>> rows = SqlParser.valuesRows(values);
+      return rows.isEmpty() ? 0 : rows.getFirst().size();
     }
     if (!(select instanceof PlainSelect plain)) {
       return null;
@@ -944,11 +941,8 @@ public final class SubqueryDegreeValidation {
    * @return generated column names in ordinal order
    */
   private static List<String> valuesColumnNames(Values values) {
-    ExpressionList<?> expressions = values.getExpressions();
-    if (expressions == null || expressions.isEmpty()) {
-      return List.of();
-    }
-    int width = expressions.getFirst() instanceof ExpressionList<?> row ? row.size() : expressions.size();
+    List<List<Expression>> rows = SqlParser.valuesRows(values);
+    int width = rows.isEmpty() ? 0 : rows.getFirst().size();
     List<String> names = new ArrayList<>(width);
     for (int i = 0; i < width; i++) {
       names.add("column" + (i + 1));
