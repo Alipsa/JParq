@@ -4,10 +4,12 @@ import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.sql.DriverManager;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import jparq.support.QueryTestSupport;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -49,6 +51,80 @@ class ValueTablesTest {
         Assertions.fail(e);
       }
     });
+  }
+
+  /**
+   * Verifies that bare values in VALUES each form their own degree-1 row under
+   * 7.3 GR 2 and 7.1 SR 1 (issue #393), in derived tables, standalone queries,
+   * CTEs, and scalar subqueries.
+   *
+   * @throws SQLException
+   *           if querying or reading results fails
+   */
+  @Test
+  void valuesBareScalarsAreSeparateRows() throws SQLException {
+    try (var connection = DriverManager.getConnection(jdbcUrl)) {
+      Assertions.assertEquals(List.of(List.of(1), List.of(2)),
+          QueryTestSupport.rows(connection, "SELECT * FROM (VALUES 1, 2) t ORDER BY 1", false));
+      Assertions.assertEquals(List.of(List.of(1), List.of(2)),
+          QueryTestSupport.rows(connection, "VALUES 1, 2 ORDER BY 1", true));
+      Assertions.assertEquals(List.of(List.of(1)), QueryTestSupport.rows(connection, "VALUES 1", false));
+      Assertions.assertEquals(List.of(List.of(1)), QueryTestSupport.rows(connection, "VALUES (1)", false));
+      Assertions.assertEquals(List.of(List.of(2L), List.of(3L)),
+          QueryTestSupport.rows(connection, "VALUES 1 + 1, 2 + 1 ORDER BY 1", false));
+      Assertions.assertEquals(List.of(List.of(1), List.of(2)),
+          QueryTestSupport.rows(connection, "WITH v(n) AS (VALUES 1, 2) SELECT n FROM v ORDER BY n", false));
+      Assertions.assertEquals(List.of(List.of(1)), QueryTestSupport.rows(connection, "SELECT (VALUES 1)", false));
+    }
+  }
+
+  /**
+   * Checks column counts, labels, and qualified references for bare-value and
+   * parenthesized-row VALUES forms.
+   *
+   * @throws SQLException
+   *           if querying or reading metadata fails
+   */
+  @Test
+  void valuesRowDegreeControlsColumnsAndLabels() throws SQLException {
+    try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
+      try (var rs = statement.executeQuery("SELECT t.n FROM (VALUES 1, 2) AS t(n) ORDER BY t.n")) {
+        ResultSetMetaData meta = rs.getMetaData();
+        Assertions.assertEquals(1, meta.getColumnCount());
+        Assertions.assertEquals("n", meta.getColumnLabel(1));
+        Assertions.assertTrue(rs.next());
+        Assertions.assertEquals(1, rs.getInt(1));
+        Assertions.assertTrue(rs.next());
+        Assertions.assertEquals(2, rs.getInt(1));
+        Assertions.assertFalse(rs.next());
+      }
+      try (var rs = statement.executeQuery("VALUES (1, 2)")) {
+        ResultSetMetaData meta = rs.getMetaData();
+        Assertions.assertEquals(2, meta.getColumnCount());
+        Assertions.assertEquals("column1", meta.getColumnLabel(1));
+        Assertions.assertEquals("column2", meta.getColumnLabel(2));
+        Assertions.assertTrue(rs.next());
+        Assertions.assertEquals(1, rs.getInt(1));
+        Assertions.assertEquals(2, rs.getInt(2));
+        Assertions.assertFalse(rs.next());
+      }
+    }
+  }
+
+  /**
+   * Rejects VALUES row constructors of differing degrees per 7.3 SR 1.
+   *
+   * @throws SQLException
+   *           if connection setup fails
+   */
+  @Test
+  void valuesMixedRowDegreesAreRejected() throws SQLException {
+    try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
+      for (String sql : List.of("VALUES 1, (2, 3)", "VALUES (1, 2), 3", "VALUES (1, 2), (3)",
+          "SELECT * FROM (VALUES 1, 2) AS t(a, b)")) {
+        Assertions.assertThrows(SQLException.class, () -> statement.executeQuery(sql), sql);
+      }
+    }
   }
 
   @Test
@@ -141,7 +217,7 @@ class ValueTablesTest {
    */
   @Test
   void valuesDateAndTimeColumnsAreIncompatible() throws SQLException {
-    try (var connection = java.sql.DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
+    try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
       SQLException exception = Assertions.assertThrows(SQLException.class,
           () -> statement.executeQuery("VALUES (DATE '2023-01-01'), (TIME '12:34:56')"));
       Assertions.assertEquals("42000", exception.getSQLState());
@@ -167,7 +243,7 @@ class ValueTablesTest {
   void valuesIntervalTextIsNotCoerced() throws SQLException {
     List<String> queries = List.of("SELECT * FROM (VALUES (INTERVAL '1' DAY), ('2')) AS v(i)",
         "SELECT * FROM (VALUES (1, INTERVAL '1' DAY), (2, '3')) AS v(k, i) WHERE i > INTERVAL '2' DAY");
-    try (var connection = java.sql.DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
+    try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
       for (String sql : queries) {
         Assertions.assertThrows(SQLException.class, () -> {
           try (var rs = statement.executeQuery(sql)) {

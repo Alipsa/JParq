@@ -603,6 +603,32 @@ class SubqueryDegreeValidationTest {
   }
 
   /**
+   * Treats bare VALUES items as degree-1 rows in IN predicates and derived table
+   * column names, while multi-column rows stay invalid (issue #393).
+   *
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @Test
+  void bareValuesInSubqueriesHaveUnitDegree() throws Exception {
+    writeIntegerFixture(directory);
+    writeEmptyIntegerFixture(directory);
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      for (boolean prepared : List.of(true, false)) {
+        for (String subquery : List.of("VALUES 1, 2", "SELECT * FROM (VALUES 1, 2) s")) {
+          String sql = "SELECT n FROM o WHERE n IN (" + subquery + ") ORDER BY n";
+          assertEquals(List.of(List.of(1), List.of(1), List.of(2)), rows(connection, sql, prepared), sql);
+        }
+        String badDegree = "SELECT n FROM o WHERE n IN (VALUES (1, 2))";
+        var error = assertThrows(SQLSyntaxErrorException.class, () -> rows(connection, badDegree, prepared), badDegree);
+        assertEquals("42000", error.getSQLState(), badDegree);
+      }
+      assertEquals(List.of(), rows(connection,
+          "SELECT n FROM e WHERE n IN (SELECT * FROM (VALUES 1, 2) x NATURAL JOIN (SELECT 1 AS column1) y)", true));
+    }
+  }
+
+  /**
    * Leaves unresolved wildcard shapes to source and runtime validation.
    *
    * @param subquery

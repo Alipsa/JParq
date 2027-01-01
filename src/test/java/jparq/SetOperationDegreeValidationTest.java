@@ -280,6 +280,38 @@ class SetOperationDegreeValidationTest {
   }
 
   /**
+   * Verifies that a bare VALUES branch has degree 1 in set operations (7.3 GR 2,
+   * 7.13 SR 17 b, issue #393), and that multi-column VALUES branches still fail
+   * prepare-time degree validation with SQLState 42000.
+   *
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @Test
+  void bareValuesSetOperationBranchesHaveUnitDegree() throws Exception {
+    writeIntegerFixture(directory);
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory)) {
+      for (String sql : List.of("SELECT n FROM o UNION VALUES 1, 2", "VALUES 1, 2 UNION SELECT n FROM o")) {
+        for (boolean prepared : List.of(true, false)) {
+          Set<Object> actual = new HashSet<>();
+          for (List<Object> row : rows(connection, sql, prepared)) {
+            assertEquals(1, row.size(), sql);
+            actual.add(row.get(0));
+          }
+          Set<Object> expected = new HashSet<>(List.of(1, 2, 3));
+          expected.add(null);
+          assertEquals(expected, actual, sql);
+        }
+      }
+      for (String sql : List.of("SELECT n FROM o UNION VALUES (1, 2)", "VALUES (1, 2) UNION SELECT n FROM o")) {
+        assertPrepareFailure(connection, sql);
+        var error = assertThrows(SQLSyntaxErrorException.class, () -> rows(connection, sql, false), sql);
+        assertEquals("42000", error.getSQLState(), sql);
+      }
+    }
+  }
+
+  /**
    * Keeps degree validation linear in chained CTE counts: each CTE body and set
    * operation node is resolved once per validation pass instead of re-expanding
    * exponentially for each reference.

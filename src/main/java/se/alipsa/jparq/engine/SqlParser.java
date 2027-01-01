@@ -28,6 +28,7 @@ import net.sf.jsqlparser.expression.operators.relational.EqualsTo;
 import net.sf.jsqlparser.expression.operators.relational.ExpressionList;
 import net.sf.jsqlparser.expression.operators.relational.IsJsonExpression;
 import net.sf.jsqlparser.expression.operators.relational.IsNormalizedExpression;
+import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
 import net.sf.jsqlparser.parser.Node;
 import net.sf.jsqlparser.parser.Token;
 import net.sf.jsqlparser.schema.Column;
@@ -2864,46 +2865,19 @@ public final class SqlParser {
   }
 
   private static FromInfo parseValuesFromItem(Values values, boolean lateral) {
-    ExpressionList<?> expressions = values.getExpressions();
-    if (expressions == null || expressions.isEmpty()) {
+    List<List<Expression>> rows = valuesRows(values);
+    if (rows.isEmpty()) {
       throw new IllegalArgumentException("VALUES constructor must specify at least one row: " + values);
     }
-    List<List<Expression>> rows = new ArrayList<>();
     int columnCount = -1;
-    boolean containsRowConstructors = expressions.stream().anyMatch(ExpressionList.class::isInstance);
-    if (!containsRowConstructors) {
-      List<Expression> row = new ArrayList<>(expressions.size());
-      for (Object expression : expressions) {
-        if (expression instanceof Expression expr) {
-          row.add(expr);
-        }
-      }
+    for (List<Expression> row : rows) {
       if (row.isEmpty()) {
         throw new IllegalArgumentException("VALUES row cannot be empty: " + values);
       }
-      columnCount = row.size();
-      rows.add(List.copyOf(row));
-    } else {
-      for (Object expression : expressions) {
-        List<Expression> row = new ArrayList<>();
-        if (expression instanceof ExpressionList<?> list) {
-          for (Object element : list) {
-            if (element instanceof Expression expr) {
-              row.add(expr);
-            }
-          }
-        } else if (expression instanceof Expression expr) {
-          row.add(expr);
-        }
-        if (row.isEmpty()) {
-          throw new IllegalArgumentException("VALUES row cannot be empty: " + expression);
-        }
-        if (columnCount < 0) {
-          columnCount = row.size();
-        } else if (columnCount != row.size()) {
-          throw new IllegalArgumentException("VALUES rows must all contain " + columnCount + " columns: " + values);
-        }
-        rows.add(List.copyOf(row));
+      if (columnCount < 0) {
+        columnCount = row.size();
+      } else if (columnCount != row.size()) {
+        throw new IllegalArgumentException("VALUES rows must all contain " + columnCount + " columns: " + values);
       }
     }
     Alias aliasNode = values.getAlias();
@@ -2931,6 +2905,52 @@ public final class SqlParser {
     ValueTableDefinition valueTable = new ValueTableDefinition(rows, columnNames);
     return new FromInfo(null, tableName, aliasName, Map.copyOf(mapping), null, null, null, valueTable, null, lateral,
         null, List.of(), List.of());
+  }
+
+  /**
+   * Extracts the rows of a VALUES table value constructor. When the outer
+   * expression list is parenthesized, as in {@code VALUES (1, 2)}, it is a single
+   * explicit row value constructor. Otherwise each comma-separated item is one
+   * table row value expression (7.3 GR 2): a parenthesized row such as
+   * {@code (1, 2)} or a bare value such as {@code 1} that forms a degree-1 row
+   * (7.1 SR 1).
+   *
+   * @param values
+   *          parsed VALUES constructor
+   * @return rows in source order, each holding its field expressions
+   */
+  static List<List<Expression>> valuesRows(Values values) {
+    ExpressionList<?> expressions = values.getExpressions();
+    if (expressions == null || expressions.isEmpty()) {
+      return List.of();
+    }
+    if (expressions instanceof ParenthesedExpressionList<?>) {
+      List<Expression> row = new ArrayList<>(expressions.size());
+      for (Object element : expressions) {
+        if (element instanceof Expression expr) {
+          row.add(expr);
+        }
+      }
+      return List.of(List.copyOf(row));
+    }
+    List<List<Expression>> rows = new ArrayList<>(expressions.size());
+    for (Object item : expressions) {
+      List<Expression> row = new ArrayList<>();
+      if (item instanceof ExpressionList<?> list) {
+        for (Object element : list) {
+          if (element instanceof Expression expr) {
+            row.add(expr);
+          }
+        }
+      } else if (item instanceof Expression expr) {
+        row.add(expr);
+      }
+      if (row.isEmpty()) {
+        throw new IllegalArgumentException("VALUES row cannot be empty: " + item);
+      }
+      rows.add(List.copyOf(row));
+    }
+    return rows;
   }
 
   private static FromInfo applyAlias(FromInfo info, Alias aliasNode) {
