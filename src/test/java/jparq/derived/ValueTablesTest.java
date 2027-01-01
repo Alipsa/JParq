@@ -74,6 +74,15 @@ class ValueTablesTest {
       Assertions.assertEquals(List.of(List.of(1), List.of(2)),
           QueryTestSupport.rows(connection, "WITH v(n) AS (VALUES 2, 1) SELECT n FROM v ORDER BY n", false));
       Assertions.assertEquals(List.of(List.of(1)), QueryTestSupport.rows(connection, "SELECT (VALUES 1)", false));
+      Assertions.assertEquals(List.of(List.of(1, 2), List.of(3, 4)),
+          QueryTestSupport.rows(connection, "VALUES ROW(1, 2), ROW(3, 4)", false));
+      Assertions.assertEquals(List.of(List.of(7, 8)),
+          QueryTestSupport.rows(connection, "SELECT * FROM (VALUES ROW(7, 8)) t", false));
+      Assertions.assertEquals(List.of(List.of(1, 2), List.of(3, 4)),
+          QueryTestSupport.rows(connection, "SELECT * FROM (VALUES ROW(1, 2), (3, 4)) t(a, b) ORDER BY a", false));
+      SQLException nestedRowKeyword = Assertions.assertThrows(SQLException.class,
+          () -> connection.prepareStatement("VALUES (ROW(1, 2), 3)"));
+      Assertions.assertEquals("0A000", nestedRowKeyword.getSQLState());
     }
   }
 

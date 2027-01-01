@@ -2873,8 +2873,8 @@ public final class SqlParser {
     Alias aliasNode = values.getAlias();
     List<String> aliasColumns = extractAliasColumns(aliasNode);
     if (!aliasColumns.isEmpty() && aliasColumns.size() != columnCount) {
-      throw SqlExceptions.syntaxFailure("VALUES alias declares " + aliasColumns.size()
-          + " columns but constructor produces " + columnCount + " columns: " + values);
+      throw SqlExceptions.syntaxFailure("VALUES alias column count " + aliasColumns.size()
+          + " does not match constructor column count " + columnCount + ": " + values);
     }
     List<String> columnNames;
     if (!aliasColumns.isEmpty()) {
@@ -2902,8 +2902,9 @@ public final class SqlParser {
    * expression list is parenthesized, as in {@code VALUES (1, 2)}, it is a single
    * explicit row value constructor. Otherwise each comma-separated item is one
    * table row value expression (7.3 GR 2): a parenthesized row such as
-   * {@code (1, 2)} or a bare value such as {@code 1} that forms a degree-1 row
-   * (7.1 SR 1). All rows must have the same nonzero degree (7.3 SR 1).
+   * {@code (1, 2)} or a {@code ROW(1, 2)} row constructor, or a bare value such
+   * as {@code 1} that forms a degree-1 row (7.1 SR 1). All rows must have the
+   * same nonzero degree (7.3 SR 1).
    *
    * @param values
    *          parsed VALUES constructor
@@ -2923,7 +2924,7 @@ public final class SqlParser {
       rows.add(valuesRowFields(expressions));
     } else {
       for (Object item : expressions) {
-        rows.add(valuesRowFields(item instanceof ExpressionList<?> list ? list : Collections.singletonList(item)));
+        rows.add(valuesRowFields(valuesItemFields(item)));
       }
     }
     int degree = rows.getFirst().size();
@@ -2932,34 +2933,33 @@ public final class SqlParser {
         throw SqlExceptions.syntaxFailure("VALUES row cannot be empty: " + values);
       }
       if (row.size() != degree) {
-        throw SqlExceptions.syntaxFailure("VALUES rows must all contain " + degree + " columns: " + values);
+        throw SqlExceptions.syntaxFailure("VALUES rows must all have column count " + degree + ": " + values);
       }
     }
     return rows;
   }
 
   /**
-   * Computes the row degree of a VALUES constructor without building every row,
-   * applying the same field extraction and nested-row check as
-   * {@link #valuesRows(Values)} to the single or first row.
+   * Returns the field expressions of one item in a non-parenthesized VALUES list:
+   * the elements of a parenthesized row such as {@code (1, 2)}, the parameters of
+   * an explicit {@code ROW(...)} constructor (7.1 Format), or the item itself
+   * when it is a bare scalar (7.1 SR 1). Unlike
+   * {@link RowPredicates#fields(Expression)}, a single-element parenthesized item
+   * such as {@code (1)} stays a one-field row here.
    *
-   * @param values
-   *          parsed VALUES constructor
-   * @return degree of the first row, or 0 when the constructor is empty
-   * @throws IllegalArgumentException
-   *           carrying SQLState 0A000 when the first row contains a nested row
-   *           field
+   * @param item
+   *          one comma-separated item of the VALUES expression list
+   * @return field expressions of the item's row
    */
-  static int valuesDegree(Values values) {
-    ExpressionList<?> expressions = values.getExpressions();
-    if (expressions == null || expressions.isEmpty()) {
-      return 0;
+  private static Iterable<?> valuesItemFields(Object item) {
+    if (item instanceof ExpressionList<?> list) {
+      return list;
     }
-    if (expressions instanceof ParenthesedExpressionList<?>) {
-      return valuesRowFields(expressions).size();
+    if (item instanceof Function function && "ROW".equalsIgnoreCase(function.getName())
+        && function.getParameters() != null) {
+      return function.getParameters();
     }
-    Object first = expressions.getFirst();
-    return valuesRowFields(first instanceof ExpressionList<?> list ? list : Collections.singletonList(first)).size();
+    return Collections.singletonList(item);
   }
 
   /**
@@ -3004,8 +3004,8 @@ public final class SqlParser {
     if (!aliasColumns.isEmpty()) {
       if (valueTable != null) {
         if (valueTable.columnNames().size() != aliasColumns.size()) {
-          throw SqlExceptions.syntaxFailure("VALUES alias declares " + aliasColumns.size()
-              + " columns but constructor produces " + valueTable.columnNames().size() + " columns");
+          throw SqlExceptions.syntaxFailure("VALUES alias column count " + aliasColumns.size()
+              + " does not match constructor column count " + valueTable.columnNames().size());
         }
         valueTable = new ValueTableDefinition(valueTable.rows(), aliasColumns);
         Map<String, String> aliasMapping = new LinkedHashMap<>();

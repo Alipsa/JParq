@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -625,6 +626,43 @@ class SubqueryDegreeValidationTest {
       }
       assertEquals(List.of(), rows(connection,
           "SELECT n FROM e WHERE n IN (SELECT * FROM (VALUES 1, 2) x NATURAL JOIN (SELECT 1 AS column1) y)", true));
+    }
+  }
+
+  /**
+   * Validates every VALUES row in a subquery during preparation even when the
+   * outer input is empty or its filter is never true (7.3 SR 1 and nested-row
+   * 0A000).
+   *
+   * @throws Exception
+   *           if fixture setup or querying fails
+   */
+  @Test
+  void invalidLaterValuesRowsFailAtPrepareOnEmptyInput() throws Exception {
+    writeEmptyIntegerFixture(directory);
+    Path nonEmpty = Files.createDirectories(directory.resolve("nonempty"));
+    writeIntegerFixture(nonEmpty);
+    try (var emptyConnection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var nonEmptyConnection = DriverManager.getConnection("jdbc:jparq:" + nonEmpty)) {
+      for (boolean prepared : List.of(true, false)) {
+        String degreeSql = "SELECT 1 FROM e WHERE n = 99 AND 1 IN (VALUES 1, (2, 3))";
+        var degreeError = assertThrows(SQLSyntaxErrorException.class, () -> rows(emptyConnection, degreeSql, prepared),
+            degreeSql);
+        assertEquals("42000", degreeError.getSQLState(), degreeSql);
+        assertTrue(degreeError.getMessage().contains("column count 1"), degreeError.getMessage());
+
+        String nestedSql = "SELECT 1 FROM e WHERE n = 99 AND 1 IN (VALUES 1, ((1, 2)))";
+        var nestedError = assertThrows(SQLException.class, () -> rows(emptyConnection, nestedSql, prepared), nestedSql);
+        assertEquals("0A000", nestedError.getSQLState(), nestedSql);
+        assertTrue(nestedError.getMessage().contains("Row-typed VALUES"), nestedError.getMessage());
+
+        for (String sql : List.of("SELECT 1 FROM o WHERE n = 99 AND 1 IN (VALUES 1, (2, 3))",
+            "SELECT 1 FROM o WHERE n = 99 AND 1 IN (VALUES 1, ((1, 2)))")) {
+          var error = assertThrows(SQLException.class, () -> rows(nonEmptyConnection, sql, prepared), sql);
+          assertTrue("42000".equals(error.getSQLState()) || "0A000".equals(error.getSQLState()),
+              sql + " state=" + error.getSQLState());
+        }
+      }
     }
   }
 
