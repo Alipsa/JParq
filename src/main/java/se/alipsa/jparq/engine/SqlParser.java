@@ -2943,21 +2943,31 @@ public final class SqlParser {
    * Returns the field expressions of one item in a non-parenthesized VALUES list:
    * the elements of a parenthesized row such as {@code (1, 2)}, the parameters of
    * an explicit {@code ROW(...)} constructor (7.1 Format), or the item itself
-   * when it is a bare scalar (7.1 SR 1). Unlike
+   * when it is a bare scalar (7.1 SR 1). JSqlParser reports the single argument
+   * of {@code ROW((1, 2))} as a parenthesized parameter list of two items; that
+   * parameter list is itself the single (row-valued) field. Unlike
    * {@link RowPredicates#fields(Expression)}, a single-element parenthesized item
    * such as {@code (1)} stays a one-field row here.
    *
    * @param item
    *          one comma-separated item of the VALUES expression list
    * @return field expressions of the item's row
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a ROW(...) constructor has no fields
    */
   private static Iterable<?> valuesItemFields(Object item) {
     if (item instanceof ExpressionList<?> list) {
       return list;
     }
-    if (item instanceof Function function && "ROW".equalsIgnoreCase(function.getName())
-        && function.getParameters() != null) {
-      return function.getParameters();
+    if (item instanceof Function function && "ROW".equalsIgnoreCase(function.getName())) {
+      ExpressionList<?> parameters = function.getParameters();
+      if (parameters == null || parameters.isEmpty()) {
+        throw SqlExceptions.syntaxFailure("ROW constructor requires at least one field: " + function);
+      }
+      if (parameters instanceof ParenthesedExpressionList<?> && parameters.size() > 1) {
+        return Collections.singletonList(parameters);
+      }
+      return parameters;
     }
     return Collections.singletonList(item);
   }

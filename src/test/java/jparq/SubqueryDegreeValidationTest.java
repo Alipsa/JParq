@@ -656,12 +656,15 @@ class SubqueryDegreeValidationTest {
         assertEquals("0A000", nestedError.getSQLState(), nestedSql);
         assertTrue(nestedError.getMessage().contains("Row-typed VALUES"), nestedError.getMessage());
 
-        for (String sql : List.of("SELECT 1 FROM o WHERE n = 99 AND 1 IN (VALUES 1, (2, 3))",
-            "SELECT 1 FROM o WHERE n = 99 AND 1 IN (VALUES 1, ((1, 2)))")) {
-          var error = assertThrows(SQLException.class, () -> rows(nonEmptyConnection, sql, prepared), sql);
-          assertTrue("42000".equals(error.getSQLState()) || "0A000".equals(error.getSQLState()),
-              sql + " state=" + error.getSQLState());
-        }
+        String nonEmptyDegreeSql = "SELECT 1 FROM o WHERE n = 99 AND 1 IN (VALUES 1, (2, 3))";
+        var nonEmptyDegreeError = assertThrows(SQLException.class,
+            () -> rows(nonEmptyConnection, nonEmptyDegreeSql, prepared), nonEmptyDegreeSql);
+        assertEquals("42000", nonEmptyDegreeError.getSQLState(), nonEmptyDegreeSql);
+
+        String nonEmptyNestedSql = "SELECT 1 FROM o WHERE n = 99 AND 1 IN (VALUES 1, ((1, 2)))";
+        var nonEmptyNestedError = assertThrows(SQLException.class,
+            () -> rows(nonEmptyConnection, nonEmptyNestedSql, prepared), nonEmptyNestedSql);
+        assertEquals("0A000", nonEmptyNestedError.getSQLState(), nonEmptyNestedSql);
       }
     }
   }

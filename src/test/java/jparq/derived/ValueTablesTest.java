@@ -80,9 +80,18 @@ class ValueTablesTest {
           QueryTestSupport.rows(connection, "SELECT * FROM (VALUES ROW(7, 8)) t", false));
       Assertions.assertEquals(List.of(List.of(1, 2), List.of(3, 4)),
           QueryTestSupport.rows(connection, "SELECT * FROM (VALUES ROW(1, 2), (3, 4)) t(a, b) ORDER BY a", false));
-      SQLException nestedRowKeyword = Assertions.assertThrows(SQLException.class,
-          () -> connection.prepareStatement("VALUES (ROW(1, 2), 3)"));
-      Assertions.assertEquals("0A000", nestedRowKeyword.getSQLState());
+      Assertions.assertEquals(List.of(List.of(1)), QueryTestSupport.rows(connection, "VALUES ROW((1))", false));
+      for (String badNested : List.of("VALUES (ROW(1, 2), 3)", "VALUES ROW((1, 2))",
+          "VALUES ROW((1, 2)), ROW((3, 4))")) {
+        SQLException nestedRow = Assertions.assertThrows(SQLException.class,
+            () -> connection.prepareStatement(badNested), badNested);
+        Assertions.assertEquals("0A000", nestedRow.getSQLState(), badNested);
+      }
+      SQLException emptyRow = Assertions.assertThrows(SQLException.class,
+          () -> connection.prepareStatement("VALUES ROW()"));
+      Assertions.assertEquals("42000", emptyRow.getSQLState());
+      Assertions.assertTrue(emptyRow.getMessage().contains("ROW constructor requires at least one field"),
+          emptyRow.getMessage());
     }
   }
 
