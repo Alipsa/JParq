@@ -2960,10 +2960,7 @@ public final class SqlParser {
       return list;
     }
     if (item instanceof Function function && "ROW".equalsIgnoreCase(function.getName())) {
-      ExpressionList<?> parameters = function.getParameters();
-      if (parameters == null || parameters.isEmpty()) {
-        throw SqlExceptions.syntaxFailure("ROW constructor requires at least one field: " + function);
-      }
+      ExpressionList<?> parameters = rowFunctionParameters(function);
       if (parameters instanceof ParenthesedExpressionList<?> && parameters.size() > 1) {
         return Collections.singletonList(parameters);
       }
@@ -2981,12 +2978,34 @@ public final class SqlParser {
    *          expressions contained in the row constructor
    * @return field expressions in order
    * @throws IllegalArgumentException
-   *           carrying SQLState 0A000 if a field is a row value constructor
+   *           carrying SQLState 0A000 if a field is a row value constructor, or
+   *           SQLState 42000 if a ROW field constructor has no fields
    */
+  /**
+   * Returns the parameters of a ROW(...) row constructor, rejecting an empty
+   * element list per 7.1 Format.
+   *
+   * @param function
+   *          JSqlParser function named ROW
+   * @return non-empty row field expressions
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when the ROW constructor has no fields
+   */
+  private static ExpressionList<?> rowFunctionParameters(Function function) {
+    ExpressionList<?> parameters = function.getParameters();
+    if (parameters == null || parameters.isEmpty()) {
+      throw SqlExceptions.syntaxFailure("ROW constructor requires at least one field: " + function);
+    }
+    return parameters;
+  }
+
   private static List<Expression> valuesRowFields(Iterable<?> items) {
     List<Expression> fields = new ArrayList<>();
     for (Object item : items) {
       if (item instanceof Expression expr) {
+        if (expr instanceof Function function && "ROW".equalsIgnoreCase(function.getName())) {
+          rowFunctionParameters(function);
+        }
         if (RowPredicates.fields(expr) != null) {
           throw SqlExceptions.unsupportedFeature("Row-typed VALUES columns are not supported (feature T051): " + expr);
         }

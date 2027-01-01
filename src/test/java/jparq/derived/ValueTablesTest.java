@@ -87,11 +87,13 @@ class ValueTablesTest {
             () -> connection.prepareStatement(badNested), badNested);
         Assertions.assertEquals("0A000", nestedRow.getSQLState(), badNested);
       }
-      SQLException emptyRow = Assertions.assertThrows(SQLException.class,
-          () -> connection.prepareStatement("VALUES ROW()"));
-      Assertions.assertEquals("42000", emptyRow.getSQLState());
-      Assertions.assertTrue(emptyRow.getMessage().contains("ROW constructor requires at least one field"),
-          emptyRow.getMessage());
+      for (String emptyRowSql : List.of("VALUES ROW()", "VALUES (ROW())", "VALUES ROW(1, ROW())")) {
+        SQLException emptyRow = Assertions.assertThrows(SQLException.class,
+            () -> connection.prepareStatement(emptyRowSql), emptyRowSql);
+        Assertions.assertEquals("42000", emptyRow.getSQLState(), emptyRowSql);
+        Assertions.assertTrue(emptyRow.getMessage().contains("ROW constructor requires at least one field"),
+            emptyRow.getMessage());
+      }
     }
   }
 
