@@ -2970,18 +2970,6 @@ public final class SqlParser {
   }
 
   /**
-   * Collects the field expressions of one VALUES row, rejecting nested row value
-   * constructors because row-typed columns (feature T051) are unsupported and
-   * must not be silently exposed as SQL ARRAY values.
-   *
-   * @param items
-   *          expressions contained in the row constructor
-   * @return field expressions in order
-   * @throws IllegalArgumentException
-   *           carrying SQLState 0A000 if a field is a row value constructor, or
-   *           SQLState 42000 if a ROW field constructor has no fields
-   */
-  /**
    * Returns the parameters of a ROW(...) row constructor, rejecting an empty
    * element list per 7.1 Format.
    *
@@ -2999,6 +2987,18 @@ public final class SqlParser {
     return parameters;
   }
 
+  /**
+   * Collects the field expressions of one VALUES row, rejecting nested row value
+   * constructors because row-typed columns (feature T051) are unsupported and
+   * must not be silently exposed as SQL ARRAY values.
+   *
+   * @param items
+   *          expressions contained in the row constructor
+   * @return field expressions in order
+   * @throws IllegalArgumentException
+   *           carrying SQLState 0A000 if a field is a row value constructor, or
+   *           SQLState 42000 if a ROW field constructor has no fields
+   */
   private static List<Expression> valuesRowFields(Iterable<?> items) {
     List<Expression> fields = new ArrayList<>();
     for (Object item : items) {
