@@ -338,15 +338,16 @@ class RecursiveCteConversionTest {
   }
 
   /**
-   * Supplies the recursive CTEs whose recursively referred value has an SQL type
-   * the 6.13 SR 6 combination table marks not valid for the anchor column; for a
-   * collection the M condition of the CT row and 6.13 SR 13 classify the first
-   * non-null element against the anchor's element type. The scalar values derive
-   * from a column of r, so the GR 3 b cast applies to each of them (ISO/IEC
-   * 9075-2 7.13 SR 21 b iv 3 B). The interval literals take nothing from r and
-   * are cast by the alignment's cast of every column to the anchor type (#796),
-   * so the family condition of the YM and DT rows and the SR 7 single-field
-   * condition of the EN row still decide their outcome.
+   * Supplies the recursive CTEs whose recursive term projects an SQL type the
+   * 6.13 SR 6 combination table marks not valid for the anchor column; for a
+   * collection the M condition of the CT row and 6.13 SR 13 classify the declared
+   * element type against the anchor's element type at every nesting level. The
+   * scalar values derive from a column of r, so the GR 3 b cast applies to each
+   * of them (ISO/IEC 9075-2 7.13 SR 21 b iv 3 B). The interval literals take
+   * nothing from r and are cast by the alignment's cast of every column to the
+   * anchor type (#796), so the family condition of the YM and DT rows, the SR 7
+   * single-field condition of the EN row and SR 8 for interval sources still
+   * decide their outcome.
    *
    * @return the query and the forbidden combination it exercises
    */
@@ -368,8 +369,8 @@ class RecursiveCteConversionTest {
             + " SELECT * FROM r", "INTEGER to BOOLEAN"),
         Arguments.of("WITH RECURSIVE r(s, n) AS (SELECT CAST('a' AS VARCHAR(20)), 1 UNION ALL SELECT ARRAY[n],"
             + " n + 1 FROM r WHERE n < 2) SELECT * FROM r", "ARRAY to CHARACTER"),
-        Arguments.of("WITH RECURSIVE r(b, h, n) AS (SELECT TRUE, X'01', 1 UNION ALL SELECT h, h, n + 1 FROM r"
-            + " WHERE n < 2) SELECT b, n FROM r", "BINARY to BOOLEAN"),
+        Arguments.of("WITH RECURSIVE r(b, h, n) AS (SELECT TRUE, CAST(X'01' AS VARBINARY(4)), 1 UNION ALL"
+            + " SELECT h, h, n + 1 FROM r WHERE n < 2) SELECT b, n FROM r", "BINARY to BOOLEAN"),
         Arguments.of("WITH RECURSIVE r AS (SELECT ARRAY[1] AS a, 1 AS n UNION ALL SELECT n, n + 1 FROM r"
             + " WHERE n < 2) SELECT * FROM r", "INTEGER to ARRAY"),
         Arguments.of("WITH RECURSIVE r(a, n) AS (SELECT ARRAY[TRUE], 1 UNION ALL SELECT ARRAY[n], n + 1 FROM r"
@@ -381,20 +382,41 @@ class RecursiveCteConversionTest {
         Arguments.of("WITH RECURSIVE r(x, i) AS (SELECT 1, INTERVAL '1' YEAR UNION ALL SELECT x + 1,"
             + " INTERVAL '3' DAY FROM r WHERE x < 2) SELECT * FROM r", "DAY-TIME INTERVAL to YEAR-MONTH INTERVAL"),
         Arguments.of("WITH RECURSIVE r(x, i) AS (SELECT 1, INTERVAL '1 02' DAY TO HOUR UNION ALL SELECT x + 1,"
-            + " x + 1 FROM r WHERE x < 2) SELECT * FROM r", "INTEGER to DAY TO HOUR INTERVAL"));
+            + " x + 1 FROM r WHERE x < 2) SELECT * FROM r", "INTEGER to DAY TO HOUR INTERVAL"),
+        Arguments.of("WITH RECURSIVE t(v, w, n) AS (SELECT TRUE, INTERVAL '3' DAY, 1 UNION ALL SELECT w, w, n + 1"
+            + " FROM t WHERE n < 2) SELECT v, n FROM t", "DAY-TIME INTERVAL to BOOLEAN"),
+        Arguments.of("WITH RECURSIVE t(v, w, n) AS (SELECT CAST(1.5 AS DOUBLE), INTERVAL '3' DAY, 1 UNION ALL"
+            + " SELECT w, w, n + 1 FROM t WHERE n < 2) SELECT v, n FROM t", "DAY-TIME INTERVAL to DOUBLE"),
+        Arguments.of("WITH RECURSIVE t(v, w, n) AS (SELECT X'01', INTERVAL '3' DAY, 1 UNION ALL SELECT w, w, n + 1"
+            + " FROM t WHERE n < 2) SELECT v, n FROM t", "DAY-TIME INTERVAL to BINARY"),
+        Arguments.of("WITH RECURSIVE t(v, w, n) AS (SELECT DATE '2020-01-01', INTERVAL '3' DAY, 1 UNION ALL"
+            + " SELECT w, w, n + 1 FROM t WHERE n < 2) SELECT v, n FROM t", "DAY-TIME INTERVAL to DATE"),
+        Arguments.of("WITH RECURSIVE t(v, w, n) AS (SELECT ARRAY[1], INTERVAL '3' DAY, 1 UNION ALL SELECT w, w,"
+            + " n + 1 FROM t WHERE n < 2) SELECT v, n FROM t", "DAY-TIME INTERVAL to ARRAY"),
+        Arguments.of(
+            "WITH RECURSIVE t(v, w, n) AS (SELECT 1, INTERVAL '3 04' DAY TO HOUR, 1 UNION ALL SELECT w,"
+                + " w, n + 1 FROM t WHERE n < 2) SELECT v, n FROM t",
+            "multi-field DAY-TIME INTERVAL to INTEGER (SR 8)"),
+        Arguments.of(
+            "WITH RECURSIVE t(v, w, n) AS (SELECT ARRAY[ARRAY[TRUE]], ARRAY[ARRAY[CAST(NULL AS INTEGER)],"
+                + " ARRAY[5]], 1 UNION ALL SELECT w, w, n + 1 FROM t WHERE n < 2) SELECT v, n FROM t",
+            "nested INTEGER array into nested BOOLEAN array across a NULL-only inner array"),
+        Arguments.of("WITH RECURSIVE t(d, n) AS (SELECT DATE '2020-01-01', 1 UNION ALL SELECT CAST(NULL AS INTEGER),"
+            + " n + 1 FROM t WHERE n < 2) SELECT d, n FROM t", "NULL of INTEGER type to DATE"));
   }
 
   /**
-   * A recursively referred value whose SQL type the 6.13 SR 6 combination table
-   * marks not valid for the anchor column reports the syntax error 42000 both at
-   * top level and inside a predicate subquery: the combination is rejected before
-   * the cast is attempted, so it neither converts to wrong data nor becomes a
-   * data exception (6.13 SR 6; ISO/IEC 9075-2 7.13 SR 21 b iv 3 B makes the GR 3
-   * b cast the alignment rule). The scalar values derive from a column of r, so
-   * those cases exercise the GR 3 b cast; the interval literals take nothing from
-   * r and are aligned to the anchor type (#796), so the family condition of the
-   * YM and DT rows and the SR 7 single-field condition of the EN row decide their
-   * outcome.
+   * A recursive term column whose declared SQL type the 6.13 SR 6 combination
+   * table marks not valid for the anchor column reports the syntax error 42000
+   * both at top level and inside a predicate subquery: the combination is
+   * rejected from the branch's schemas before any cast or row conversion is
+   * attempted, so it neither converts to wrong data, nor skips NULL values, nor
+   * becomes a data exception (6.13 SR 6; ISO/IEC 9075-2 7.13 SR 21 b iv 3 B makes
+   * the GR 3 b cast the alignment rule). The scalar values derive from a column
+   * of r, so those cases exercise the GR 3 b cast; the interval literals take
+   * nothing from r and are aligned to the anchor type (#796), so the family
+   * condition of the YM and DT rows, the SR 7 single-field condition of the EN
+   * row and SR 8 decide their outcome.
    *
    * @param query
    *          the recursive CTE query
@@ -413,6 +435,88 @@ class RecursiveCteConversionTest {
           SQLException error = assertTimeoutPreemptively(Duration.ofSeconds(5),
               () -> assertThrows(SQLException.class, () -> statement.executeQuery(sql)));
           assertEquals("42000", error.getSQLState(), combination + ": " + error.getMessage());
+        }
+      }
+    }
+  }
+
+  /**
+   * The BINARY to BOOLEAN failure reports the boolean anchor column b, not the
+   * binary column h into which the same VARBINARY value is validly aligned.
+   *
+   * @throws SQLException
+   *           if the connection cannot be opened
+   */
+  @Test
+  void binaryToBooleanNamesBooleanTargetColumn() throws SQLException {
+    String sql = "WITH RECURSIVE r(b, h, n) AS (SELECT TRUE, CAST(X'01' AS VARBINARY(4)), 1 UNION ALL"
+        + " SELECT h, h, n + 1 FROM r WHERE n < 2) SELECT b, n FROM r";
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      SQLException error = assertTimeoutPreemptively(Duration.ofSeconds(5),
+          () -> assertThrows(SQLException.class, () -> statement.executeQuery(sql)));
+      assertEquals("42000", error.getSQLState(), error.getMessage());
+      assertTrue(error.getMessage().contains("column 'b'"), error.getMessage());
+    }
+  }
+
+  /**
+   * A forbidden cast message names both the source type and the anchor type in
+   * readable SQL form (spaced interval qualifiers and element-typed arrays) so
+   * the rejected combination is identifiable from the message.
+   *
+   * @throws SQLException
+   *           if the connection cannot be opened
+   */
+  @Test
+  void forbiddenCastMessageNamesSourceAndAnchorTypes() throws SQLException {
+    String intervalSql = "WITH RECURSIVE t(v, w, n) AS (SELECT 1, INTERVAL '3 04' DAY TO HOUR, 1 UNION ALL"
+        + " SELECT w, w, n + 1 FROM t WHERE n < 2) SELECT v, n FROM t";
+    String nestedArraySql = "WITH RECURSIVE t(v, w, n) AS (SELECT ARRAY[ARRAY[TRUE]], ARRAY[5], 1 UNION ALL"
+        + " SELECT w, w, n + 1 FROM t WHERE n < 2) SELECT v, n FROM t";
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      SQLException intervalError = assertThrows(SQLException.class, () -> statement.executeQuery(intervalSql));
+      assertEquals("42000", intervalError.getSQLState(), intervalError.getMessage());
+      assertTrue(intervalError.getMessage().contains("value of type INTERVAL DAY TO HOUR"), intervalError.getMessage());
+      assertTrue(intervalError.getMessage().contains("anchor column type INTEGER"), intervalError.getMessage());
+
+      SQLException arrayError = assertThrows(SQLException.class, () -> statement.executeQuery(nestedArraySql));
+      assertEquals("42000", arrayError.getSQLState(), arrayError.getMessage());
+      assertTrue(arrayError.getMessage().contains("value of type INTEGER ARRAY"), arrayError.getMessage());
+      assertTrue(arrayError.getMessage().contains("anchor column type BOOLEAN ARRAY ARRAY"), arrayError.getMessage());
+    }
+  }
+
+  /**
+   * A CTE materializes an X'..' literal with a binary-preferred BINARY schema so
+   * its values stay byte arrays when read back into COALESCE, CASE or plain
+   * column references. Aligning binary to binary is valid (6.13 SR 6 B row: B =
+   * Y) and returns the original bytes.
+   *
+   * @throws SQLException
+   *           if the query fails or returns wrong rows
+   */
+  @Test
+  void binaryLiteralAnchorRecursionReturnsRows() throws SQLException {
+    List<String> recursiveTerms = List.of("b", "X'02'", "COALESCE(b, X'00')", "CASE WHEN n > 0 THEN b END");
+    try (var connection = DriverManager.getConnection("jdbc:jparq:" + directory);
+        var statement = connection.createStatement()) {
+      for (String term : recursiveTerms) {
+        String sql = "WITH RECURSIVE t(b, n) AS (SELECT X'01', 1 UNION ALL SELECT " + term
+            + ", n + 1 FROM t WHERE n < 3) SELECT b, n FROM t";
+        List<Integer> expectedFirstBytes = "X'02'".equals(term) ? List.of(1, 2, 2) : List.of(1, 1, 1);
+        try (var result = statement.executeQuery(sql)) {
+          List<Integer> counters = new ArrayList<>();
+          List<Integer> firstBytes = new ArrayList<>();
+          while (result.next()) {
+            byte[] value = result.getBytes(1);
+            assertEquals(1, value.length, term);
+            firstBytes.add((int) value[0]);
+            counters.add(result.getInt(2));
+          }
+          assertEquals(expectedFirstBytes, firstBytes, term);
+          assertEquals(List.of(1, 2, 3), counters, term);
         }
       }
     }

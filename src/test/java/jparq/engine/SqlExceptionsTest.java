@@ -12,6 +12,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.sql.SQLDataException;
@@ -759,6 +760,24 @@ class SqlExceptionsTest {
             "q"
         }
     }));
+  }
+
+  /**
+   * Checks that binary values render as hex literals rather than identity hashes
+   * and that rendering a buffer leaves its position unchanged.
+   */
+  @Test
+  void diagnosticValuesRenderBinaryAsHex() {
+    assertEquals("X'01AB'", SqlExceptions.diagnosticValue(new byte[]{
+        0x01, (byte) 0xAB
+    }));
+    ByteBuffer buffer = ByteBuffer.wrap(new byte[]{
+        0x00, 0x01, 0x02, 0x00
+    });
+    buffer.position(1).limit(3);
+    assertEquals("X'0102'", SqlExceptions.diagnosticValue(buffer));
+    assertEquals(1, buffer.position());
+    assertEquals(3, buffer.limit());
   }
 
   /** Ensures unclassified wrappers do not hide a classified nested failure. */

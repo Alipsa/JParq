@@ -1,5 +1,6 @@
 package se.alipsa.jparq.engine;
 
+import java.nio.ByteBuffer;
 import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
@@ -7,6 +8,7 @@ import java.sql.SQLSyntaxErrorException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
@@ -100,14 +102,28 @@ public final class SqlExceptions {
   /**
    * Bounds values embedded in conversion diagnostics without splitting surrogate
    * pairs. Object arrays render through {@link Arrays#deepToString(Object[])}
-   * instead of a Java identity string.
+   * instead of a Java identity string, and byte arrays and byte buffers render as
+   * uppercase SQL hex literals such as {@code X'0102'} without changing a
+   * buffer's position.
    *
    * @param value
    *          the input value
    * @return at most 64 UTF-16 code units plus an ellipsis when truncated
    */
   public static String diagnosticValue(Object value) {
-    String text = value instanceof Object[] array ? Arrays.deepToString(array) : String.valueOf(value);
+    String text;
+    if (value instanceof Object[] array) {
+      text = Arrays.deepToString(array);
+    } else if (value instanceof byte[] bytes) {
+      text = "X'" + HexFormat.of().withUpperCase().formatHex(bytes) + "'";
+    } else if (value instanceof ByteBuffer buffer) {
+      ByteBuffer remaining = buffer.duplicate();
+      byte[] bytes = new byte[remaining.remaining()];
+      remaining.get(bytes);
+      text = "X'" + HexFormat.of().withUpperCase().formatHex(bytes) + "'";
+    } else {
+      text = String.valueOf(value);
+    }
     if (text.length() <= DIAGNOSTIC_VALUE_LIMIT) {
       return text;
     }
