@@ -2867,23 +2867,13 @@ public final class SqlParser {
   private static FromInfo parseValuesFromItem(Values values, boolean lateral) {
     List<List<Expression>> rows = valuesRows(values);
     if (rows.isEmpty()) {
-      throw new IllegalArgumentException("VALUES constructor must specify at least one row: " + values);
+      throw SqlExceptions.syntaxFailure("VALUES constructor must specify at least one row: " + values);
     }
-    int columnCount = -1;
-    for (List<Expression> row : rows) {
-      if (row.isEmpty()) {
-        throw new IllegalArgumentException("VALUES row cannot be empty: " + values);
-      }
-      if (columnCount < 0) {
-        columnCount = row.size();
-      } else if (columnCount != row.size()) {
-        throw new IllegalArgumentException("VALUES rows must all contain " + columnCount + " columns: " + values);
-      }
-    }
+    int columnCount = rows.getFirst().size();
     Alias aliasNode = values.getAlias();
     List<String> aliasColumns = extractAliasColumns(aliasNode);
     if (!aliasColumns.isEmpty() && aliasColumns.size() != columnCount) {
-      throw new IllegalArgumentException("VALUES alias declares " + aliasColumns.size()
+      throw SqlExceptions.syntaxFailure("VALUES alias declares " + aliasColumns.size()
           + " columns but constructor produces " + columnCount + " columns: " + values);
     }
     List<String> columnNames;
@@ -2913,44 +2903,87 @@ public final class SqlParser {
    * explicit row value constructor. Otherwise each comma-separated item is one
    * table row value expression (7.3 GR 2): a parenthesized row such as
    * {@code (1, 2)} or a bare value such as {@code 1} that forms a degree-1 row
-   * (7.1 SR 1).
+   * (7.1 SR 1). All rows must have the same nonzero degree (7.3 SR 1).
    *
    * @param values
    *          parsed VALUES constructor
    * @return rows in source order, each holding its field expressions
+   * @throws IllegalArgumentException
+   *           carrying SQLState 42000 when a row is empty or row degrees differ,
+   *           or SQLState 0A000 when a row contains a nested row field, which
+   *           requires unsupported row-typed columns (feature T051)
    */
   static List<List<Expression>> valuesRows(Values values) {
     ExpressionList<?> expressions = values.getExpressions();
     if (expressions == null || expressions.isEmpty()) {
       return List.of();
     }
+    List<List<Expression>> rows = new ArrayList<>();
     if (expressions instanceof ParenthesedExpressionList<?>) {
-      List<Expression> row = new ArrayList<>(expressions.size());
-      for (Object element : expressions) {
-        if (element instanceof Expression expr) {
-          row.add(expr);
-        }
+      rows.add(valuesRowFields(expressions));
+    } else {
+      for (Object item : expressions) {
+        rows.add(valuesRowFields(item instanceof ExpressionList<?> list ? list : Collections.singletonList(item)));
       }
-      return List.of(List.copyOf(row));
     }
-    List<List<Expression>> rows = new ArrayList<>(expressions.size());
-    for (Object item : expressions) {
-      List<Expression> row = new ArrayList<>();
-      if (item instanceof ExpressionList<?> list) {
-        for (Object element : list) {
-          if (element instanceof Expression expr) {
-            row.add(expr);
-          }
-        }
-      } else if (item instanceof Expression expr) {
-        row.add(expr);
-      }
+    int degree = rows.getFirst().size();
+    for (List<Expression> row : rows) {
       if (row.isEmpty()) {
-        throw new IllegalArgumentException("VALUES row cannot be empty: " + item);
+        throw SqlExceptions.syntaxFailure("VALUES row cannot be empty: " + values);
       }
-      rows.add(List.copyOf(row));
+      if (row.size() != degree) {
+        throw SqlExceptions.syntaxFailure("VALUES rows must all contain " + degree + " columns: " + values);
+      }
     }
     return rows;
+  }
+
+  /**
+   * Computes the row degree of a VALUES constructor without building every row,
+   * applying the same field extraction and nested-row check as
+   * {@link #valuesRows(Values)} to the single or first row.
+   *
+   * @param values
+   *          parsed VALUES constructor
+   * @return degree of the first row, or 0 when the constructor is empty
+   * @throws IllegalArgumentException
+   *           carrying SQLState 0A000 when the first row contains a nested row
+   *           field
+   */
+  static int valuesDegree(Values values) {
+    ExpressionList<?> expressions = values.getExpressions();
+    if (expressions == null || expressions.isEmpty()) {
+      return 0;
+    }
+    if (expressions instanceof ParenthesedExpressionList<?>) {
+      return valuesRowFields(expressions).size();
+    }
+    Object first = expressions.getFirst();
+    return valuesRowFields(first instanceof ExpressionList<?> list ? list : Collections.singletonList(first)).size();
+  }
+
+  /**
+   * Collects the field expressions of one VALUES row, rejecting nested row value
+   * constructors because row-typed columns (feature T051) are unsupported and
+   * must not be silently exposed as SQL ARRAY values.
+   *
+   * @param items
+   *          expressions contained in the row constructor
+   * @return field expressions in order
+   * @throws IllegalArgumentException
+   *           carrying SQLState 0A000 if a field is a row value constructor
+   */
+  private static List<Expression> valuesRowFields(Iterable<?> items) {
+    List<Expression> fields = new ArrayList<>();
+    for (Object item : items) {
+      if (item instanceof Expression expr) {
+        if (RowPredicates.fields(expr) != null) {
+          throw SqlExceptions.unsupportedFeature("Row-typed VALUES columns are not supported (feature T051): " + expr);
+        }
+        fields.add(expr);
+      }
+    }
+    return List.copyOf(fields);
   }
 
   private static FromInfo applyAlias(FromInfo info, Alias aliasNode) {
@@ -2971,7 +3004,7 @@ public final class SqlParser {
     if (!aliasColumns.isEmpty()) {
       if (valueTable != null) {
         if (valueTable.columnNames().size() != aliasColumns.size()) {
-          throw new IllegalArgumentException("VALUES alias declares " + aliasColumns.size()
+          throw SqlExceptions.syntaxFailure("VALUES alias declares " + aliasColumns.size()
               + " columns but constructor produces " + valueTable.columnNames().size() + " columns");
         }
         valueTable = new ValueTableDefinition(valueTable.rows(), aliasColumns);

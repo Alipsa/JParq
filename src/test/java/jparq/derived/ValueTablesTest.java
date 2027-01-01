@@ -64,16 +64,15 @@ class ValueTablesTest {
   @Test
   void valuesBareScalarsAreSeparateRows() throws SQLException {
     try (var connection = DriverManager.getConnection(jdbcUrl)) {
+      Assertions.assertEquals(List.of(List.of(1), List.of(2)), QueryTestSupport.rows(connection, "VALUES 1, 2", true));
       Assertions.assertEquals(List.of(List.of(1), List.of(2)),
-          QueryTestSupport.rows(connection, "SELECT * FROM (VALUES 1, 2) t ORDER BY 1", false));
-      Assertions.assertEquals(List.of(List.of(1), List.of(2)),
-          QueryTestSupport.rows(connection, "VALUES 1, 2 ORDER BY 1", true));
+          QueryTestSupport.rows(connection, "SELECT * FROM (VALUES 2, 1) t ORDER BY 1", false));
       Assertions.assertEquals(List.of(List.of(1)), QueryTestSupport.rows(connection, "VALUES 1", false));
       Assertions.assertEquals(List.of(List.of(1)), QueryTestSupport.rows(connection, "VALUES (1)", false));
       Assertions.assertEquals(List.of(List.of(2L), List.of(3L)),
-          QueryTestSupport.rows(connection, "VALUES 1 + 1, 2 + 1 ORDER BY 1", false));
+          QueryTestSupport.rows(connection, "SELECT * FROM (VALUES 2 + 1, 1 + 1) t ORDER BY 1", false));
       Assertions.assertEquals(List.of(List.of(1), List.of(2)),
-          QueryTestSupport.rows(connection, "WITH v(n) AS (VALUES 1, 2) SELECT n FROM v ORDER BY n", false));
+          QueryTestSupport.rows(connection, "WITH v(n) AS (VALUES 2, 1) SELECT n FROM v ORDER BY n", false));
       Assertions.assertEquals(List.of(List.of(1)), QueryTestSupport.rows(connection, "SELECT (VALUES 1)", false));
     }
   }
@@ -88,7 +87,7 @@ class ValueTablesTest {
   @Test
   void valuesRowDegreeControlsColumnsAndLabels() throws SQLException {
     try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
-      try (var rs = statement.executeQuery("SELECT t.n FROM (VALUES 1, 2) AS t(n) ORDER BY t.n")) {
+      try (var rs = statement.executeQuery("SELECT t.n FROM (VALUES 2, 1) AS t(n) ORDER BY t.n")) {
         ResultSetMetaData meta = rs.getMetaData();
         Assertions.assertEquals(1, meta.getColumnCount());
         Assertions.assertEquals("n", meta.getColumnLabel(1));
@@ -112,7 +111,9 @@ class ValueTablesTest {
   }
 
   /**
-   * Rejects VALUES row constructors of differing degrees per 7.3 SR 1.
+   * Rejects VALUES row constructors of differing degrees per 7.3 SR 1 and derived
+   * column lists whose length differs from the table degree per 7.6 SR 16 a ii,
+   * with SQLState 42000 and the specific reason.
    *
    * @throws SQLException
    *           if connection setup fails
@@ -122,8 +123,42 @@ class ValueTablesTest {
     try (var connection = DriverManager.getConnection(jdbcUrl); var statement = connection.createStatement()) {
       for (String sql : List.of("VALUES 1, (2, 3)", "VALUES (1, 2), 3", "VALUES (1, 2), (3)",
           "SELECT * FROM (VALUES 1, 2) AS t(a, b)")) {
-        Assertions.assertThrows(SQLException.class, () -> statement.executeQuery(sql), sql);
+        SQLException direct = Assertions.assertThrows(SQLException.class, () -> statement.executeQuery(sql), sql);
+        Assertions.assertEquals("42000", direct.getSQLState(), sql);
+        Assertions.assertTrue(direct.getMessage().contains("VALUES"), direct.getMessage());
+        SQLException prepared = Assertions.assertThrows(SQLException.class, () -> connection.prepareStatement(sql),
+            sql);
+        Assertions.assertEquals("42000", prepared.getSQLState(), sql);
       }
+    }
+  }
+
+  /**
+   * Rejects row value constructors nested as fields of a VALUES row with SQLState
+   * 0A000 at prepare time until row-typed columns (feature T051) are supported,
+   * rather than exposing them as SQL ARRAY values. Genuine ARRAY fields remain
+   * allowed.
+   *
+   * @throws SQLException
+   *           if connection setup or the positive control query fails
+   */
+  @Test
+  void valuesNestedRowsAreRejectedWithUnsupportedFeature() throws SQLException {
+    List<String> queries = List.of("VALUES ((1, 2), (3, 4))", "VALUES ((1, 2))", "VALUES (1, (2, 3))",
+        "VALUES ((1, 2)), ((3, 4))", "SELECT * FROM (VALUES ((1, 2))) t WHERE column1 = ARRAY[1, 2]",
+        "SELECT x FROM (VALUES ((1, 2))) t(r), UNNEST(t.r) AS u(x)");
+    try (var connection = DriverManager.getConnection(jdbcUrl)) {
+      for (String sql : queries) {
+        SQLException error = Assertions.assertThrows(SQLException.class, () -> connection.prepareStatement(sql), sql);
+        Assertions.assertEquals("0A000", error.getSQLState(), sql);
+        Assertions.assertTrue(error.getMessage().contains("Row-typed VALUES"), error.getMessage());
+        try (var statement = connection.createStatement()) {
+          SQLException direct = Assertions.assertThrows(SQLException.class, () -> statement.executeQuery(sql), sql);
+          Assertions.assertEquals("0A000", direct.getSQLState(), sql);
+        }
+      }
+      Assertions.assertEquals(2,
+          QueryTestSupport.rows(connection, "VALUES (ARRAY[1, 2]), (ARRAY[3, 4])", false).size());
     }
   }
 
