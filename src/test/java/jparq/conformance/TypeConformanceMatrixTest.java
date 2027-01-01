@@ -62,8 +62,12 @@ import se.alipsa.jparq.engine.PadSpaceCollation;
  * SR 3a iii 2 defines the length of a character combination and SR 3e the
  * fractional seconds precision of a datetime combination, so VARCHAR(10), DATE,
  * TIME(3) and TIMESTAMP(6) are checked there too;</li>
- * <li>derived tables, CTEs, LATERAL, DISTINCT and grouping keep the type the
- * expression has at top level (§7.6 SR 14 and SR 16);</li>
+ * <li>derived tables, CTEs, recursive CTEs, LATERAL, DISTINCT and grouping keep
+ * the type the expression has at top level (§7.6 SR 14 and SR 16; a recursive
+ * CTE's recursively referred column takes the anchor branch's declared type,
+ * §7.13 SR 21 b iv 3 B, and the matrix's recursive term advances a row counter
+ * once while the outer query filters to those rows, so every compared value
+ * passes through the alignment);</li>
  * <li>{@code getColumnClassName} matches the class of every non-null
  * value;</li>
  * <li>the multiset of values equals that of the same expression at top level;
@@ -85,8 +89,8 @@ import se.alipsa.jparq.engine.PadSpaceCollation;
  * CASE and COALESCE §6.12 SR 1 and SR 5 with §9.5; division §6.27 GR 5b and SR
  * 1d; ABS §6.28 SR 11; window aggregates §6.10 SR 12; LAG §6.10 SR 7j v;
  * FIRST_VALUE §6.10 SR 8c; scalar subqueries §7.15 SR 5; derived tables, CTEs
- * and LATERAL §7.6 SR 14 and SR 16; UNION ALL §7.13 SR 21b with §9.5; datetime
- * type lengths §6.1 SR 37.
+ * and LATERAL §7.6 SR 14 and SR 16; recursive CTEs §7.13 SR 21 b iv 3 B; UNION
+ * ALL §7.13 SR 21b with §9.5; datetime type lengths §6.1 SR 37.
  *
  * <p>
  * Known deviations are listed with their issue numbers in
@@ -200,7 +204,7 @@ class TypeConformanceMatrixTest {
 
   /** Query contexts the expression is evaluated in. */
   private enum Context {
-    TOP, DERIVED, CTE, LATERAL, UNION_ALL, DISTINCT, GROUPED
+    TOP, DERIVED, CTE, RECURSIVE_CTE, LATERAL, UNION_ALL, DISTINCT, GROUPED
   }
 
   /**
@@ -775,6 +779,8 @@ class TypeConformanceMatrixTest {
         case TOP -> "SELECT " + e + " AS v FROM mtcars";
         case DERIVED -> "SELECT v FROM (SELECT " + e + " AS v FROM mtcars) q";
         case CTE -> "WITH c AS (SELECT " + e + " AS v FROM mtcars) SELECT v FROM c";
+        case RECURSIVE_CTE -> "WITH RECURSIVE c AS (SELECT " + e + " AS v, 0 AS k FROM mtcars"
+            + " UNION ALL SELECT v, k + 1 FROM c WHERE k < 1) SELECT v FROM c WHERE k = 1";
         case LATERAL ->
           "SELECT l.v FROM (VALUES (1)) s(z) CROSS JOIN LATERAL (SELECT " + e + " AS v FROM mtcars WHERE s.z = 1) l";
         case UNION_ALL -> "SELECT " + e + " AS v FROM mtcars UNION ALL SELECT " + e + " AS v FROM mtcars";

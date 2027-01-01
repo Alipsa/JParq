@@ -31,6 +31,7 @@ import java.sql.Statement;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -98,6 +99,7 @@ import se.alipsa.jparq.engine.FetchSlicer;
 import se.alipsa.jparq.engine.HadoopConfigurations;
 import se.alipsa.jparq.engine.Identifier;
 import se.alipsa.jparq.engine.InMemoryRecordReader;
+import se.alipsa.jparq.engine.IntervalCasts;
 import se.alipsa.jparq.engine.IntervalExpressionTypes;
 import se.alipsa.jparq.engine.JSqlParserSupport;
 import se.alipsa.jparq.engine.JoinPredicatePlanner;
@@ -134,6 +136,7 @@ import se.alipsa.jparq.engine.function.SystemFunctions;
 import se.alipsa.jparq.engine.window.WindowFunctions;
 import se.alipsa.jparq.engine.window.WindowPlan;
 import se.alipsa.jparq.engine.window.WindowState;
+import se.alipsa.jparq.helper.IntervalQualifier;
 import se.alipsa.jparq.helper.IntervalType;
 import se.alipsa.jparq.helper.JParqUtil;
 import se.alipsa.jparq.helper.JdbcTypeMapper;
@@ -2292,7 +2295,7 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
                 : temporalTypes.get(col) != null || isTemporalArray(schemas.get(col))
                     ? normalizeSetTemporal(raw, componentSchemas.get(component).get(col), schemas.get(col))
                     : numericTypes.get(col).convert(raw);
-          } catch (java.time.DateTimeException e) {
+          } catch (DateTimeException e) {
             throw new SQLException("Invalid temporal value in set operation", "22007", e);
           }
           if (value != original.get(col)) {
@@ -4506,7 +4509,7 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
       case DATE -> LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT));
       case TIME -> LogicalTypes.timeMillis().addToSchema(Schema.create(Schema.Type.INT));
       case TIMESTAMP -> timestampStorageSchema(values);
-      case BINARY -> Schema.create(Schema.Type.BYTES);
+      case BINARY -> JdbcTypeMapper.declaredSchema(JDBCType.BINARY);
       case INTERVAL -> IntervalType.infer(values);
       case LOCAL_TIME -> TemporalValueType.LOCAL_TIME.schema();
       case LOCAL_TIMESTAMP -> TemporalValueType.LOCAL_TIMESTAMP.schema();
@@ -5842,7 +5845,7 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
         // re-encoding a JDBC Timestamp as wall-clock text would collapse
         // distinct instants during a DST overlap on decode.
         return temporal.isInstance(value) ? value : temporal.encode(value);
-      } catch (java.time.DateTimeException e) {
+      } catch (DateTimeException e) {
         throw new SQLException("Invalid temporal value during materialization", "22007", e);
       }
     }
@@ -6078,7 +6081,7 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
       } else {
         instant = temporalInstant(value.toString(), localFields);
       }
-    } catch (java.time.DateTimeException | IllegalArgumentException e) {
+    } catch (DateTimeException | IllegalArgumentException e) {
       throw new SQLException("Invalid temporal value during materialization", "22007", e);
     }
     try {
@@ -6197,6 +6200,25 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     }
   }
 
+  /**
+   * Evaluates a potentially recursive CTE by materializing the anchor branch and
+   * iterating the recursive branches against the working table until it empties.
+   *
+   * <p>
+   * ISO/IEC 9075-2 7.13 SR 3 g i requires every potentially recursive &lt;with
+   * list element&gt; to specify a &lt;with column list&gt;; accepting a recursive
+   * CTE without one is a non-standard extension whose columns align by ordinal
+   * position between the branches.
+   *
+   * @param cte
+   *          the recursive CTE declaration
+   * @param available
+   *          CTE results visible to the declaration
+   * @return the materialized CTE rows and their schema
+   * @throws SQLException
+   *           if a branch cannot execute, projects a different degree, or
+   *           produces values that cannot be cast to the anchor column types
+   */
   private CteResult evaluateRecursiveCte(SqlParser.CommonTableExpression cte, Map<Identifier, CteResult> available)
       throws SQLException {
     if (!(cte.query() instanceof SqlParser.SetQuery setQuery)) {
@@ -6226,6 +6248,7 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     }
     List<GenericRecord> accumulated = new ArrayList<>(initialRows);
     List<GenericRecord> working = new ArrayList<>(initialRows);
+    List<ColumnAlignment> alignmentColumns = alignmentColumns(schema);
     Identifier key = cte.name();
     boolean changed;
     do {
@@ -6244,12 +6267,19 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
           throw new SQLException("Recursive CTE '" + cte.name() + "' uses unsupported operator " + operator);
         }
         CteResult partial = executeCteQuery(component.sql(), iterationContext, cte.name(), cte.columnAliases());
-        if (!schemasCompatible(schema, partial.schema())) {
-          throw new SQLException("Recursive CTE '" + cte.name().text() + "' produced mismatched schemas");
+        if (!sameDegree(schema, partial.schema())) {
+          // Prepare-time degree validation rejects resolvable mismatches first,
+          // so this guard only fires for a branch whose degree stays unknown at
+          // prepare time; it dereferences neither schema, which may be null.
+          throw new SQLSyntaxErrorException(
+              "Recursive CTE '" + cte.name().text() + "' components must project the same number of columns", "42000");
+        }
+        if (!partial.rows().isEmpty()) {
+          checkForbiddenCasts(schema, partial.schema());
         }
         List<GenericRecord> alignedRows = new ArrayList<>(partial.rows().size());
         for (GenericRecord record : partial.rows()) {
-          alignedRows.add(alignRecord(record, schema));
+          alignedRows.add(alignRecord(record, schema, alignmentColumns));
         }
         if (operator == SqlParser.SetOperator.UNION) {
           for (GenericRecord record : alignedRows) {
@@ -6410,54 +6440,533 @@ public class JParqPreparedStatement implements PreparedStatement, ProjectionSche
     return key.resolve(available);
   }
 
-  private boolean schemasCompatible(Schema expected, Schema actual) {
-    if (expected == null || actual == null) {
-      return false;
-    }
-    if (expected.getType() != actual.getType()) {
-      return false;
-    }
-    List<Field> expectedFields = expected.getFields();
-    if (expectedFields.size() != actual.getFields().size()) {
-      return false;
-    }
-    for (Field expectedField : expectedFields) {
-      if (actual.getField(expectedField.name()) == null) {
-        return false;
-      }
-    }
-    return true;
+  /**
+   * Checks whether two materialized records have the same column degree. Set
+   * operation branches align by ordinal position, so their column labels may
+   * differ (ISO/IEC 9075-2 7.13 SR 17 b).
+   *
+   * @param expected
+   *          the anchor schema
+   * @param actual
+   *          the recursive term schema
+   * @return whether both schemas are records with the same number of fields
+   */
+  private boolean sameDegree(Schema expected, Schema actual) {
+    return expected != null && actual != null && expected.getType() == Schema.Type.RECORD
+        && actual.getType() == Schema.Type.RECORD && expected.getFields().size() == actual.getFields().size();
   }
 
-  private GenericRecord alignRecord(GenericRecord record, Schema targetSchema) throws SQLException {
+  /**
+   * Precomputes the per-column target declarations of a recursive alignment once
+   * for the whole CTE instead of recomputing them for every row and column.
+   *
+   * @param targetSchema
+   *          the anchor schema
+   * @return non-null target column schemas and whether their elements hold
+   *         intervals directly or in nested collections
+   */
+  private static List<ColumnAlignment> alignmentColumns(Schema targetSchema) {
+    List<Field> targetFields = targetSchema.getFields();
+    List<ColumnAlignment> columns = new ArrayList<>(targetFields.size());
+    for (Field field : targetFields) {
+      Schema nonNullSchema = JdbcTypeMapper.nonNullSchema(field.schema());
+      Schema elementType = arrayElementType(nonNullSchema);
+      columns.add(new ColumnAlignment(nonNullSchema, elementType != null && hasIntervalElements(elementType)));
+    }
+    return columns;
+  }
+
+  /**
+   * Precomputed alignment target for one recursive CTE column.
+   *
+   * @param nonNullSchema
+   *          the non-null anchor column schema
+   * @param intervalElements
+   *          whether the collection elements hold intervals directly or inside
+   *          nested collections
+   */
+  private record ColumnAlignment(Schema nonNullSchema, boolean intervalElements) {
+  }
+
+  /**
+   * Rejects the column combinations of a recursive term whose 6.13 SR 6
+   * combination-table entry is not valid against the anchor's declared column
+   * types. Classifying from the branch's materialized schemas once per producing
+   * iteration, rather than from runtime values, covers NULL values, binary values
+   * unwrapped to text and every nesting level of a collection without relying on
+   * a non-null element being present. Empty branches are skipped by the caller
+   * because a value-inferred {@code Types.OTHER} projection without rows
+   * materializes with a fallback VARCHAR schema; rejecting empty branches is
+   * tracked by #796 and #797.
+   *
+   * @param targetSchema
+   *          the anchor schema
+   * @param sourceSchema
+   *          the recursive term branch schema
+   * @throws SQLException
+   *           with SQLState 42000 if any column combination is marked not valid
+   *           by 6.13 SR 6 and its SR 7, SR 8 or SR 13 conditions
+   */
+  private static void checkForbiddenCasts(Schema targetSchema, Schema sourceSchema) throws SQLException {
+    List<Field> targetFields = targetSchema.getFields();
+    List<Field> sourceFields = sourceSchema.getFields();
+    for (int i = 0; i < targetFields.size(); i++) {
+      Schema sourceFieldSchema = sourceFields.get(i).schema();
+      Field targetField = targetFields.get(i);
+      if (isForbiddenCast(sourceFieldSchema, targetField.schema())) {
+        throw new SQLException(
+            "Recursive CTE column '" + targetField.name() + "' value of type " + sqlTypeName(sourceFieldSchema)
+                + " cannot be cast to the anchor column type " + sqlTypeName(targetField.schema()),
+            "42000");
+      }
+    }
+  }
+
+  /**
+   * Formats a schema's SQL type for a recursive alignment error message, using
+   * SQL {@code <element type> ARRAY} form for collections and spaced interval
+   * qualifiers such as {@code INTERVAL DAY TO HOUR}.
+   *
+   * @param schema
+   *          the column schema, possibly nullable
+   * @return readable SQL type name, such as {@code INTEGER},
+   *         {@code INTEGER ARRAY} or {@code INTERVAL DAY}
+   */
+  private static String sqlTypeName(Schema schema) {
+    Schema element = arrayElementType(schema);
+    if (element != null) {
+      return sqlTypeName(element) + " ARRAY";
+    }
+    return IntervalType.matches(schema)
+        ? "INTERVAL " + IntervalType.qualifier(schema).name().replace('_', ' ')
+        : JDBCType.valueOf(JdbcTypeMapper.mapSchemaToJdbcType(schema)).getName();
+  }
+
+  /**
+   * Aligns a recursive term row to the anchor schema by ordinal position, casting
+   * each value to the anchor column's declared type. For a recursively referred
+   * column the GR 3 b cast target is the anchor type (ISO/IEC 9075-2 7.13 SR 21 b
+   * iv 3 B). Combinations the 6.13 SR 6 table marks not valid have already been
+   * rejected by {@link #checkForbiddenCasts} before any row is aligned.
+   *
+   * <p>
+   * Known deviations: columns that are not recursively referred to are also cast
+   * to the anchor type instead of taking the 9.5 result type of both operands
+   * (7.13 SR 21 b iv 2, #796), and fractional values are rejected instead of
+   * being rounded or truncated by the cast (6.13 GR 8 a i, #726).
+   *
+   * @param record
+   *          the recursive term row
+   * @param targetSchema
+   *          the anchor schema
+   * @param columns
+   *          precomputed alignment targets for each anchor column
+   * @return the aligned row, or {@code record} when already in the target schema
+   * @throws SQLException
+   *           if a value cannot be cast to the anchor column's declared type:
+   *           character text that is not a valid number raises 22018 and
+   *           character text that is not a valid date or time raises 22007 (6.13
+   *           GR 8 b i, 9 b i, 13 a ii, 15 a iii), and GR 5 b applies the same
+   *           classification to each element of a collection; character text cast
+   *           to an interval target is parsed by the GR 19 b literal rules and
+   *           text they cannot apply to raises 22006 (GR 19 b ii);
+   *           store-assignment overflow or temporal range failures keep their
+   *           22003, 22007 or 22008 SQLState; and a cast the engine cannot
+   *           perform yet, such as the GR 13 c truncation of TIMESTAMP to DATE or
+   *           the GR 19 a interval formed from a single-field number, raises
+   *           0A000 instead of an unclassified failure until #797 applies the
+   *           full 6.13 cast rules
+   */
+  private GenericRecord alignRecord(GenericRecord record, Schema targetSchema, List<ColumnAlignment> columns)
+      throws SQLException {
     if (record == null || targetSchema == null) {
       return record;
     }
     if (record.getSchema() == targetSchema) {
       return record;
     }
+    List<Field> sourceFields = record.getSchema().getFields();
+    List<Field> targetFields = targetSchema.getFields();
     GenericData.Record converted = new GenericData.Record(targetSchema);
-    for (Field field : targetSchema.getFields()) {
-      Schema fieldSchema = field.schema();
-      Schema nonNullSchema;
-      if (fieldSchema.getType() == Schema.Type.UNION) {
-        nonNullSchema = null;
-        for (Schema type : fieldSchema.getTypes()) {
-          if (type.getType() != Schema.Type.NULL) {
-            nonNullSchema = type;
-            break;
-          }
-        }
-        if (nonNullSchema == null) {
-          nonNullSchema = Schema.create(Schema.Type.NULL);
-        }
-      } else {
-        nonNullSchema = fieldSchema;
+    for (int i = 0; i < targetFields.size(); i++) {
+      ColumnAlignment column = columns.get(i);
+      Schema nonNullSchema = column.nonNullSchema();
+      Object raw = AvroCoercions.unwrap(record.get(i), sourceFields.get(i).schema());
+      try {
+        // Only the alignment applies the GR 19 b interval text rules; the
+        // helper parses text for interval targets before the shared
+        // conversion sees the value.
+        converted.put(i,
+            toAvroValue(alignmentIntervalText(raw, nonNullSchema, column.intervalElements()), nonNullSchema));
+      } catch (SQLException e) {
+        throw alignmentFailure(targetFields.get(i), raw, nonNullSchema, e.getSQLState() != null ? e : null, e);
+      } catch (IllegalArgumentException e) {
+        // Engine bad-value failures carry their classified SQLState in the
+        // cause chain, such as the 22007 or 22008 of a TIME text parse.
+        throw alignmentFailure(targetFields.get(i), raw, nonNullSchema, SqlExceptions.findSqlStateFailure(e), e);
+      } catch (ClassCastException e) {
+        // A conversion the engine cannot represent, such as a numeric value
+        // reaching the unconditional cast of an interval target, carries no
+        // state of its own; the combination is classified here.
+        throw alignmentFailure(targetFields.get(i), raw, nonNullSchema, SqlExceptions.findSqlStateFailure(e), e);
       }
-      Object raw = AvroCoercions.unwrap(record.get(field.name()), record.getSchema().getField(field.name()).schema());
-      converted.put(field.name(), toAvroValue(raw, nonNullSchema));
     }
     return converted;
+  }
+
+  /**
+   * Converts character text to the interval it denotes for the recursive
+   * alignment, at the top level and inside collection elements, so the 6.13 GR 19
+   * b literal rules apply to the anchor's interval columns. The rules apply
+   * without the leading-precision enforcement of the top-level CAST converter,
+   * because an anchor schema carries no leading precision (#474). The other
+   * materialization paths keep the 9.5 result type rules and must not coerce text
+   * into an interval (9.5 SR 3 a i allows character only with character), so the
+   * parse stays on the alignment path. A collection whose element type is not an
+   * interval, directly or inside nested collections, is returned unchanged
+   * without copying.
+   *
+   * @param raw
+   *          the recursive term value
+   * @param nonNullTargetSchema
+   *          the non-null anchor column or element schema
+   * @param intervalElements
+   *          whether the collection's element type holds intervals directly or
+   *          inside nested collections
+   * @return the value with character text for interval targets replaced by the
+   *         parsed intervals, or the value unchanged
+   * @throws IllegalArgumentException
+   *           if character text cannot form an interval; the alignment failure
+   *           classification reports 22006 (6.13 GR 19 b ii)
+   */
+  private static Object alignmentIntervalText(Object raw, Schema nonNullTargetSchema, boolean intervalElements) {
+    if (raw instanceof CharSequence text) {
+      if (!IntervalType.matches(nonNullTargetSchema)) {
+        return raw;
+      }
+      try {
+        return IntervalCasts.characterValue(text.toString().trim(), nonNullTargetSchema);
+      } catch (IllegalArgumentException | ArithmeticException | DateTimeException failure) {
+        // The alignment failure classification reports the invalid interval
+        // format data exception for text the GR 19 b rules cannot apply to
+        // (GR 19 b ii); the wrapper keeps the cause chain of a classified
+        // overflow failure.
+        throw new IllegalArgumentException("Interval text is not a valid interval format: " + text, failure);
+      }
+    }
+    if ((raw instanceof Object[] || raw instanceof List<?>) && intervalElements) {
+      Schema elementType = JdbcTypeMapper.nonNullSchema(arrayElementType(nonNullTargetSchema));
+      if (elementType != null) {
+        boolean childIntervalElements = hasIntervalElements(arrayElementType(elementType));
+        List<?> elements = raw instanceof Object[] array ? Arrays.asList(array) : (List<?>) raw;
+        List<Object> converted = new ArrayList<>(elements.size());
+        boolean changed = false;
+        for (Object element : elements) {
+          Object aligned = alignmentIntervalText(element, elementType, childIntervalElements);
+          changed |= aligned != element;
+          converted.add(aligned);
+        }
+        return changed ? converted : raw;
+      }
+    }
+    return raw;
+  }
+
+  /**
+   * Returns whether a collection element type denotes an interval, directly or
+   * inside nested collections, so the alignment only copies and converts
+   * collections that can hold interval elements.
+   *
+   * @param elementType
+   *          the element type of a collection column
+   * @return true if the element type is an interval or a nested collection of
+   *         intervals
+   */
+  private static boolean hasIntervalElements(Schema elementType) {
+    Schema effective = JdbcTypeMapper.nonNullSchema(elementType);
+    if (IntervalType.matches(effective)) {
+      return true;
+    }
+    Schema nested = arrayElementType(effective);
+    return nested != null && hasIntervalElements(nested);
+  }
+
+  /**
+   * Classifies a recursive value that cannot be cast to its anchor column. The
+   * combination is one the 6.13 SR 6 table allows, because
+   * {@link #checkForbiddenCasts} rejects the not-valid combinations before
+   * attempting the cast. A failure with a classified data exception keeps it.
+   * Character text cast to a numeric target is 22018 (6.13 GR 8 b i, 9 b i) and
+   * to a datetime target 22007 (6.13 GR 13 a ii, 15 a iii); the stateless failure
+   * of Date.valueOf rejecting DATE text is therefore 22007. GR 5 b casts each
+   * element of a collection, so the same classification applies to the character
+   * elements of a collection value. Character text cast to an interval target
+   * goes through the interval literal rules of GR 19 b in the alignment
+   * conversion itself, and text they cannot apply to is 22006, the invalid
+   * interval format data exception (GR 19 b ii). Any other failure of an allowed
+   * cast reports the feature not supported 0A000 instead of an unclassified
+   * failure, because the alignment cannot perform the full 6.13 cast rules yet,
+   * such as the GR 13 c truncation of TIMESTAMP to DATE or the GR 19 a interval
+   * formed from a single-field number; #797 tracks performing them.
+   *
+   * @param field
+   *          the anchor column receiving the value
+   * @param raw
+   *          the recursive term value
+   * @param targetSchema
+   *          the anchor column schema
+   * @param classified
+   *          the classified data exception of the failure, or null without one
+   * @param failure
+   *          the exception the conversion attempt raised
+   * @return the failure to report
+   */
+  private static SQLException alignmentFailure(Field field, Object raw, Schema targetSchema, SQLException classified,
+      Exception failure) {
+    if (classified != null) {
+      return classified;
+    }
+    String message = alignmentMessage(field, raw);
+    String state = characterTextState(raw, targetSchema);
+    if (state == null) {
+      state = characterElementState(raw, targetSchema);
+    }
+    if (state != null) {
+      return new SQLException(message, state, failure);
+    }
+    return new SQLException(message, "0A000", failure);
+  }
+
+  /**
+   * Returns the data exception character text cast to the target raises, or null
+   * without such a cast: 22018 for a numeric target (6.13 GR 8 b i, 9 b i), 22007
+   * for a datetime target (6.13 GR 13 a ii, 15 a iii), and 22006 for an interval
+   * target (6.13 GR 19 b ii). The alignment parses character text for an interval
+   * target with the GR 19 b literal rules and stores the interval valid text
+   * denotes, so reaching this classification for an interval target means the
+   * text cannot form an interval.
+   *
+   * @param value
+   *          the value the conversion attempted to cast
+   * @param targetSchema
+   *          the schema of the cast target
+   * @return the SQLState of the character text failure, or null
+   */
+  private static String characterTextState(Object value, Schema targetSchema) {
+    if (value instanceof CharSequence) {
+      if (IntervalType.matches(targetSchema)) {
+        return "22006";
+      }
+      int target = JdbcTypeMapper.mapSchemaToJdbcType(targetSchema);
+      if (isDatetimeTarget(target)) {
+        return "22007";
+      }
+      if (isNumericTarget(target)) {
+        return "22018";
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Returns the character text failure state of a collection value, or null
+   * without one: 6.13 GR 5 b casts each element to the element type, so the first
+   * character element classified against the anchor's element type carries the
+   * failure. An element that is itself a collection is classified recursively
+   * against the anchor's element type, the way {@link #isForbiddenCast} applies
+   * the M condition of the SR 6 CT row by declared element type, so GR 5 b holds
+   * at every level.
+   *
+   * @param raw
+   *          the collection value the conversion attempted to cast
+   * @param targetSchema
+   *          the schema of the cast target
+   * @return the SQLState of the element failure, or null
+   */
+  private static String characterElementState(Object raw, Schema targetSchema) {
+    if (raw instanceof Object[] || raw instanceof List<?>) {
+      Schema elementType = arrayElementType(targetSchema);
+      if (elementType != null) {
+        List<?> elements = raw instanceof Object[] array ? Arrays.asList(array) : (List<?>) raw;
+        for (Object element : elements) {
+          String state = characterTextState(element, elementType);
+          if (state == null) {
+            state = characterElementState(element, elementType);
+          }
+          if (state != null) {
+            return state;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Returns the element schema of an array schema.
+   *
+   * @param schema
+   *          the schema to inspect
+   * @return the element schema, or null if the schema is not an array
+   */
+  private static Schema arrayElementType(Schema schema) {
+    Schema base = JdbcTypeMapper.nonNullSchema(schema);
+    return base != null && base.getType() == Schema.Type.ARRAY ? base.getElementType() : null;
+  }
+
+  /**
+   * Tests whether the 6.13 SR 6 combination table marks the cast from the source
+   * column's declared SQL type to the anchor column's declared type as not valid.
+   * The categories follow the table's rows: Boolean (BO), approximate numeric
+   * (AN), exact numeric (EN), character (C), date (D), time (T), timestamp (TS),
+   * interval (YM, DT), binary (B), collection (CT) and row (RW). A collection
+   * carries the M condition of the CT row: 6.13 SR 13 requires the element-wise
+   * cast specification to be valid, so declared element schemas are classified
+   * recursively at every nesting level. An interval carries the YM or DT row:
+   * only a same-family interval target, a character target, or an exact numeric
+   * target for a single-field interval (6.13 SR 8) is valid; other targets are
+   * not valid. An exact numeric to interval cast carries SR 7's single-field
+   * condition on the target.
+   *
+   * @param sourceSchema
+   *          the recursive term column schema, possibly nullable
+   * @param targetSchema
+   *          the anchor column schema, possibly nullable
+   * @return whether the SR 6 table marks the combination not valid
+   */
+  private static boolean isForbiddenCast(Schema sourceSchema, Schema targetSchema) {
+    Schema sourceBase = JdbcTypeMapper.nonNullSchema(sourceSchema);
+    int target = JdbcTypeMapper.mapSchemaToJdbcType(targetSchema);
+    if (sourceBase == null || sourceBase.getType() == Schema.Type.NULL || target == Types.NULL) {
+      return false;
+    }
+    int source = JdbcTypeMapper.mapSchemaToJdbcType(sourceSchema);
+    if (IntervalType.matches(sourceSchema)) {
+      // YM and DT rows: same-family interval target (Y), character target (Y),
+      // or single-field exact numeric target (M subject to SR 8); AN and all
+      // other categories are N.
+      IntervalQualifier qualifier = IntervalType.qualifier(sourceSchema);
+      if (IntervalType.matches(targetSchema)) {
+        return !qualifier.compatibleWith(IntervalType.qualifier(targetSchema));
+      }
+      boolean exactTarget = isNumericTarget(target) && target != Types.REAL && target != Types.FLOAT
+          && target != Types.DOUBLE;
+      return !isCharacterType(target) && !(exactTarget && qualifier.isSingleField());
+    }
+    boolean numeric = isNumericTarget(target);
+    boolean character = isCharacterType(target);
+    boolean binary = JdbcTypeMapper.isBinaryType(target) || target == Types.LONGVARBINARY;
+    boolean collection = target == Types.ARRAY;
+    boolean row = target == Types.STRUCT;
+    boolean booleanTarget = target == Types.BOOLEAN || target == Types.BIT;
+    boolean dateTarget = target == Types.DATE;
+    boolean timeTarget = target == Types.TIME || target == Types.TIME_WITH_TIMEZONE;
+    boolean timestampTarget = target == Types.TIMESTAMP || target == Types.TIMESTAMP_WITH_TIMEZONE;
+    if (isNumericTarget(source)) {
+      // AN row: valid only for numeric and character targets. EN row: valid for
+      // numeric and character targets, or an interval target subject to SR 7.
+      if (source != Types.REAL && source != Types.FLOAT && source != Types.DOUBLE
+          && IntervalType.matches(targetSchema)) {
+        return !IntervalType.qualifier(targetSchema).isSingleField();
+      }
+      return !numeric && !character;
+    }
+    if (isCharacterType(source)) {
+      // C row: every scalar target is valid; binary, collection and row are not.
+      return binary || collection || row;
+    }
+    if (source == Types.DATE) {
+      // D row: valid only for character, date and timestamp targets.
+      return !character && !dateTarget && !timestampTarget;
+    }
+    if (source == Types.TIME || source == Types.TIME_WITH_TIMEZONE) {
+      // T row: valid only for character, time and timestamp targets.
+      return !character && !timeTarget && !timestampTarget;
+    }
+    if (source == Types.TIMESTAMP || source == Types.TIMESTAMP_WITH_TIMEZONE) {
+      // TS row: valid only for character, date, time and timestamp targets.
+      return !character && !dateTarget && !timeTarget && !timestampTarget;
+    }
+    if (source == Types.BOOLEAN || source == Types.BIT) {
+      // BO row: valid only for character and boolean targets.
+      return !character && !booleanTarget;
+    }
+    if (JdbcTypeMapper.isBinaryType(source) || source == Types.LONGVARBINARY) {
+      // B row: valid only for binary targets.
+      return !binary;
+    }
+    if (source == Types.ARRAY) {
+      // CT row: valid only for collection targets, subject to SR 13.
+      if (!collection) {
+        return true;
+      }
+      Schema sourceElement = arrayElementType(sourceSchema);
+      Schema targetElement = arrayElementType(targetSchema);
+      return sourceElement != null && targetElement != null && isForbiddenCast(sourceElement, targetElement);
+    }
+    if (source == Types.STRUCT) {
+      // RW row: valid only for row targets.
+      return !row;
+    }
+    return false;
+  }
+
+  /**
+   * Tests whether a JDBC type constant is a character type, using the same set
+   * for the source and target side of the 6.13 SR 6 check.
+   *
+   * @param jdbcType
+   *          the JDBC type constant
+   * @return whether the type is CHAR, VARCHAR, NCHAR, NVARCHAR, LONGVARCHAR or
+   *         LONGNVARCHAR
+   */
+  private static boolean isCharacterType(int jdbcType) {
+    return JdbcTypeMapper.isCharacterType(jdbcType) || jdbcType == Types.LONGVARCHAR || jdbcType == Types.LONGNVARCHAR;
+  }
+
+  /**
+   * Tests whether a JDBC type constant is an exact or approximate numeric type.
+   *
+   * @param jdbcType
+   *          the JDBC type constant
+   * @return whether the type is numeric
+   */
+  private static boolean isNumericTarget(int jdbcType) {
+    return switch (jdbcType) {
+      case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT, Types.NUMERIC, Types.DECIMAL, Types.REAL,
+          Types.FLOAT, Types.DOUBLE ->
+        true;
+      default -> false;
+    };
+  }
+
+  /**
+   * Tests whether a JDBC type constant is a datetime type.
+   *
+   * @param jdbcType
+   *          the JDBC type constant
+   * @return whether the type is DATE, TIME or TIMESTAMP
+   */
+  private static boolean isDatetimeTarget(int jdbcType) {
+    return switch (jdbcType) {
+      case Types.DATE, Types.TIME, Types.TIME_WITH_TIMEZONE, Types.TIMESTAMP, Types.TIMESTAMP_WITH_TIMEZONE -> true;
+      default -> false;
+    };
+  }
+
+  /**
+   * Builds the alignment failure message for a recursive value that cannot be
+   * cast to its anchor column.
+   *
+   * @param field
+   *          the anchor column receiving the value
+   * @param raw
+   *          the recursive term value
+   * @return the diagnostic message
+   */
+  private static String alignmentMessage(Field field, Object raw) {
+    return "Recursive CTE column '" + field.name() + "' value '" + SqlExceptions.diagnosticValue(raw)
+        + "' cannot be cast to the anchor column type";
   }
 
   /**

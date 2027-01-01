@@ -12,6 +12,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.sql.SQLDataException;
@@ -743,6 +744,40 @@ class SqlExceptionsTest {
     assertEquals("x".repeat(63) + "…", SqlExceptions.diagnosticValue("x".repeat(63) + "😀tail"));
     assertEquals("x".repeat(62) + "😀…", SqlExceptions.diagnosticValue("x".repeat(62) + "😀tail"));
     assertEquals("😀".repeat(32), SqlExceptions.diagnosticValue("😀".repeat(32)));
+  }
+
+  /**
+   * Checks that object arrays render as their deep string form, not identity
+   * strings.
+   */
+  @Test
+  void diagnosticValuesRenderObjectArrays() {
+    assertEquals("[q]", SqlExceptions.diagnosticValue(new Object[]{
+        "q"
+    }));
+    assertEquals("[1, [q]]", SqlExceptions.diagnosticValue(new Object[]{
+        1, new Object[]{
+            "q"
+        }
+    }));
+  }
+
+  /**
+   * Checks that binary values render as hex literals rather than identity hashes
+   * and that rendering a buffer leaves its position unchanged.
+   */
+  @Test
+  void diagnosticValuesRenderBinaryAsHex() {
+    assertEquals("X'01AB'", SqlExceptions.diagnosticValue(new byte[]{
+        0x01, (byte) 0xAB
+    }));
+    ByteBuffer buffer = ByteBuffer.wrap(new byte[]{
+        0x00, 0x01, 0x02, 0x00
+    });
+    buffer.position(1).limit(3);
+    assertEquals("X'0102'", SqlExceptions.diagnosticValue(buffer));
+    assertEquals(1, buffer.position());
+    assertEquals(3, buffer.limit());
   }
 
   /** Ensures unclassified wrappers do not hide a classified nested failure. */

@@ -1,11 +1,14 @@
 package se.alipsa.jparq.engine;
 
+import java.nio.ByteBuffer;
 import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLSyntaxErrorException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
@@ -25,7 +28,7 @@ public final class SqlExceptions {
   public static final String OUTER_VALUE = "<outer value>";
   private static final int DIAGNOSTIC_VALUE_LIMIT = 64;
   private static final Set<String> CLASSIFIED_STATES = Set.of("21000", "42000", "42702", "42803", "22001", "22005",
-      "22003", "22007", "22008", "22018", "22021", "22023", "2201W", "2201X", "0A000", "54000", "HY024");
+      "22003", "22006", "22007", "22008", "22018", "22021", "22023", "2201W", "2201X", "0A000", "54000", "HY024");
   private static final Pattern CORRELATED_BINDING = Pattern
       .compile("__JPARQ_CORRELATED_VALUE\\s*\\(\\s*'[^']*'\\s*,\\s*\\d+\\s*\\)", Pattern.CASE_INSENSITIVE);
 
@@ -98,14 +101,29 @@ public final class SqlExceptions {
 
   /**
    * Bounds values embedded in conversion diagnostics without splitting surrogate
-   * pairs.
+   * pairs. Object arrays render through {@link Arrays#deepToString(Object[])}
+   * instead of a Java identity string, and byte arrays and byte buffers render as
+   * uppercase SQL hex literals such as {@code X'0102'} without changing a
+   * buffer's position.
    *
    * @param value
    *          the input value
    * @return at most 64 UTF-16 code units plus an ellipsis when truncated
    */
   public static String diagnosticValue(Object value) {
-    String text = String.valueOf(value);
+    String text;
+    if (value instanceof Object[] array) {
+      text = Arrays.deepToString(array);
+    } else if (value instanceof byte[] bytes) {
+      text = "X'" + HexFormat.of().withUpperCase().formatHex(bytes) + "'";
+    } else if (value instanceof ByteBuffer buffer) {
+      ByteBuffer remaining = buffer.duplicate();
+      byte[] bytes = new byte[remaining.remaining()];
+      remaining.get(bytes);
+      text = "X'" + HexFormat.of().withUpperCase().formatHex(bytes) + "'";
+    } else {
+      text = String.valueOf(value);
+    }
     if (text.length() <= DIAGNOSTIC_VALUE_LIMIT) {
       return text;
     }
@@ -317,9 +335,9 @@ public final class SqlExceptions {
    *
    * @param failure
    *          the exception or wrapper to inspect
-   * @return the SQLState 21000, 42000, 42702, 42803, 22001, 22005, 22003, 22007,
-   *         22008, 22018, 22021, 22023, 2201W, 2201X, 0A000, 54000, or HY024
-   *         exception, or null without a recognized state
+   * @return the SQLState 21000, 42000, 42702, 42803, 22001, 22005, 22003, 22006,
+   *         22007, 22008, 22018, 22021, 22023, 2201W, 2201X, 0A000, 54000, or
+   *         HY024 exception, or null without a recognized state
    */
   public static SQLException findSqlStateFailure(Throwable failure) {
     return findSqlStateFailure(causeChain(failure));
